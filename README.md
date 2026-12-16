@@ -1,0 +1,125 @@
+# Roblox Rig Bridge
+
+[Русская версия](README.ru.md) · [Release 1.0.0](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
+
+Animate a Roblox rig or stage a multi-character cutscene in Blender. Bring the result back to Roblox Studio for preview and game playback. The Studio plugin and Blender extension communicate over HTTP on the same computer. Imported cutscenes run with the Luau scripts saved in your place. Players need neither authoring tool.
+
+## Install 1.0.0
+
+| Component | Target | Installer |
+| --- | --- | --- |
+| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.0.0.rbxmx](dist/RobloxRigBridge-1.0.0.rbxmx) |
+| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.0.0.zip](dist/roblox_rig_bridge-1.0.0.zip) |
+
+1. In Blender, open **Edit → Preferences**, open the extensions or add-ons menu and select **Install from Disk**. Choose the extension ZIP as downloaded. Enable **Roblox Rig Bridge**. In the 3D Viewport, press **N** and open **Roblox**.
+2. In Studio, open the local **Plugins Folder** from the Plugins tab. Copy the `.rbxmx` there, keeping only one local copy, then restart Studio. Open **Plugins → Rig Bridge**. Start in a disposable place.
+3. With both programs open, select **Rig / Camera → Check connection**. Allow Studio to contact `http://127.0.0.1:32191` if prompted. Allow local HTTP and script creation when needed for import. The extension starts a local listener automatically. If disconnected, choose **Connect to Studio** in Blender. Only one listener can own the port.
+4. Both panels start in English. Use **EN / RU** separately in each program. Save Blender preferences if automatic saving is disabled. Host menus and operating system dialogs follow their own language settings.
+
+[SHA-256 checksums](dist/SHA256SUMS) cover both installers. The repository source archive is a separate download.
+
+## First transfer
+
+### Single Rig Mode
+
+Use **Rig / Camera** in Studio and **Rig and camera** in Blender for a single character or a standalone camera.
+
+1. Select a rig in Studio and choose **Send rig to Blender**. Accept the pending rig in Blender. The bridge handles Motor6D hierarchies and supported skinned meshes. Follow the geometry warnings when Studio cannot read an asset.
+2. Animate the armature, set the frame range and sample step, then choose **Send animation to Studio**. With the target selected in Studio, click **Import animation**. Check the resulting `KeyframeSequence` in preview. Save the place to retain the result.
+3. For a separate active camera, choose its space and **Send camera to Studio**, then **Import camera** in Studio. The generated example LocalScript starts disabled. In target mode supply a reference to your own rig before enabling it.
+
+### Cinematic Mode
+
+Use **Cutscene** on both sides for actors, moving props, camera movement and field of view on one timeline.
+
+1. In Studio choose **Create** and use a unique name such as `Intro`. Choose **Actor**, **Moving prop** or **Environment**, select objects in Workspace and click **Add selection**. Select an object to animate as a moving prop. Environment is static staging geometry.
+2. Choose **Send scene to Blender**. In Blender, click **Import scene**. Keep the scene origin fixed. Animate the rig bones, prop controllers and camera. Set the scene FPS and frame range. Enable camera export if needed.
+3. To cast a live player, assign **Player rig** and click **Use player rig**. Verify the target skeleton and map or skip optional bones. Use compatible joint names and hierarchy. Leave the player role unassigned for scenes with only NPCs, props or cameras.
+4. Choose **Send animation to Studio**. Return to the same cutscene and select **Import animation**. Preview the shot, inspect **Set up in-game trigger**, then save the place. Keep the scene model, source bindings, generated scripts and imported result together.
+
+## Integrate in a game
+
+Put this function in a server Script in `ServerScriptService`. Replace `Intro` with the exact imported name or scene ID. Call `playIntro(player)` from an event that **your server has verified**. Here everyone sees the same action and only the participant's camera changes.
+
+```luau
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Bridge = require(ReplicatedStorage:WaitForChild("RobloxRigBridge")
+    :WaitForChild("CinematicService"))
+
+local function playIntro(player)
+    return Bridge.Trigger(player, "Intro", {
+        Mode = "Player",
+        Audience = "All",
+        Camera = player,
+        OffsetMode = "Auto",
+        OnStopped = function(reason)
+            print("Intro", reason)
+        end,
+    })
+end
+```
+
+The function returns a handle. Store it to interrupt just that run with `shot.Stop()`. A new run for the same subject replaces their existing shot. Your server owns movement restrictions, collision, rewards and other gameplay state. Restore temporary changes in `OnStopped`, including interruptions. Check that the character still belongs to the same player before applying effects.
+
+### Placement
+
+Choose **one** call per event. In the following alternatives, `player` and `friend` are connected Players and `anchorPart` is a marker selected by the server.
+
+```luau
+Bridge.Trigger(player, "Intro", {Mode = "Original", Camera = false})
+Bridge.Trigger(player, "Intro", {Mode = "Player", Audience = {player, friend}, Camera = player})
+Bridge.Trigger(player, "Intro", {
+    Mode = "Anchor",
+    Anchor = anchorPart,
+    OffsetMode = "Manual",
+    Offset = CFrame.new(0, 1, 0) * CFrame.fromOrientation(0, math.rad(90), 0),
+})
+```
+
+| `Mode` | What the initial transform means |
+| --- | --- |
+| `Original` | Use the saved scene origin and orientation. Keep the source scene available. |
+| `Player` | Sample the spawned character's HumanoidRootPart. Align the first player pose, or the scene origin if no player role exists. |
+| `Anchor` | Align the scene origin to a BasePart, Attachment, Model or CFrame. Pass a different marker on each call to reuse the scene. Moving the marker later does not move an active shot. |
+
+Actors, props and camera paths share a placement transform. **Auto** raises the entire shot when the sampled bounds intersect the floor. **Manual** uses `Offset` in the selected frame's local space. Use `OffsetMode = "Manual", Offset = CFrame.identity` for exact positioning. Preview uneven floors, airborne motion and unusual meshes. Automatic placement estimates clearance, and does not solve arbitrary collisions.
+
+### Multiplayer and standalone animations
+
+- `Audience` controls visual playback. `Camera` selects viewers independently for shots with an exported camera. Pass `"All"`, `"Player"` for the subject, a Player instance or a list of Players or user IDs. `Camera = false` leaves all cameras alone.
+- Select recipients in the Studio panel and choose **Save for in-game playback**, or set them in server code. Per-call options take priority over saved panel settings and trigger defaults. The generated configuration is under `ServerScriptService/RobloxRigBridgeTriggers/<scene>`. Reimport preserves that ModuleScript. Put custom game logic outside the generated playback modules.
+- The server selects viewers and sends a shared start time. Clients sample tracks locally, mask source visuals for their own view and restore them after playback. Private viewing controls presentation. Imported data in ReplicatedStorage can be read by clients.
+- A player role is optional. For an NPC-only shot provide an audience. For a standalone imported `KeyframeSequence` provide the rig Model. These are separate examples using existing `marker`, `sequence` and `rig` references.
+
+```luau
+local shot = Bridge.Trigger(nil, "Showcase", {
+    Mode = "Anchor", Anchor = marker, Audience = "All", Camera = false,
+})
+local clip = Bridge.PlayAnimation(nil, sequence, {Rig = rig, Audience = "All", Loop = false})
+```
+
+Client requests via `Bridge.Request(sceneName)` are denied by default. Enable only with server-side authorization in the scene configuration. Direct server calls use `Bridge.Trigger`.
+
+## Limits and troubleshooting
+
+- Use a single machine and a trusted local session. A failed connection usually means the extension is disabled, Studio denied the request or another Blender instance has the port. Transfers held in memory are temporary. Save your Blender file and import the result into Studio before closing.
+- Studio asset permissions can limit mesh, texture and skin data. **Exact OBJ** is a geometry fallback. Keep associated materials and textures together. OBJ contains no skin weights. Estimated deformation can differ from Studio.
+- One player role per shot. Use compatible NPC rigs for other actors. Environment animation, animated character scaling and lens shift are unsupported. Roblox camera export expects perspective projection.
+- A cinematic animation packet is limited to 30 MiB. Shorten the range or increase the sample step, then check fast movement and cuts. Input HTTP bodies are limited to 32 MiB. Split very large selections.
+- Verify final placement, avatar proportions, streaming, client visibility and camera restoration in Play mode with two clients. Offline simulations cannot reproduce all Studio behavior.
+
+## Build and test
+
+From the repository root, use Python 3.10 or newer with the standard library. On Windows `py -3` may replace `python`. No installed Blender or Studio is required to build.
+
+```sh
+python tools/build_blender_extension.py
+python tools/build_roblox_plugin.py
+python tools/verify_cinematic_release.py
+```
+
+The [test guide](CONTRIBUTING.md) covers Python, background Blender, schema validation, Luau and manual Studio checks. The [protocol](protocol/) keeps bridge version 1 and cinematic scene version 2 independent of product version 1.0.0.
+
+## License
+
+The Blender extension and project files outside `roblox_plugin/` use [GPL-3.0-or-later](LICENSE) unless otherwise noted. Studio code, including the playback code generated for games, uses the [MIT License](roblox_plugin/LICENSE). Retain its notice when redistributing that code. Blender, Roblox Studio and their assets are separate products. The tools contain no bundled third-party application or game project.

@@ -1,0 +1,316 @@
+from __future__ import annotations
+
+import gzip
+import json
+from copy import deepcopy
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from blender_extension.bridge_server import BridgeState, start_listener
+from blender_extension.release_info import ADDON_VERSION
+from sample_payloads import skinned_rig, valid_animation, valid_camera_animation, valid_rig
+from cinematic_samples import valid_scene, valid_cinematic_animation
+
+
+class BridgeServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = BridgeState()
+        self.listener = start_listener(self.state, port=0)
+        self.base_url = f"http://127.0.0.1:{self.listener.port}"
+
+    def tearDown(self) -> None:
+        self.listener.stop()
+
+    def request(
+        self, path: str, *, method: str = "GET", payload: dict | None = None,
+        language: str | None = None, compressed: bool = False,
+    ) -> tuple[int, dict]:
+        data = None
+        headers = {"Accept": "application/json"}
+        if language is not None:
+            headers["Accept-Language"] = language
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+            if compressed:
+                data = gzip.compress(data)
+                headers["Content-Encoding"] = "gzip"
+        request = Request(
+            self.base_url + path, data=data, headers=headers, method=method
+        )
+        try:
+            with urlopen(request, timeout=2.0) as response:
+                return response.status, json.loads(response.read())
+        except HTTPError as error:
+            return error.code, json.loads(error.read())
+
+    def test_default_english_and_localized_errors(self):
+        path = "/v1/cinematics/latest?scene_id=missing"
+        self.assertEqual(self.request(path), self.request(path, language="en"))
+        payload = valid_scene()
+        payload["origin"] = None
+        for language, pattern in (("en", "Virtual scene frame"), ("ru", "Виртуальное начало")):
+            status, body = self.request("/v1/scenes", method="POST", payload=payload, language=language)
+            self.assertEqual(status, 422)
+            self.assertIn(pattern, " ".join(body["details"]))
+
+    def test_immutable_encoded_snapshot(self):
+        payload = valid_cinematic_animation()
+        payload["name"] = "Test {A} · Пример"
+        expected = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        self.state.publish_cinematic(payload)
+        payload["name"] = "Overwritten"
+        snapshot = self.state.cinematic_bytes()
+        self.assertEqual(snapshot, expected)
+        self.assertIs(snapshot, self.state.cinematic_bytes(payload["scene_id"]))
+        for language in ("en", "ru"):
+            request = Request(self.base_url + "/v1/cinematics/latest",
+                              headers={"Accept-Language": language})
+            with urlopen(request, timeout=2) as response:
+                self.assertEqual(response.read(), expected)
+
+    def test_health(self) -> None:
+        status, body = self.request("/v1/health")
+        self.assertEqual(200, status)
+        self.assertTrue(body["ok"])
+        self.assertNotIn("module_path", body)
+        self.assertEqual(1, body["protocol_version"])
+        self.assertEqual(ADDON_VERSION, body["addon_version"])
+        self.assertEqual(2, body["scene_version"])
+        self.assertIn("cinematic_retarget", body["capabilities"])
+        self.assertIn("skinned_mesh", body["capabilities"])
+        self.assertIn("geometry_gzip", body["capabilities"])
+        self.assertIn("geometry_ref", body["capabilities"])
+        self.assertIn("cinematic_camera_modes", body["capabilities"])
+        self.assertIn("cinematic_named_scenes", body["capabilities"])
+        self.assertIn("cinematic_player_start", body["capabilities"])
+        self.assertIn("retarget_animation", body["capabilities"])
+        self.assertGreater(body["process_id"], 0)
+
+    def test_compressed_scene_with_referenced_geometry_and_decals(self):
+        scene = valid_scene()
+        nodes = scene["environment"]["nodes"]
+        mesh = skinned_rig()["parts"][0]["geometry"]
+        del mesh["skin"]
+        nodes[0]["geometry"] = mesh
+        nodes[0]["decals"] = [{"texture_ref": "test", "face": "Top", "tile": [2, 3, -1, .1]}]
+        repeated = {**nodes[0], "id": "floor2", "geometry_ref": "floor"}
+        del repeated["geometry"]
+        nodes.append(repeated)
+        self.assertEqual(202, self.request("/v1/scenes", method="POST", payload=scene, compressed=True)[0])
+        self.assertEqual(scene, self.state.pop_scene_nowait())
+        for ref in ("missing", "floor2", "room", "testProp-mesh", [], None):
+            repeated["geometry_ref"] = ref
+            self.assertEqual(422, self.request("/v1/scenes", method="POST", payload=scene)[0])
+        repeated["geometry_ref"] = "floor"
+        repeated["decals"][0]["tile"][0] = 0
+        self.assertEqual(422, self.request("/v1/scenes", method="POST", payload=scene)[0])
+        self.assertIsNone(self.state.pop_scene_nowait())
+
+    def test_skinned_mesh_transfer_and_invalid_skin(self):
+        rig = skinned_rig()
+        self.assertEqual(self.request("/v1/rigs", method="POST", payload=rig, compressed=True)[0], 202)
+        self.assertEqual(self.state.pop_rig_nowait(), rig)
+        skin = rig["parts"][0]["geometry"]["skin"]
+        skin["bones"][0] = "other_mesh_bone"
+        self.assertEqual(self.request("/v1/rigs", method="POST", payload=rig)[0], 422)
+        skin["bones"][0] = "stem"
+        skin["weights"][0][0][1] = -1
+        self.assertEqual(self.request("/v1/rigs", method="POST", payload=rig)[0], 422)
+        self.assertIsNone(self.state.pop_rig_nowait())
+
+    def test_compressed_scene_limit_precedes_queueing(self):
+        scene = valid_scene()
+        self.assertEqual(self.request("/v1/scenes", method="POST", payload=scene, compressed=True)[0], 202)
+        self.assertEqual(self.state.pop_scene_nowait(), scene)
+        self.listener.server.max_body_bytes = 2048
+        scene["environment"]["warnings"] = ["a" * 8192]
+        self.assertEqual(self.request("/v1/scenes", method="POST", payload=scene, compressed=True)[0], 413)
+        self.assertIsNone(self.state.pop_scene_nowait())
+
+    def test_occupied_port_reports_active_addon_version(self):
+        with self.assertRaisesRegex(RuntimeError, ADDON_VERSION):
+            start_listener(BridgeState(), port=self.listener.port)
+
+    def test_rig_is_queued(self) -> None:
+        status, body = self.request(
+            "/v1/rigs", method="POST", payload=valid_rig()
+        )
+        self.assertEqual(202, status)
+        self.assertTrue(body["ok"])
+        self.assertNotIn("module_path", body)
+        queued = self.state.pop_rig_nowait()
+        self.assertIsNotNone(queued)
+        self.assertEqual("test-rig", queued["rig_id"])
+
+    def test_invalid_rig_returns_422(self) -> None:
+        payload = valid_rig()
+        payload["motors"][0]["part1_id"] = "missing"
+        status, body = self.request(
+            "/v1/rigs", method="POST", payload=payload
+        )
+        self.assertEqual(422, status)
+        self.assertFalse(body["ok"])
+        self.assertIn("details", body)
+
+    def test_animation_is_returned(self) -> None:
+        self.state.publish_animation(valid_animation())
+        status, body = self.request("/v1/animations/latest")
+        self.assertEqual(200, status)
+        self.assertEqual("animation", body["kind"])
+        self.assertEqual("Wave", body["name"])
+
+    def test_missing_animation_returns_404(self) -> None:
+        status, body = self.request("/v1/animations/latest")
+        self.assertEqual(404, status)
+        self.assertFalse(body["ok"])
+
+    def test_missing_cutscene_responds_in_the_studio_language(self) -> None:
+        path = "/v1/cinematics/latest?scene_id=empty"
+        russian_status, russian_body = self.request(path, language="ru")
+        english_status, english_body = self.request(path, language="en")
+        self.assertEqual((404, 404), (russian_status, english_status))
+        self.assertIn("выберите нужную сцену", russian_body["error"])
+        self.assertIn("select the scene", english_body["error"])
+
+    def test_retarget_clip_reaches_studio_without_a_target_rig_id(self) -> None:
+        clip = valid_animation()
+        clip["kind"] = "retarget_animation"
+        del clip["rig_id"]
+        del clip["root_part_id"]
+        clip["bones"] = [
+            {"name": pose["part_id"], "deform": True, "rest": pose["transform"]}
+            for pose in clip["keyframes"][0]["poses"]
+        ]
+        self.state.publish_animation(clip)
+        status, body = self.request("/v1/animations/latest")
+        self.assertEqual(200, status)
+        self.assertEqual(clip, body)
+
+        clip["keyframes"][0]["poses"][0]["part_id"] = "other-bone"
+        with self.assertRaisesRegex(ValueError, "one pose for each source bone"):
+            self.state.publish_animation(clip)
+
+    def test_camera_animation_is_returned(self) -> None:
+        self.state.publish_camera_animation(valid_camera_animation())
+        status, body = self.request("/v1/cameras/latest")
+        self.assertEqual(200, status)
+        self.assertEqual("camera_animation", body["kind"])
+        self.assertEqual("IntroShot", body["name"])
+
+    def test_missing_camera_animation_returns_404(self) -> None:
+        status, body = self.request("/v1/cameras/latest")
+        self.assertEqual(404, status)
+        self.assertFalse(body["ok"])
+
+    def test_cinematic_queue_is_independent_from_legacy_rigs(self):
+        self.state.queue_rig(valid_rig())
+        status, body = self.request("/v1/scenes", method="POST", payload=valid_scene())
+        self.assertEqual(202, status)
+        self.assertEqual("cinematic-test", self.state.pop_scene_nowait()["scene_id"])
+        self.assertEqual("test-rig", self.state.pop_rig_nowait()["rig_id"])
+
+    def test_invalid_scene_returns_readable_422(self):
+        payload = valid_scene()
+        payload.pop("origin")
+        status, body = self.request("/v1/scenes", method="POST", payload=payload, language="ru")
+        self.assertEqual(422, status)
+        self.assertIn("Виртуальное начало координат", " ".join(body["details"]))
+        self.assertIsNone(self.state.pop_scene_nowait())
+
+    def test_scene_queue_limit_and_payload_copy(self):
+        payload = valid_scene()
+        self.state.queue_scene(payload)
+        payload["name"] = "changed"
+        self.assertEqual("CinematicScene", self.state.pop_scene_nowait()["name"])
+        for _ in range(3):
+            self.state.queue_scene(valid_scene())
+        status, body = self.request("/v1/scenes", method="POST", payload=valid_scene())
+        self.assertEqual(503, status)
+        self.assertFalse(body["ok"])
+
+    def test_refresh_pending_scene_keeps_latest_and_other_scenes(self):
+        first, other, latest = valid_scene(), valid_scene(), valid_scene()
+        first["correlation_id"], latest["correlation_id"] = "old", "new"
+        other["scene_id"] = "other-scene"
+        for payload in (first, other, latest):
+            self.state.queue_scene(payload)
+        self.assertEqual("new", self.state.pop_scene_nowait(first["scene_id"])["correlation_id"])
+        self.assertIsNone(self.state.pop_scene_nowait(first["scene_id"]))
+        self.assertEqual("other-scene", self.state.pop_scene_nowait()["scene_id"])
+        self.assertIsNone(self.state.pop_scene_nowait())
+
+    def test_prop_only_scene_http_roundtrip(self):
+        payload = valid_scene()
+        payload["actors"], payload["cameras"], payload["export_camera"] = [], [], False
+        payload["environment"]["nodes"] = []
+        status, body = self.request("/v1/scenes", method="POST", payload=payload)
+        self.assertEqual(202, status)
+        received = self.state.pop_scene_nowait()
+        self.assertEqual([], received["actors"])
+        self.assertEqual("TestProp", received["animated_props"][0]["name"])
+
+    def test_cinematic_publication_does_not_replace_legacy_animation(self):
+        self.state.publish_animation(valid_animation())
+        self.state.publish_cinematic(valid_cinematic_animation())
+        status, body = self.request("/v1/cinematics/latest")
+        self.assertEqual(200, status)
+        self.assertEqual("cinematic_animation", body["kind"])
+        self.assertNotIn("environment", body)
+        self.assertEqual("Wave", self.state.latest_animation()["name"])
+        body["name"] = "changed"
+        self.assertEqual("CinematicScene", self.state.latest_cinematic()["name"])
+
+    def test_missing_cinematic_returns_404(self):
+        status, body = self.request("/v1/cinematics/latest")
+        self.assertEqual(404, status)
+
+    def test_named_scenes_keep_independent_exports(self):
+        first, second = valid_cinematic_animation(), valid_cinematic_animation()
+        first["scene_id"], first["name"] = "hall", "Коридор"
+        second["scene_id"], second["name"] = "testProp", "Объект"
+        self.state.publish_cinematic(first)
+        self.state.publish_cinematic(second)
+        for payload in (first, second):
+            status, body = self.request("/v1/cinematics/latest?scene_id=" + payload["scene_id"])
+            self.assertEqual(200, status)
+            self.assertEqual(payload, body)
+        status, body = self.request("/v1/cinematics/latest?scene_id=unknown")
+        self.assertEqual(404, status)
+        self.assertEqual(second, self.state.latest_cinematic())
+        self.state.latest_cinematic("hall")["name"] = "mutated"
+        self.assertEqual("Коридор", self.state.latest_cinematic("hall")["name"])
+
+    def test_scene_export_cache_has_bounded_retention(self):
+        for index in range(10):
+            payload = valid_cinematic_animation()
+            payload["scene_id"] = "scene-" + str(index)
+            self.state.publish_cinematic(payload)
+        self.assertIsNone(self.state.latest_cinematic("scene-0"))
+        self.assertIsNone(self.state.latest_cinematic("scene-1"))
+        self.assertIsNotNone(self.state.latest_cinematic("scene-2"))
+        self.assertIsNotNone(self.state.latest_cinematic("scene-9"))
+
+    def test_large_cinematic_http_and_failed_publication_preserve_previous(self):
+        payload = valid_cinematic_animation()
+        template = payload["cameras"][0]["keyframes"][0]
+        payload["cameras"][0]["keyframes"] = [
+            {**deepcopy(template), "frame": frame, "time": frame / 30}
+            for frame in range(2500)]
+        payload["name"] = "Объект и игрок 😀"
+        payload["frame_end"], payload["duration"] = 2499, 2499 / 30
+        self.assertGreater(len(json.dumps(payload, separators=(",", ":"))), 200_000)
+        self.state.publish_cinematic(payload)
+        status, body = self.request("/v1/cinematics/latest")
+        self.assertEqual(200, status)
+        self.assertEqual(payload, body)
+        invalid = deepcopy(payload)
+        invalid["cameras"][0]["keyframes"][30]["field_of_view"] = 999
+        with self.assertRaises(ValueError):
+            self.state.publish_cinematic(invalid)
+        self.assertEqual(payload, self.state.latest_cinematic())
+
+
+if __name__ == "__main__":
+    unittest.main()

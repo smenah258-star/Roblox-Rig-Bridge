@@ -1,0 +1,43 @@
+# Generated test output and local runtimes
+/artifacts/
+/tools/.runtime/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Personal scenes and assets
+*.rbxl*
+*.rbxm*
+*.blend*
+*.rrbscene
+*.fbx
+*.obj
+*.mtl
+*.gltf
+*.glb
+*.zip
+!tests/fixtures/studio_exact_rig.obj
+/dist/*
+!/dist/RobloxRigBridge-1.0.0.rbxmx
+!/dist/roblox_rig_bridge-1.0.0.zip
+!/dist/SHA256SUMS
+
+# Machine settings and credentials
+.env*
+*.pem
+*.key
+*.pfx
+*.token
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

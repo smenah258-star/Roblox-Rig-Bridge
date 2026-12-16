@@ -1,0 +1,789 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roblox-rig-bridge.local/schema/schema-cinematic-v2.json",
+  "title": "Roblox Rig Bridge cinematic scene metadata v2",
+  "description": "Transforms use Roblox CFrame components in SceneOrigin-local space. Runtime placement is anchor * local; geometry is absent from animation bundles.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/scene"
+    },
+    {
+      "$ref": "#/$defs/bundle"
+    }
+  ],
+  "$defs": {
+    "cframe": {
+      "$ref": "schema-v1.json#/$defs/cframe"
+    },
+    "vector3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      }
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "base": {
+      "type": "object",
+      "required": [
+        "protocol_version",
+        "scene_version",
+        "kind",
+        "coordinate_space",
+        "correlation_id",
+        "scene_id",
+        "name",
+        "fps",
+        "frame_start",
+        "frame_end",
+        "duration",
+        "origin",
+        "actors",
+        "animated_props",
+        "cameras",
+        "export_camera"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": 1
+        },
+        "scene_version": {
+          "const": 2
+        },
+        "coordinate_space": {
+          "const": "SCENE_LOCAL"
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "scene_id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "fps": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 240
+        },
+        "frame_start": {
+          "type": "integer"
+        },
+        "frame_end": {
+          "type": "integer"
+        },
+        "duration": {
+          "type": "number",
+          "minimum": 0
+        },
+        "export_camera": {
+          "type": "boolean"
+        },
+        "origin": {
+          "type": "object",
+          "required": [
+            "id",
+            "cframe"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "name": {
+              "type": "string"
+            },
+            "cframe": {
+              "const": [
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                1
+              ]
+            }
+          }
+        }
+      }
+    },
+    "role": {
+      "enum": [
+        "ACTOR",
+        "PLAYER_PLACEHOLDER",
+        "ANIMATED_PROP"
+      ]
+    },
+    "actor": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "role",
+        "rig_type",
+        "rig"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "rig_type": {
+          "enum": ["MOTOR6D", "SKINNED"]
+        },
+        "rig": {
+          "allOf": [
+            {
+              "$ref": "schema-v1.json#/$defs/rig"
+            },
+            {
+              "type": "object",
+              "required": [
+                "coordinate_space"
+              ],
+              "properties": {
+                "coordinate_space": {
+                  "const": "SCENE_LOCAL"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "class_name",
+        "roblox_path",
+        "local_transform"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "roblox_path": {
+          "$ref": "#/$defs/id"
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "class_name": {
+          "enum": [
+            "Model",
+            "Folder",
+            "Part",
+            "MeshPart",
+            "WedgePart",
+            "CornerWedgePart",
+            "UnionOperation",
+            "IntersectOperation",
+            "NegateOperation",
+            "TrussPart",
+            "Seat",
+            "VehicleSeat",
+            "SpawnLocation"
+          ]
+        },
+        "local_transform": {
+          "$ref": "#/$defs/cframe"
+        },
+        "size": {
+          "$ref": "#/$defs/vector3"
+        },
+        "color": {
+          "$ref": "#/$defs/vector3"
+        },
+        "material": {
+          "type": "string"
+        },
+        "transparency": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "reflectance": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "visual": {
+          "$ref": "schema-v1.json#/$defs/part/properties/visual"
+        },
+        "geometry": {
+          "$ref": "schema-v1.json#/$defs/part/properties/geometry"
+        },
+        "geometry_ref": {
+          "$ref": "schema-v1.json#/$defs/part/properties/geometry_ref"
+        },
+        "decals": {
+          "$ref": "schema-v1.json#/$defs/part/properties/decals"
+        },
+        "texture_ref": {
+          "type": "string"
+        },
+        "texture_id": {
+          "type": "string"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "class_name": {
+                "not": {
+                  "enum": [
+                    "Model",
+                    "Folder"
+                  ]
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "size"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "size"
+                  ]
+                },
+                {
+                  "required": [
+                    "geometry"
+                  ]
+                },
+                { "required": ["geometry_ref"] },
+                { "required": ["decals"] },
+                {
+                  "required": [
+                    "visual"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "not": {
+        "anyOf": [
+          { "required": ["geometry", "geometry_ref"] },
+          {
+            "required": [
+              "motors"
+            ]
+          },
+          {
+            "required": [
+              "animator"
+            ]
+          },
+          {
+            "required": [
+              "animation_controller"
+            ]
+          },
+          {
+            "required": [
+              "world_cframe"
+            ]
+          },
+          {
+            "required": [
+              "cframe"
+            ]
+          }
+        ]
+      }
+    },
+    "visualGroup": {
+      "type": "object",
+      "required": [
+        "nodes"
+      ],
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "maxItems": 10000,
+          "items": {
+            "$ref": "#/$defs/node"
+          }
+        },
+        "textures": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "schema-v1.json#/$defs/texture"
+          }
+        }
+      }
+    },
+    "prop": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/visualGroup"
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "name",
+            "local_transform"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "name": {
+              "$ref": "#/$defs/id"
+            },
+            "local_transform": {
+              "$ref": "#/$defs/cframe"
+            }
+          }
+        }
+      ]
+    },
+    "camera": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "local_transform",
+        "field_of_view"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "local_transform": {
+          "$ref": "#/$defs/cframe"
+        },
+        "field_of_view": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 120
+        }
+      }
+    },
+    "scene": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/base"
+        },
+        {
+          "type": "object",
+          "required": [
+            "environment"
+          ],
+          "properties": {
+            "kind": {
+              "const": "cinematic_scene"
+            },
+            "actors": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/actor"
+              }
+            },
+            "environment": {
+              "$ref": "#/$defs/visualGroup"
+            },
+            "animated_props": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/prop"
+              }
+            },
+            "cameras": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/camera"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "sample": {
+      "type": "object",
+      "required": [
+        "frame",
+        "time",
+        "cframe"
+      ],
+      "properties": {
+        "frame": {
+          "type": "integer"
+        },
+        "time": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cframe": {
+          "$ref": "#/$defs/cframe"
+        },
+        "field_of_view": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "cut": {
+          "type": "boolean",
+          "description": "Hard camera cut at this sample; hold the previous sample until its timestamp."
+        },
+        "player_actor_id": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "track": {
+      "type": "object",
+      "required": [
+        "keyframes"
+      ],
+      "properties": {
+        "keyframes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10000,
+          "items": {
+            "$ref": "#/$defs/sample"
+          }
+        }
+      }
+    },
+    "namedTrack": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/track"
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "name": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        }
+      ]
+    },
+    "actorAnimation": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "role",
+        "animation",
+        "root_motion"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/id"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "animation": {
+          "$ref": "schema-v1.json#/$defs/animation"
+        },
+        "part_bindings": {
+          "type": "array",
+          "maxItems": 2000,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "name": {
+                "$ref": "#/$defs/id"
+              },
+              "parent_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rest_transform": {
+                "$ref": "#/$defs/cframe"
+              },
+              "size": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              },
+              "joint_c0": {
+                "$ref": "#/$defs/cframe"
+              },
+              "joint_c1": {
+                "$ref": "#/$defs/cframe"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "rest_transform"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "size"
+                      ]
+                    }
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "size",
+                    "rest_transform"
+                  ],
+                  "allOf": [
+                    {
+                      "if": {
+                        "required": [
+                          "parent_id"
+                        ],
+                        "properties": {
+                          "parent_id": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "then": {
+                        "required": [
+                          "joint_c0",
+                          "joint_c1"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "allOf": [
+            {
+              "if": {
+                "contains": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "rest_transform"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "size"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "then": {
+                "items": {
+                  "required": [
+                    "rest_transform",
+                    "size"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "root_motion": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/nonCameraTrack"
+            },
+            {
+              "type": "object",
+              "required": [
+                "root_part_id"
+              ],
+              "properties": {
+                "root_part_id": {
+                  "$ref": "#/$defs/id"
+                },
+                "root_part_name": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "bundle": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/base"
+        },
+        {
+          "type": "object",
+          "not": {
+            "required": [
+              "environment"
+            ]
+          },
+          "properties": {
+            "kind": {
+              "const": "cinematic_animation"
+            },
+            "player_start": {
+              "type": "object",
+              "required": ["actor_id", "cframe"],
+              "additionalProperties": false,
+              "properties": {
+                "actor_id": {"$ref": "#/$defs/id"},
+                "cframe": {"$ref": "#/$defs/cframe"}
+              }
+            },
+            "actors": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/actorAnimation"
+              }
+            },
+            "animated_props": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/namedTrack"
+                  },
+                  {
+                    "$ref": "#/$defs/nonCameraTrack"
+                  }
+                ]
+              }
+            },
+            "cameras": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/namedTrack"
+                  },
+                  {
+                    "properties": {
+                      "keyframes": {
+                        "items": {
+                          "required": [
+                            "field_of_view"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "anyOf": [
+            {
+              "properties": {
+                "actors": {
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "properties": {
+                "animated_props": {
+                  "minItems": 1
+                }
+              }
+            },
+            {
+              "properties": {
+                "cameras": {
+                  "minItems": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "nonCameraTrack": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/track"
+        },
+        {
+          "properties": {
+            "keyframes": {
+              "items": {
+                "not": {
+                  "anyOf": [
+                    {"required": ["cut"]},
+                    {"required": ["player_actor_id"]}
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

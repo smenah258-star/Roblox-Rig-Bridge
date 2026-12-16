@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.rbxmx text eol=lf
+*.obj text eol=lf
+*.zip binary

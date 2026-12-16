@@ -1,0 +1,199 @@
+--!strict
+local function bridgeText(ru: string, en: string): string
+	local owner = script and script.Parent
+	return if owner and owner:GetAttribute("RRB_Language") == "ru" then ru else en
+end
+-- Pure contract checks used before Studio import or playback mutations.
+local Validation = {}
+
+local function finite(value: any): boolean
+	return typeof(value) == "number" and value == value and math.abs(value) < math.huge
+end
+type Translator = (string, string) -> string
+
+function Validation.Animation(data: any, translate: Translator?)
+	local t: Translator = translate or bridgeText
+	local function stringValue(value: any, label: string)
+		assert(typeof(value) == "string" and value ~= "", label .. t(": требуется непустая строка", ": expected a non-empty string"))
+	end
+	local function array(value: any, label: string, maximum: number): any
+		assert(typeof(value) == "table" and #value <= maximum, label .. t(": неверный массив / превышен лимит", ": invalid array or length limit exceeded"))
+		for index, _ in value do
+			assert(typeof(index) == "number" and index % 1 == 0 and index >= 1 and index <= #value,
+				label .. t(": требуется последовательный массив", ": expected an array with contiguous indices"))
+		end
+		return value
+	end
+	local function cf(value: any, label: string)
+		array(value, label, 12)
+		assert(#value == 12, label .. t(": ожидаются 12 компонентов CFrame", ": expected 12 CFrame components"))
+		for _, component in value do assert(finite(component), label .. t(": нечисловой / бесконечный компонент", ": a component is not finite")) end
+		local r = { {value[4],value[5],value[6]}, {value[7],value[8],value[9]}, {value[10],value[11],value[12]} }
+		for i = 1, 3 do
+			for j = 1, 3 do
+				local dot = 0
+				for k = 1, 3 do dot += r[k][i]*r[k][j] end
+				assert(math.abs(dot - (if i == j then 1 else 0)) < 1e-4, label .. t(": масштабирование и скос не поддерживаются", ": scale and shear are unsupported"))
+			end
+		end
+		local a, b, c = r[1], r[2], r[3]
+		local determinant = a[1]*(b[2]*c[3]-b[3]*c[2])-a[2]*(b[1]*c[3]-b[3]*c[1])+a[3]*(b[1]*c[2]-b[2]*c[1])
+		assert(math.abs(determinant-1) < 1e-4, label .. t(": отражение не поддерживается", ": reflections are unsupported"))
+	end
+
+	assert(typeof(data) == "table" and data.kind == "cinematic_animation"
+		and data.protocol_version == 1 and data.scene_version == 2
+		and data.coordinate_space == "SCENE_LOCAL", t("Неподдерживаемый формат катсцены или система координат", "Unsupported cutscene metadata format or coordinate space."))
+	stringValue(data.scene_id, "scene_id")
+	stringValue(data.name, "name")
+	stringValue(data.correlation_id, "correlation_id")
+	assert(finite(data.fps) and data.fps > 0 and data.fps <= 240, t("Общая частота кадров должна быть больше 0 и не выше 240", "FPS must be greater than 0 and at most 240."))
+	assert(finite(data.frame_start) and finite(data.frame_end)
+		and data.frame_start % 1 == 0 and data.frame_end % 1 == 0 and data.frame_end >= data.frame_start,
+		t("Некорректный общий диапазон кадров", "Invalid frame range."))
+	assert(finite(data.duration) and data.duration >= 0, t("Неверная длительность катсцены", "Invalid duration."))
+	assert(typeof(data.origin) == "table", t("Отсутствует начало координат катсцены", "The SceneOrigin metadata is missing."))
+	stringValue(data.origin.id, "origin.id")
+	cf(data.origin.cframe, "SceneOrigin")
+	local identity = {0,0,0,1,0,0,0,1,0,0,0,1}
+	for index, component in data.origin.cframe do
+		assert(math.abs(component-identity[index]) < 1e-6, t("Начало координат катсцены должно быть без смещения и поворота", "The animation SceneOrigin must be an identity transform."))
+	end
+	assert(data.environment == nil, t("Окружение нельзя включать в экспорт анимации", "The animation export must omit the environment."))
+	assert(data.world_cframe == nil and data.source_world_cframe == nil and data.world_transform == nil,
+		t("Положение в мировых координатах нельзя включать в данные анимации", "The animation data must omit world placement."))
+	local ids, rigIds = {}, {}
+	local trackCount = 0
+	local function track(value: any, label: string, camera: boolean): any
+		assert(typeof(value) == "table", label .. t(": нет дорожки", ": track is missing"))
+		local keys = array(value.keyframes, label .. ".keyframes", 10000)
+		assert(#keys > 0, label .. t(": нет кадров", ": no animation samples"))
+		local previous = -1
+		for index, key in keys do
+			assert(typeof(key) == "table" and finite(key.time) and finite(key.frame)
+				and key.frame % 1 == 0 and key.time >= 0 and key.time > previous, label .. t(": кадры должны идти по порядку", ": samples must be strictly ordered"))
+			previous = key.time
+			assert(math.abs(key.time-(key.frame-data.frame_start)/data.fps) < 1e-6, label .. t(": кадр или время отличаются от общей сцены", ": frame and timestamp differ from the cutscene timeline"))
+			cf(key.cframe, label .. ".cframe")
+			if camera then assert(finite(key.field_of_view) and key.field_of_view >= 1 and key.field_of_view <= 120, t("Угол обзора камеры должен быть от 1 до 120 градусов", "Camera FOV must be between 1 and 120.")) end
+			if key.cut ~= nil then assert(camera and typeof(key.cut) == "boolean", t("Для переключения камеры нужно логическое значение", "Camera cut must be a boolean.")) end
+			if key.player_actor_id~=nil then assert(camera and typeof(key.player_actor_id)=="string",t("Привязка к игроку допустима только у камеры", "Player binding is only supported on camera tracks.")) end
+		end
+		return keys
+	end
+	for _, group in {"actors", "animated_props", "cameras"} do
+		for _, item in array(data[group], group, 64) do
+			trackCount += 1
+			assert(typeof(item) == "table", group .. t(": неверный объект", ": invalid object"))
+			stringValue(item.id, group .. ".id")
+			stringValue(item.name, group .. ".name")
+			assert(not ids[item.id], t("Повторяется идентификатор персонажа / предмета / камеры: ", "Duplicate actor, prop, or camera ID: ") .. item.id)
+			ids[item.id] = true
+			if group == "actors" then
+				assert(table.find({"ACTOR","PLAYER_PLACEHOLDER","ANIMATED_PROP"}, item.role), t("Неподдерживаемая роль персонажа", "Unsupported actor role."))
+				local keys = track(item.root_motion, item.name, false)
+				local animation = item.animation
+				assert(typeof(animation) == "table" and animation.kind == "animation" and animation.protocol_version == 1,
+					item.name .. t(": нет анимации суставов", ": missing Motor6D animation"))
+				stringValue(animation.rig_id, item.name .. ".rig_id")
+				assert(not rigIds[animation.rig_id], t("Повторяется идентификатор рига", "Duplicate rig ID."))
+				rigIds[animation.rig_id] = true
+				assert(animation.fps == data.fps and animation.root_part_id == item.root_motion.root_part_id, t("Участник и сцена используют разные частоты кадров или корневые узлы", "The actor FPS or root ID differs from the cutscene."))
+				stringValue(animation.root_part_id, "root_part_id")
+				local poses = array(animation.keyframes, item.name .. ".poses", 10000)
+				assert(#poses > 0, t("В анимации участника нет поз", "The actor animation contains no poses."))
+				local byId = nil
+				if item.part_bindings then
+					byId = {}
+					local bindings = array(item.part_bindings, "part_bindings", 2000)
+					local hasRest = false
+					for _, binding in bindings do
+						if typeof(binding) == "table" and (binding.rest_transform or binding.size) then hasRest = true end
+					end
+					for _, binding in bindings do
+						assert(typeof(binding) == "table", t("Для привязки частей укажите имена и родителей", "part_bindings: expected a name and parent binding"))
+						stringValue(binding.id, "binding.id")
+						stringValue(binding.name, "binding.name")
+						if hasRest then
+							cf(binding.rest_transform, "rest_transform")
+							array(binding.size, "size", 3)
+							assert(#binding.size == 3, t("Размер части должен содержать три компонента", "Part size must have three components."))
+							for _, dimension in binding.size do assert(finite(dimension) and dimension > 0, t("Размер части должен быть положительным", "Part size must be positive.")) end
+							if binding.parent_id then cf(binding.joint_c0, "joint_c0"); cf(binding.joint_c1, "joint_c1") end
+						end
+						assert(not byId[binding.id], t("Повторяется идентификатор привязки части", "Duplicate part binding ID."))
+						byId[binding.id] = binding
+					end
+					assert(byId[animation.root_part_id] and not byId[animation.root_part_id].parent_id, t("Укажите корневую часть без родителя", "The root binding is missing or has a parent."))
+					for _, binding in item.part_bindings do
+						local parent, visited = binding.parent_id, {[binding.id] = true}
+						while parent do
+							assert(byId[parent] and not visited[parent], t("В привязках частей нет родителя или обнаружен цикл", "The part bindings have a missing parent or a cycle."))
+							visited[parent] = true
+							parent = byId[parent].parent_id
+						end
+					end
+				end
+				local previousPoseTime = -1
+				for index, poseKey in poses do
+					assert(typeof(poseKey) == "table", item.name .. t(": требуется ключевой кадр позы", ": expected a pose keyframe"))
+					assert(finite(poseKey.frame) and finite(poseKey.time) and poseKey.time >= 0
+						and math.abs(poseKey.time-(poseKey.frame-data.frame_start)/data.fps) < 1e-6, t("Кадр или время участника отличаются от общей сцены", "The actor frame and timestamp differ from the cutscene timeline."))
+					assert(poseKey.frame % 1 == 0 and poseKey.time > previousPoseTime, t("Время поз участника должно возрастать", "Actor pose timestamps must increase."))
+					previousPoseTime = poseKey.time
+					local poseIds = {}
+					for _, pose in array(poseKey.poses, item.name .. ".poses", 2000) do
+						assert(typeof(pose) == "table", item.name .. t(": требуется поза сустава", ": expected a Motor6D pose"))
+						stringValue(pose.part_id, "pose.part_id")
+						if byId then assert(byId[pose.part_id] and byId[pose.part_id].parent_id, t("Поза не соответствует привязке части", "Pose does not match a part binding.")) end
+						assert(not poseIds[pose.part_id], t("Повторяется поза части", "Duplicate part pose."))
+						poseIds[pose.part_id] = true
+						cf(pose.transform, "Motor6D.Transform")
+					end
+				end
+			else
+				track(item, item.name, group == "cameras")
+			end
+		end
+	end
+	assert(typeof(data.export_camera) == "boolean", t("Для экспорта камеры нужно логическое значение", "export_camera must be a boolean."))
+	assert(not data.export_camera or #data.cameras > 0, t("Экспорт камеры включён, но камера не выбрана", "Camera export is enabled but the camera is missing."))
+	assert(trackCount > 0, t("Нет анимации для импорта: экспортируйте персонажа, подвижный предмет или камеру. Окружение обратно не экспортируется.", "No animation to import. Export an actor, moving prop, or camera from Blender."))
+	local players={}
+	for _, actor in data.actors do if actor.role=="PLAYER_PLACEHOLDER" then table.insert(players,actor) end end
+	assert(#players<=1,t("В катсцене можно назначить одного игрока. Добавьте остальные риги как персонажей", "A cutscene can contain one player rig. Use the other rigs as NPCs."))
+	if data.player_start~=nil then
+		assert(typeof(data.player_start)=="table",t("Неверная точка старта игрока", "Invalid player start."))
+		assert(#players==1 and data.player_start.actor_id==players[1].id,t("Точка старта должна ссылаться на риг игрока", "The player start must reference the player rig."))
+		cf(data.player_start.cframe,t("Точка старта игрока", "Player start"))
+	end
+	for _, camera in data.cameras do
+		for _, key in camera.keyframes do
+			if key.player_actor_id~=nil then assert(#players==1 and key.player_actor_id==players[1].id,t("Камера ссылается на неизвестного игрока", "The camera references an unknown player rig.")) end
+		end
+	end
+end
+
+function Validation.Normalize(data: any, translate: Translator?): any
+	Validation.Animation(data, translate)
+	local function copy(value: any): any
+		if typeof(value) ~= "table" then return value end
+		local result = {}
+		for key, item in value do result[key] = copy(item) end
+		return result
+	end
+	local result = {}
+	for _, key in {"protocol_version","scene_version","kind","coordinate_space","correlation_id",
+		"scene_id","name","fps","frame_start","frame_end","duration","origin","export_camera",
+		"actors","animated_props","cameras","player_start"} do result[key] = copy(data[key]) end
+	local duration = 0
+	local function include(track: any) duration = math.max(duration, track.keyframes[#track.keyframes].time) end
+	for _, actor in result.actors do include(actor.animation); include(actor.root_motion) end
+	for _, prop in result.animated_props do include(prop) end
+	for _, camera in result.cameras do include(camera) end
+	result.duration = duration
+	result.frame_end = result.frame_start + math.ceil(duration*result.fps-1e-7)
+	return result
+end
+
+return Validation
