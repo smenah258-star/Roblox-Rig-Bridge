@@ -27,6 +27,7 @@ from .geometry import geometry_source
 from .rig_import import decode_metadata, import_rig, repair_legacy_mesh_parents
 from .studio_obj_import import replace_proxies_from_studio_obj
 from . import cinematic_ui
+from .cinematic_scene import repair_prop_parents
 from . import registration
 from .release_info import ADDON_VERSION
 from .ui_language import tr, message as ui_message, sync_language, localized_enum, register_class, current_language
@@ -126,6 +127,7 @@ def _process_import_queue() -> float | None:
     if _REPAIR_MESH_PARENTS:
         _REPAIR_MESH_PARENTS = False
         sync_language(bpy.context.scene.rrb_settings)
+        repair_prop_parents()
         count = repair_legacy_mesh_parents()
         if count:
             _log("INFO", tr('Меши существующих ригов привязаны к скелетам: {}', count))

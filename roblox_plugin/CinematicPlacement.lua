@@ -18,13 +18,14 @@ function Placement.Read(config: Instance?): any
 	return {OffsetMode=mode, Offset=CFrame.new(p)*CFrame.fromOrientation(math.rad(r.X),math.rad(r.Y),math.rad(r.Z))}
 end
 
-function Placement.Settings(options: any): (boolean, CFrame)
+function Placement.Settings(options: any, relocated: boolean?): (boolean, CFrame)
 	local offset = options.Offset or CFrame.identity
 	assert(typeof(offset)=="CFrame", bridgeText("Offset должен быть CFrame", "Offset must be a CFrame"))
 	local mode = options.OffsetMode
 	assert(mode==nil or mode=="Auto" or mode=="Manual", bridgeText("Задайте OffsetMode как Auto или Manual", "OffsetMode must be Auto or Manual"))
-	-- Preserve an existing nonzero offset from an older trigger.
-	local automatic = mode=="Auto" or (mode==nil and offset==CFrame.identity)
+	-- Preserve authored height at the original location, including edit preview.
+	-- A relocated shot can fit the new floor unless an exact offset was supplied.
+	local automatic = mode=="Auto" or (mode==nil and relocated==true and offset==CFrame.identity)
 	return automatic, if automatic then CFrame.identity else offset
 end
 
@@ -82,7 +83,11 @@ local function geometry(view: any, normal: Vector3)
 		local pivot=if object:IsA("Model") then object:GetPivot() else object.CFrame
 		local pieces={}
 		table.insert(signature,prop.data.id)
-		local parts=prop.parts or (if object:IsA("Model") then object:GetDescendants() else {object})
+		local parts=prop.parts
+		if not parts then
+			parts=object:GetDescendants()
+			if object:IsA("BasePart") then table.insert(parts,object) end
+		end
 		for _,part in parts do
 			if not part:IsA("BasePart") then continue end
 			local bounds=shape(part,signature)
@@ -120,20 +125,33 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 		if same then return last.sites end
 	end
 
-	-- Keep the lowest point in each patch of the path. No floor queries per frame.
-	local patches: any = {}
-	local function record(frame: CFrame, height: number)
+	-- Keep tracks separate. A deliberate dive must not replace another actor's
+	-- foot contact in the same patch. Cache only scene-local measurements.
+	local function newTrack()
+		return {patches={},top=-math.huge,lowestTop=math.huge}
+	end
+	for _,rig in actors do rig.track=newTrack() end
+	for _,prop in props do prop.track=newTrack() end
+	local cameraTrack=newTrack()
+	local function finishPose(track: any)
+		if track.top > -math.huge then track.lowestTop=math.min(track.lowestTop,track.top) end
+		track.top=-math.huge
+	end
+	local function record(track: any, frame: CFrame, height: number)
 		local point=frame.Position
-		local bottom=point:Dot(normal)-height
+		local y=point:Dot(normal)
+		track.top=math.max(track.top,y+height)
+		local bottom=y-height
+		local patches=track.patches
 		local x,z=math.floor(point.X/2),math.floor(point.Z/2)
 		local row=patches[x]
 		if not row then row={}; patches[x]=row end
 		if not row[z] or row[z].bottom>bottom then row[z]={point=point,bottom=bottom} end
 	end
-	local function part(frame: CFrame, bounds: any)
+	local function part(track: any, frame: CFrame, bounds: any)
 		if not bounds then return end
 		local v=frame:VectorToObjectSpace(normal)*bounds.half
-		record(frame, if bounds.rounded then v.Magnitude else math.abs(v.X)+math.abs(v.Y)+math.abs(v.Z))
+		record(track, frame, if bounds.rounded then v.Magnitude else math.abs(v.X)+math.abs(v.Y)+math.abs(v.Z))
 	end
 	local positions: any = {}
 	local function sample(time: number)
@@ -142,29 +160,32 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 			local actor=rig.actor
 			local root=actor.delta*samples.actors[actor.data.id].cframe
 			positions[actor.root]=root
-			part(root,rig.root)
+			part(rig.track,root,rig.root)
 			local poses=runtime.SamplePoses(actor.data.animation,time)
 			for _,joint in rig.joints do
 				local edge=joint.edge
 				local frame=positions[edge.a]*joint.c0*(poses[edge.id] or CFrame.identity)*edge.c1
 				positions[edge.b]=frame
-				part(frame,joint.shape)
+				part(rig.track,frame,joint.shape)
 			end
 			for _,extra in rig.extras do
 				local edge=extra.edge
 				local frame=(positions[edge.a] or root)*edge.offset
 				positions[edge.b]=frame
-				part(frame,extra.shape)
+				part(rig.track,frame,extra.shape)
 			end
+			finishPose(rig.track)
 		end
 		for _,prop in props do
 			local pivot=samples.animated_props[prop.id].cframe
-			for _,piece in prop.pieces do part(pivot*piece.offset,piece.shape) end
+			for _,piece in prop.pieces do part(prop.track,pivot*piece.offset,piece.shape) end
+			finishPose(prop.track)
 		end
 		local camera=data.cameras[1] and samples.cameras[data.cameras[1].id]
 		if camera then
 			local delta=if camera.player_actor_id then runtime.PlayerDelta(data,camera.player_actor_id) else CFrame.identity
-			record(delta*camera.cframe,0.1)
+			record(cameraTrack,delta*camera.cframe,0.1)
+			finishPose(cameraTrack)
 		end
 	end
 	local previous=0
@@ -175,7 +196,17 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 		previous=time
 	end
 	local sites={}
-	for _,row in patches do for _,site in row do table.insert(sites,site) end end
+	local function append(group: any)
+		for _,row in group.patches do
+			for _,site in row do
+				site.lowestTop=group.lowestTop
+				table.insert(sites,site)
+			end
+		end
+	end
+	for _,rig in actors do append(rig.track) end
+	for _,prop in props do append(prop.track) end
+	if #sites==0 then append(cameraTrack) end
 	table.sort(sites,function(a,b) return a.bottom<b.bottom end)
 	cache[key]={signature=signature,sites=sites}
 	return sites
@@ -209,12 +240,17 @@ function Placement.Raise(anchor: CFrame, reference: CFrame, data: any, view: any
 	-- or higher storey just because a limb crosses its horizontal bounds.
 	local probeY=if ground then math.min(top,ground+1) else top
 	local sites=measure(data,runtime,view,anchor:VectorToObjectSpace(up),key)
-	local lift=0
-	for i=1,math.min(32,#sites) do
-		local site=sites[i]
+	local lift,probes=0,0
+	for _,site in sites do
+		-- A fully submerged pose is authored motion, not a contact point.
+		-- Skip its entire track, including the transition back through the floor.
+		local lowestTop=anchor.Position.Y+site.lowestTop
+		if ground and lowestTop<ground-1e-4 then continue end
 		local point=(anchor*CFrame.new(site.point)).Position
 		local floor=floorAt(point,probeY) or ground
-		if floor then lift=math.max(lift,floor-anchor.Position.Y-site.bottom) end
+		if floor and lowestTop>=floor-1e-4 then lift=math.max(lift,floor-anchor.Position.Y-site.bottom) end
+		probes+=1
+		if probes==32 then break end
 	end
 	-- Do not pull jumps, flying actors or intentionally high scenes down.
 	if lift<=1e-4 then return anchor end

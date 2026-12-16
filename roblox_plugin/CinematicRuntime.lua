@@ -81,6 +81,28 @@ local function rootPart(target: Instance, actor: any): BasePart?
 	return if named and named:IsA("BasePart") then named else target.PrimaryPart
 end
 
+-- Part.CFrame does not carry loose descendants. Bind them once in the same
+-- Part frame used by the exporter, so seeking never integrates previous poses.
+function Runtime.PropMover(target: any): (CFrame) -> ()
+	if target:IsA("Model") then
+		return function(frame: CFrame) target:PivotTo(frame) end
+	end
+	local offsets, pivots = {}, {}
+	local base = target.CFrame
+	for _, child in target:GetDescendants() do
+		if child:IsA("BasePart") then
+			offsets[child] = base:ToObjectSpace(child.CFrame)
+		elseif child:IsA("Model") and not child.PrimaryPart then
+			pivots[child] = base:ToObjectSpace(child:GetPivot())
+		end
+	end
+	return function(frame: CFrame)
+		target.CFrame = frame
+		for part, offset in offsets do part.CFrame = frame * offset end
+		for model, offset in pivots do model.WorldPivot = frame * offset end
+	end
+end
+
 function Runtime.Apply(data: any, samples: any, anchor: any, bindings: any, offsets: any?)
 	bindings = bindings or {}
 	local frame = anchorFrame(anchor)
@@ -102,7 +124,8 @@ function Runtime.Apply(data: any, samples: any, anchor: any, bindings: any, offs
 		local target = (bindings.Props or {})[prop.id]
 		if target then
 			local world = frame * samples.animated_props[prop.id].cframe
-			if target:IsA("Model") then target:PivotTo(world) else target.CFrame = world end
+			local move = (offsets and offsets[target]) or Runtime.PropMover(target)
+			move(world)
 		end
 	end
 	local camera = bindings.Camera
@@ -133,6 +156,10 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 			assert(root, bridgeText("Отсутствует корень персонажа: ", "Missing actor root: ") .. actor.name)
 			offsets[actor.id] = root.CFrame:ToObjectSpace(target:GetPivot())
 		end
+	end
+	for _, prop in data.animated_props do
+		local target = (bindings.Props or {})[prop.id]
+		if target then offsets[target] = Runtime.PropMover(target) end
 	end
 	local camera = bindings.Camera
 	local previous = if camera then {

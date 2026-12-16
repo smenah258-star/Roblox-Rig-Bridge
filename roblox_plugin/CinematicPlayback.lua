@@ -241,6 +241,25 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		if #errors>0 then error(table.concat(errors,"; "),0) end
 	end
 	local function freeze()
+		-- Bind only on the visual copy, never during the server's preflight.
+		for _,prop in self.props do
+			local object=prop.object
+			if runtime.PropMover then
+				prop.move=runtime.PropMover(object)
+			elseif object:IsA("Model") then
+				prop.move=function(frame) object:PivotTo(frame) end
+			else
+				-- Previously imported results keep their own older PlaybackAdapter.
+				-- Carry every loose part without rewriting the stored adapter.
+				local offsets={}
+				for _,part in prop.parts do
+					offsets[part]=if part==object then CFrame.identity else object.CFrame:ToObjectSpace(part.CFrame)
+				end
+				prop.move=function(frame)
+					for part,offset in offsets do part.CFrame=frame*offset end
+				end
+			end
+		end
 		-- Disable the live engine's joint solver, as edit-preview clones already
 		-- do. Otherwise Animator's batched Transform and assembly physics can
 		-- overwrite the direct sampled CFrames after PreSimulation.
@@ -307,7 +326,7 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		end
 		for _, prop in self.props do
 			local frame=self.Anchor*samples.animated_props[prop.data.id].cframe
-			if prop.object:IsA("Model") then prop.object:PivotTo(frame) else prop.object.CFrame=frame end
+			prop.move(frame)
 		end
 	end
 	function self.Restore(positions: boolean?)

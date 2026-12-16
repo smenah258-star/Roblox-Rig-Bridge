@@ -417,9 +417,9 @@ local function play(player, value, anchor, options, atPlayer, configured)
 		end
 	end
 	local marker=if typeof(anchor)=="Instance" then anchor else nil
+	local automatic,offset=Placement.Settings(options,atPlayer or anchor~=nil)
 	anchor=resolvedAnchor
 	local reference=anchor
-	local automatic,offset=Placement.Settings(options)
 	-- Read-only compatibility validation. Never Begin/Apply against live objects.
 	local preview=Playback.New(data,anchor,bindings,runtime)
 	if atPlayer then

@@ -82,7 +82,13 @@ Bridge.Trigger(player, "Intro", {
 | `Player` | Sample the spawned character's HumanoidRootPart. Align the first player pose, or the scene origin if no player role exists. |
 | `Anchor` | Align the scene origin to a BasePart, Attachment, Model or CFrame. Pass a different marker on each call to reuse the scene. Moving the marker later does not move an active shot. |
 
-Actors, props and camera paths share a placement transform. **Auto** raises the entire shot when the sampled bounds intersect the floor. **Manual** uses `Offset` in the selected frame's local space. Use `OffsetMode = "Manual", Offset = CFrame.identity` for exact positioning. Preview uneven floors, airborne motion and unusual meshes. Automatic placement estimates clearance, and does not solve arbitrary collisions.
+Actors, props and camera paths move together. Nested parts of a rigid prop follow one Blender control. Animate the prop Empty to move the entire object.
+
+- **Default** keeps the authored height in edit preview and at the original location. Player and anchor placement use automatic floor fitting.
+- **Auto** enables floor fitting at every location. If an actor or prop goes completely below the floor at any sampled pose, its path is excluded from the calculation so it can emerge through the floor. The camera alone cannot lift visible actors or props. Check uneven floors and large meshes in Studio.
+- **Manual** applies only the local position and rotation you enter. Reset both to zero for exact placement in any mode. The equivalent API options are `OffsetMode = "Manual", Offset = CFrame.identity`.
+
+Previously saved **Auto** settings remain in effect. Switch to **Default** and save to restore authored height at the original location.
 
 ### Multiplayer and standalone animations
 

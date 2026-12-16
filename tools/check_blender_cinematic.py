@@ -33,6 +33,7 @@ TESTS = (
     "blender_cinematic_actor_fit_test.py",
     "blender_cinematic_npc_camera_test.py",
     "blender_cinematic_prop_participants_test.py",
+    "blender_cinematic_prop_motion_test.py",
 )
 
 

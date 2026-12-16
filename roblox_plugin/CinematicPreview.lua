@@ -60,7 +60,7 @@ return function(deps: any): any
 				local clone = cloneForPreview(source, nil)
 				sanitize(clone)
 				clone.Parent = self.folder
-				table.insert(self.props, {data=prop, object=clone})
+				table.insert(self.props, {data=prop, object=clone, move=Runtime.PropMover(clone)})
 				sources[source] = true
 			end
 			if deps.placement then
@@ -105,7 +105,7 @@ return function(deps: any): any
 			end
 			for _, prop in self.props do
 				local world = anchor*samples.animated_props[prop.data.id].cframe
-				if prop.object:IsA("Model") then prop.object:PivotTo(world) else prop.object.CFrame = world end
+				prop.move(world)
 			end
 			if useCamera and #data.cameras > 0 then
 				local camera = workspace.CurrentCamera

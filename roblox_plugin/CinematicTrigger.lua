@@ -18,9 +18,12 @@
 --            Without a player role, align the scene origin to HumanoidRootPart.
 -- Anchor     Начало сцены совпадает с Part, Attachment, Model или CFrame. Передавайте маркер
 --            нужной локации при каждом запуске. Pass the selected marker on each call.
--- OffsetMode "Auto" поднимает сцену над полом. "Manual" применяет только Offset.
---            Auto raises the whole shot to clear the floor. Manual uses the exact offset.
---            Omit both from Trigger to follow the Studio panel.
+-- OffsetMode По умолчанию Original сохраняет высоту из Blender, Player и Anchor учитывают пол.
+--            By default Original preserves authored height. Player and Anchor fit the floor.
+--            "Auto" учитывает пол в любом режиме. "Manual" применяет только Offset.
+--            Auto fits the floor everywhere. Manual applies only Offset.
+--            Omit both options to follow the Studio panel. For exact placement in any mode:
+-- bridge.Trigger(player, __RRB_SCENE__, {Mode="Player", OffsetMode="Manual", Offset=CFrame.identity})
 -- Offset     Локальный сдвиг и поворот, например CFrame.new(0, 0, -2) * CFrame.Angles(0, math.rad(90), 0).
 --            Local offset from the selected frame. Passing Offset alone selects Manual.
 -- bridge.Trigger(player, __RRB_SCENE__, {Mode="Player", OffsetMode="Auto"})

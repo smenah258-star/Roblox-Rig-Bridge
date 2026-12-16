@@ -475,10 +475,41 @@ def _import_visual_group(group: dict, collection: bpy.types.Collection,
     parent_scene = _matrix(group["local_transform"], scale) if "local_transform" in group else Matrix.Identity(4)
     for node in group["nodes"]:
         node_id = node["id"]
-        parent_id = node.get("parent_id")
+        # A prop has one animated transform. Every visual follows the handle
+        # directly, even when Studio nests a Part under another Part.
+        parent_id = None if role == "PROP_VISUAL" else node.get("parent_id")
         reference = transforms[parent_id] if parent_id else parent_scene
         _set_parent(objects[node_id], objects[parent_id] if parent_id else parent,
                     reference.inverted() @ transforms[node_id])
+
+
+def repair_prop_parents() -> int:
+    """Flatten old Studio prop visuals once, preserving their local bases and keys on the handle."""
+    changes = []
+    for obj in bpy.data.objects:
+        if obj.get("rrb_scene_role") != "PROP_VISUAL" or obj.parent is None:
+            continue
+        parent = obj.parent
+        if parent.get("rrb_scene_role") != "PROP_VISUAL":
+            continue
+        scene_id = obj.get("rrb_scene_id")
+        inverse = obj.matrix_parent_inverse.copy()
+        node = obj
+        while node and node.get("rrb_scene_role") == "PROP_VISUAL":
+            # Leave hand-built, linked, constrained or independently keyed hierarchies alone.
+            if (not scene_id or node.get("rrb_scene_id") != scene_id or "rrb_reference_transform" not in node
+                    or node.library or node.override_library or node.parent_type != "OBJECT"
+                    or node.animation_data or node.constraints):
+                break
+            if node != obj:
+                inverse = node.matrix_parent_inverse @ node.matrix_basis @ inverse
+            node = node.parent
+        if node and node.get("rrb_scene_role") == "PROP" and node.get("rrb_scene_id") == scene_id:
+            changes.append((obj, node, inverse))
+    for obj, handle, inverse in changes:
+        obj.parent = handle
+        obj.matrix_parent_inverse = inverse
+    return len(changes)
 
 
 def missing_camera_ids(origin):

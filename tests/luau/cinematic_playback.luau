@@ -411,6 +411,62 @@ for _=1,2 do
 	close(previewCamera.CFrame,savedCamera,"Preview did not restore camera")
 end
 edit.Destroy()
+-- A Studio prop may itself be a Part containing loose geometry. Use its CFrame
+-- even with a custom PivotOffset and move the nested Model pivot as well.
+do
+	local source=world.instance("Part","Shell",world.workspace)
+	local child=world.instance("MeshPart","Core",source)
+	local group=world.instance("Model","Group",child)
+	local tip=world.instance("Part","Tip",group)
+	local rest=CF.new(23,8,-5)*CF.Angles(.4,.7,.8)
+	local offset=CF.new(1,.3,-.8)*CF.Angles(.6,-.9,.1)
+	local pivot=CF.new(.4,2,1)
+	source.PivotOffset=CF.new(1,2,3)
+	source.CFrame,child.CFrame,group.WorldPivot,tip.CFrame=rest,rest,rest*pivot,rest*offset
+	local id=propsOnly.animated_props[1].id
+	local bindings={Actors={},Props={[id]=source}}
+	local function verify(object,expected)
+		close(object.CFrame,expected,"Incorrect prop frame")
+		close(object.Core.CFrame,expected,"Concentric child detached")
+		close(object.Core.Group:GetPivot(),expected*pivot,"Detached nested model pivot")
+		close(object.Core.Group.Tip.CFrame,expected*offset,"Detached nested part")
+	end
+	local previousRay=world.workspace.Raycast
+	function world.workspace:Raycast() error("Original preview must keep authored height") end
+	local controller=previewFactory({runtime=runtime,timeline=Timeline,validation=Validation,
+		placement=root.CinematicPlacement.Module,newMask=playback.NewVisibilityMask,
+	}).New(propsOnly,anchor,bindings,function(message) error(message) end)
+	for _,t in {.4,.95,.1,0,.4} do
+		controller.Seek(t)
+		local copy=world.workspace:FindFirstChild("RRB_CinematicPreview").Shell
+		verify(copy,anchor*runtime.Sample(propsOnly,t).animated_props[id].cframe)
+		verify(source,rest)
+	end
+	controller.Destroy()
+	world.workspace.Raycast=previousRay
+	verify(source,rest)
+	-- An existing result may use the previous embedded PlaybackAdapter.
+	local legacy=table.clone(runtime)
+	legacy.PropMover=nil
+	local view=playback.New(propsOnly,anchor,bindings,legacy)
+	view.Begin()
+	for _,time in {.9,.1,.75} do
+		view.Apply(time)
+		local expected=anchor*runtime.Sample(propsOnly,time).animated_props[id].cframe
+		close(child.CFrame,expected,"Legacy prop core detached")
+		close(tip.CFrame,expected*offset,"Legacy prop tip detached")
+	end
+	view.Restore()
+	verify(source,rest)
+	local samples=runtime.Sample(propsOnly,.4)
+	runtime.Apply(propsOnly,samples,anchor,bindings)
+	verify(source,anchor*samples.animated_props[id].cframe)
+	local other=CF.new(-4,8,70)*CF.Angles(0,1.2,0)
+	runtime.Apply(propsOnly,samples,other,bindings)
+	verify(source,other*samples.animated_props[id].cframe)
+	source:Destroy()
+	print("RRB_NESTED_PROP_OK: edit scrubbing, original height, custom pivot, nested model, legacy and standalone adapters")
+end
 preview.Seek(.4)
 cloneFolder=world.workspace:FindFirstChild("RRB_CinematicPreview")
 run.running=true

@@ -93,6 +93,10 @@ local hrp=character.HumanoidRootPart
 hrp.CFrame=CF.new(93,17,6)*CF.Angles(0,1.3,0)
 local testProp=make("Part","TestProp",world.workspace)
 testProp.CFrame=CF.new(-10,3,0)
+local inner=make("Part","Inner",testProp)
+local tip=make("MeshPart","Tip",inner)
+local tipOffset=CF.new(.5,-.25,.43)*CF.Angles(.1,.4,1)
+inner.CFrame,tip.CFrame=testProp.CFrame,testProp.CFrame*tipOffset
 make("ObjectValue",data.animated_props[1].id,links).Value=testProp
 local other=make("Player","Spectator",viewer.Parent)
 viewer.UserId,other.UserId=101,202
@@ -393,12 +397,31 @@ function world.workspace:Raycast(origin,dir,params)
 	return {Position=Host.Vector3.new(origin.X,floorY,origin.Z), Normal=Host.Vector3.new(0,1,0)}
 end
 marker.CanCollide=false
+-- Automatic fitting is opt-in at the authored location. A deliberate low
+-- pose must not trigger even a small floor adjustment on a normal round trip.
+do
+	local before=rays
+	floorY=authored[2]
+	local original=bridge.Trigger(viewer,result,{Mode="Original",Audience="All"})
+	close(world.messages[#world.messages][4],authored)
+	assert(before==rays)
+	for _,client in {a,b} do
+		client.render(original.StartTime+.75)
+		local copy=client.view().TestProp
+		close(copy.CFrame,authored*runtime.Sample(floorData,.75).animated_props[falling.id].cframe)
+		close(copy.Inner.CFrame,copy.CFrame)
+		close(copy.Inner.Tip.CFrame,copy.CFrame*tipOffset)
+	end
+	original.Stop()
+	clear()
+end
 for i,mode in {"Anchor","Anchor","Original","Player"} do
 	marker.CFrame=CF.new(87*i,i*13,-100)*CF.Angles(0,i*0.7,0)
 	local base=if mode=="Original" then authored elseif mode=="Player" then target else marker.CFrame
 	floorY=base[2]-(if i==2 then 1.5 else 0)
 	local count=sampleCount
 	local auto=bridge.Trigger(viewer,result,{Mode=mode,Anchor=if mode=="Anchor" then marker else nil,Audience="All",
+		OffsetMode=if mode=="Original" or i==2 then "Auto" else nil,
 		BeforeBegin=function()
 			-- Count only the server's preflight. Each client samples frame zero when it prepares a copy.
 			if i==1 then assert(sampleCount>count) end
@@ -412,7 +435,11 @@ for i,mode in {"Anchor","Anchor","Original","Player"} do
 	local startRays=rays
 	for _,client in {a,b} do
 		client.render(auto.StartTime+.75)
-		assert(math.abs(client.view().TestProp.CFrame[2]-floorY-2.015)<.01)
+		local copy=client.view().TestProp
+		assert(math.abs(copy.CFrame[2]-floorY-2.015)<.01)
+		close(copy.Inner.CFrame,copy.CFrame)
+		close(copy.Inner.Tip.CFrame,copy.CFrame*tipOffset)
+		close(tip.CFrame,testProp.CFrame*tipOffset)
 	end
 	assert(startRays==rays,"Per-frame raycast")
 	auto.Stop()
@@ -464,6 +491,46 @@ for _,client in {a,b} do
 end
 drop.Stop()
 clear()
+-- A second actor starts completely underground, crosses the floor, then
+-- jumps out. Its bounds and a low camera must not move the other tracks.
+do
+	local diving=table.clone(npc)
+	diving.root_motion=table.clone(body.root_motion)
+	diving.root_motion.keyframes={}
+	diving.animation=table.clone(npc.animation)
+	diving.animation.keyframes={}
+	for i,key in body.root_motion.keyframes do
+		local pose=CF.new(0,if i==1 then -25 else 12,0)
+		table.insert(diving.root_motion.keyframes,{time=key.time,frame=key.frame,cframe={pose:GetComponents()}})
+		table.insert(diving.animation.keyframes,{time=key.time,frame=key.frame,poses={}})
+	end
+	local shot=table.clone(lowered)
+	shot.actors={body,diving}
+	local divingRoot=make("MeshPart","Body",world.workspace)
+	divingRoot.Size=Host.Vector3.new(4,12,3)
+	local resolve=root.CinematicPlacement.Module.Raise
+	local bindings={Actors={[body.id]=character,[diving.id]=divingRoot},Props={}}
+	local view=playback.New(lowered,CF.identity,bindings,runtime)
+	table.insert(view.actors,{data=diving,root=divingRoot,edges={},delta=CF.identity})
+	local camera=table.clone(data.cameras[1])
+	camera.keyframes={{time=0,cframe={CF.new(0,-50,0):GetComponents()}}}
+	shot.cameras={camera}
+	local base=target*first:Inverse()
+	floorY=target[2]-3
+	local fitted=resolve(base,target,shot,view,runtime,bindings,shot,nil)
+	close(fitted,base+Host.Vector3.new(0,2.765,0))
+	-- With just the emerging actor, its full path stays intact.
+	shot=table.clone(shot)
+	shot.actors={diving}
+	view.actors={view.actors[2]}
+	floorY=base[2]
+	close(resolve(base,base,shot,view,runtime,bindings,shot,nil),base)
+	-- A lower floor intersects only the bottom of that same actor.
+	floorY=base[2]-29
+	close(resolve(base,base,shot,view,runtime,bindings,shot,nil),base+Host.Vector3.new(0,2.015,0))
+	divingRoot:Destroy()
+	print("RRB_DIVE_OK: authored dive, independent contacts, low camera, reused cached shot on another floor")
+end
 runtime.Sample=previousSample
 result.SceneData.Module=data
 

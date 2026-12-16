@@ -106,27 +106,31 @@ return function(parent: Instance, order: number, colors: any, locale: any, withC
 		style(hint,box,10)
 		hint.BackgroundTransparency,hint.TextWrapped,hint.TextColor3=1,true,colors.muted
 		hint.AutomaticSize,hint.TextSize=Enum.AutomaticSize.Y,12
-		locale.bind(hint,"Text","При пересечении с полом вся сцена поднимется вместе с камерой.",
-			"If the animation clips the floor, the whole scene and camera move up together.")
+		locale.bind(hint,"Text","В исходной точке сохраняется высота из Blender. У игрока и объекта включается подстройка под пол.",
+			"Keep the authored height at the original location. Fit the floor at a player or anchor.")
+		local autoHint=hint:Clone()
+		autoHint.Parent=box
+		locale.bind(autoHint,"Text","Подстройка под пол во всех режимах. При расчёте высоты пропускаются персонажи и предметы, которые целиком уходят под пол.",
+			"Fit the floor in every mode. Actors and props that go completely below the floor are excluded from the height calculation.")
 
-		local mode="Auto"
+		local mode="Default"
 		local buttons: any={}
 		local function selectMode(nextMode: string)
 			mode=nextMode
-			manual.Visible,hint.Visible=mode=="Manual",mode=="Auto"
+			manual.Visible,hint.Visible,autoHint.Visible=mode=="Manual",mode=="Default",mode=="Auto"
 			for key,item in buttons do
 				item.BackgroundColor3=if mode==key then colors.selected else colors.cardHover
 				item.TextColor3=if mode==key then colors.accentText else colors.muted
 			end
 			feedback.Visible=false
 		end
-		for i,key in {"Auto","Manual"} do
+		for i,key in {"Default","Auto","Manual"} do
 			local button=Instance.new("TextButton")
 			style(button,switches,0)
 			button.Name="Placement"..key
-			button.Size=UDim2.new(0.5,-3,1,0)
-			button.Position=UDim2.new((i-1)/2,if i==1 then 0 else 3,0,0)
-			locale.bind(button,"Text",if key=="Auto" then "Авто" else "Вручную",key)
+			button.Size=UDim2.new(1/3,-4,1,0)
+			button.Position=UDim2.new((i-1)/3,2,0,0)
+			locale.bind(button,"Text",if key=="Default" then "По режиму" elseif key=="Auto" then "Авто" else "Вручную",key)
 			button.Activated:Connect(function() selectMode(key) end)
 			buttons[key]=button
 		end
@@ -184,11 +188,11 @@ return function(parent: Instance, order: number, colors: any, locale: any, withC
 			load=function(source: Instance?)
 				position.set(source and source:GetAttribute("RRB_OffsetPosition"))
 				rotation.set(source and source:GetAttribute("RRB_OffsetRotation"))
-				selectMode(if source and source:GetAttribute("RRB_OffsetMode")=="Manual" then "Manual" else "Auto")
+				selectMode((source and source:GetAttribute("RRB_OffsetMode")) or "Default")
 			end,
 			read=function()
 				if mode=="Manual" then return {mode=mode,position=position.read(),rotation=rotation.read()} end
-				return {mode=mode}
+				return {mode=if mode=="Default" then nil else mode}
 			end,
 		}
 	end

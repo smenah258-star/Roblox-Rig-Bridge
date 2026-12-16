@@ -3177,27 +3177,31 @@ return function(parent: Instance, order: number, colors: any, locale: any, withC
 		style(hint,box,10)
 		hint.BackgroundTransparency,hint.TextWrapped,hint.TextColor3=1,true,colors.muted
 		hint.AutomaticSize,hint.TextSize=Enum.AutomaticSize.Y,12
-		locale.bind(hint,"Text","При пересечении с полом вся сцена поднимется вместе с камерой.",
-			"If the animation clips the floor, the whole scene and camera move up together.")
+		locale.bind(hint,"Text","В исходной точке сохраняется высота из Blender. У игрока и объекта включается подстройка под пол.",
+			"Keep the authored height at the original location. Fit the floor at a player or anchor.")
+		local autoHint=hint:Clone()
+		autoHint.Parent=box
+		locale.bind(autoHint,"Text","Подстройка под пол во всех режимах. При расчёте высоты пропускаются персонажи и предметы, которые целиком уходят под пол.",
+			"Fit the floor in every mode. Actors and props that go completely below the floor are excluded from the height calculation.")
 
-		local mode="Auto"
+		local mode="Default"
 		local buttons: any={}
 		local function selectMode(nextMode: string)
 			mode=nextMode
-			manual.Visible,hint.Visible=mode=="Manual",mode=="Auto"
+			manual.Visible,hint.Visible,autoHint.Visible=mode=="Manual",mode=="Default",mode=="Auto"
 			for key,item in buttons do
 				item.BackgroundColor3=if mode==key then colors.selected else colors.cardHover
 				item.TextColor3=if mode==key then colors.accentText else colors.muted
 			end
 			feedback.Visible=false
 		end
-		for i,key in {"Auto","Manual"} do
+		for i,key in {"Default","Auto","Manual"} do
 			local button=Instance.new("TextButton")
 			style(button,switches,0)
 			button.Name="Placement"..key
-			button.Size=UDim2.new(0.5,-3,1,0)
-			button.Position=UDim2.new((i-1)/2,if i==1 then 0 else 3,0,0)
-			locale.bind(button,"Text",if key=="Auto" then "Авто" else "Вручную",key)
+			button.Size=UDim2.new(1/3,-4,1,0)
+			button.Position=UDim2.new((i-1)/3,2,0,0)
+			locale.bind(button,"Text",if key=="Default" then "По режиму" elseif key=="Auto" then "Авто" else "Вручную",key)
 			button.Activated:Connect(function() selectMode(key) end)
 			buttons[key]=button
 		end
@@ -3255,11 +3259,11 @@ return function(parent: Instance, order: number, colors: any, locale: any, withC
 			load=function(source: Instance?)
 				position.set(source and source:GetAttribute("RRB_OffsetPosition"))
 				rotation.set(source and source:GetAttribute("RRB_OffsetRotation"))
-				selectMode(if source and source:GetAttribute("RRB_OffsetMode")=="Manual" then "Manual" else "Auto")
+				selectMode((source and source:GetAttribute("RRB_OffsetMode")) or "Default")
 			end,
 			read=function()
 				if mode=="Manual" then return {mode=mode,position=position.read(),rotation=rotation.read()} end
-				return {mode=mode}
+				return {mode=if mode=="Default" then nil else mode}
 			end,
 		}
 	end
@@ -4423,6 +4427,28 @@ local function rootPart(target: Instance, actor: any): BasePart?
 	return if named and named:IsA("BasePart") then named else target.PrimaryPart
 end
 
+-- Part.CFrame does not carry loose descendants. Bind them once in the same
+-- Part frame used by the exporter, so seeking never integrates previous poses.
+function Runtime.PropMover(target: any): (CFrame) -> ()
+	if target:IsA("Model") then
+		return function(frame: CFrame) target:PivotTo(frame) end
+	end
+	local offsets, pivots = {}, {}
+	local base = target.CFrame
+	for _, child in target:GetDescendants() do
+		if child:IsA("BasePart") then
+			offsets[child] = base:ToObjectSpace(child.CFrame)
+		elseif child:IsA("Model") and not child.PrimaryPart then
+			pivots[child] = base:ToObjectSpace(child:GetPivot())
+		end
+	end
+	return function(frame: CFrame)
+		target.CFrame = frame
+		for part, offset in offsets do part.CFrame = frame * offset end
+		for model, offset in pivots do model.WorldPivot = frame * offset end
+	end
+end
+
 function Runtime.Apply(data: any, samples: any, anchor: any, bindings: any, offsets: any?)
 	bindings = bindings or {}
 	local frame = anchorFrame(anchor)
@@ -4444,7 +4470,8 @@ function Runtime.Apply(data: any, samples: any, anchor: any, bindings: any, offs
 		local target = (bindings.Props or {})[prop.id]
 		if target then
 			local world = frame * samples.animated_props[prop.id].cframe
-			if target:IsA("Model") then target:PivotTo(world) else target.CFrame = world end
+			local move = (offsets and offsets[target]) or Runtime.PropMover(target)
+			move(world)
 		end
 	end
 	local camera = bindings.Camera
@@ -4475,6 +4502,10 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 			assert(root, bridgeText("Отсутствует корень персонажа: ", "Missing actor root: ") .. actor.name)
 			offsets[actor.id] = root.CFrame:ToObjectSpace(target:GetPivot())
 		end
+	end
+	for _, prop in data.animated_props do
+		local target = (bindings.Props or {})[prop.id]
+		if target then offsets[target] = Runtime.PropMover(target) end
 	end
 	local camera = bindings.Camera
 	local previous = if camera then {
@@ -5080,7 +5111,7 @@ return function(deps: any): any
 				local clone = cloneForPreview(source, nil)
 				sanitize(clone)
 				clone.Parent = self.folder
-				table.insert(self.props, {data=prop, object=clone})
+				table.insert(self.props, {data=prop, object=clone, move=Runtime.PropMover(clone)})
 				sources[source] = true
 			end
 			if deps.placement then
@@ -5125,7 +5156,7 @@ return function(deps: any): any
 			end
 			for _, prop in self.props do
 				local world = anchor*samples.animated_props[prop.data.id].cframe
-				if prop.object:IsA("Model") then prop.object:PivotTo(world) else prop.object.CFrame = world end
+				prop.move(world)
 			end
 			if useCamera and #data.cameras > 0 then
 				local camera = workspace.CurrentCamera
@@ -5800,6 +5831,25 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		if #errors>0 then error(table.concat(errors,"; "),0) end
 	end
 	local function freeze()
+		-- Bind only on the visual copy, never during the server's preflight.
+		for _,prop in self.props do
+			local object=prop.object
+			if runtime.PropMover then
+				prop.move=runtime.PropMover(object)
+			elseif object:IsA("Model") then
+				prop.move=function(frame) object:PivotTo(frame) end
+			else
+				-- Previously imported results keep their own older PlaybackAdapter.
+				-- Carry every loose part without rewriting the stored adapter.
+				local offsets={}
+				for _,part in prop.parts do
+					offsets[part]=if part==object then CFrame.identity else object.CFrame:ToObjectSpace(part.CFrame)
+				end
+				prop.move=function(frame)
+					for part,offset in offsets do part.CFrame=frame*offset end
+				end
+			end
+		end
 		-- Disable the live engine's joint solver, as edit-preview clones already
 		-- do. Otherwise Animator's batched Transform and assembly physics can
 		-- overwrite the direct sampled CFrames after PreSimulation.
@@ -5866,7 +5916,7 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		end
 		for _, prop in self.props do
 			local frame=self.Anchor*samples.animated_props[prop.data.id].cframe
-			if prop.object:IsA("Model") then prop.object:PivotTo(frame) else prop.object.CFrame=frame end
+			prop.move(frame)
 		end
 	end
 	function self.Restore(positions: boolean?)
@@ -6557,9 +6607,9 @@ local function play(player, value, anchor, options, atPlayer, configured)
 		end
 	end
 	local marker=if typeof(anchor)=="Instance" then anchor else nil
+	local automatic,offset=Placement.Settings(options,atPlayer or anchor~=nil)
 	anchor=resolvedAnchor
 	local reference=anchor
-	local automatic,offset=Placement.Settings(options)
 	-- Read-only compatibility validation. Never Begin/Apply against live objects.
 	local preview=Playback.New(data,anchor,bindings,runtime)
 	if atPlayer then
@@ -6791,13 +6841,14 @@ function Placement.Read(config: Instance?): any
 	return {OffsetMode=mode, Offset=CFrame.new(p)*CFrame.fromOrientation(math.rad(r.X),math.rad(r.Y),math.rad(r.Z))}
 end
 
-function Placement.Settings(options: any): (boolean, CFrame)
+function Placement.Settings(options: any, relocated: boolean?): (boolean, CFrame)
 	local offset = options.Offset or CFrame.identity
 	assert(typeof(offset)=="CFrame", bridgeText("Offset должен быть CFrame", "Offset must be a CFrame"))
 	local mode = options.OffsetMode
 	assert(mode==nil or mode=="Auto" or mode=="Manual", bridgeText("Задайте OffsetMode как Auto или Manual", "OffsetMode must be Auto or Manual"))
-	-- Preserve an existing nonzero offset from an older trigger.
-	local automatic = mode=="Auto" or (mode==nil and offset==CFrame.identity)
+	-- Preserve authored height at the original location, including edit preview.
+	-- A relocated shot can fit the new floor unless an exact offset was supplied.
+	local automatic = mode=="Auto" or (mode==nil and relocated==true and offset==CFrame.identity)
 	return automatic, if automatic then CFrame.identity else offset
 end
 
@@ -6855,7 +6906,11 @@ local function geometry(view: any, normal: Vector3)
 		local pivot=if object:IsA("Model") then object:GetPivot() else object.CFrame
 		local pieces={}
 		table.insert(signature,prop.data.id)
-		local parts=prop.parts or (if object:IsA("Model") then object:GetDescendants() else {object})
+		local parts=prop.parts
+		if not parts then
+			parts=object:GetDescendants()
+			if object:IsA("BasePart") then table.insert(parts,object) end
+		end
 		for _,part in parts do
 			if not part:IsA("BasePart") then continue end
 			local bounds=shape(part,signature)
@@ -6893,20 +6948,33 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 		if same then return last.sites end
 	end
 
-	-- Keep the lowest point in each patch of the path. No floor queries per frame.
-	local patches: any = {}
-	local function record(frame: CFrame, height: number)
+	-- Keep tracks separate. A deliberate dive must not replace another actor's
+	-- foot contact in the same patch. Cache only scene-local measurements.
+	local function newTrack()
+		return {patches={},top=-math.huge,lowestTop=math.huge}
+	end
+	for _,rig in actors do rig.track=newTrack() end
+	for _,prop in props do prop.track=newTrack() end
+	local cameraTrack=newTrack()
+	local function finishPose(track: any)
+		if track.top > -math.huge then track.lowestTop=math.min(track.lowestTop,track.top) end
+		track.top=-math.huge
+	end
+	local function record(track: any, frame: CFrame, height: number)
 		local point=frame.Position
-		local bottom=point:Dot(normal)-height
+		local y=point:Dot(normal)
+		track.top=math.max(track.top,y+height)
+		local bottom=y-height
+		local patches=track.patches
 		local x,z=math.floor(point.X/2),math.floor(point.Z/2)
 		local row=patches[x]
 		if not row then row={}; patches[x]=row end
 		if not row[z] or row[z].bottom>bottom then row[z]={point=point,bottom=bottom} end
 	end
-	local function part(frame: CFrame, bounds: any)
+	local function part(track: any, frame: CFrame, bounds: any)
 		if not bounds then return end
 		local v=frame:VectorToObjectSpace(normal)*bounds.half
-		record(frame, if bounds.rounded then v.Magnitude else math.abs(v.X)+math.abs(v.Y)+math.abs(v.Z))
+		record(track, frame, if bounds.rounded then v.Magnitude else math.abs(v.X)+math.abs(v.Y)+math.abs(v.Z))
 	end
 	local positions: any = {}
 	local function sample(time: number)
@@ -6915,29 +6983,32 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 			local actor=rig.actor
 			local root=actor.delta*samples.actors[actor.data.id].cframe
 			positions[actor.root]=root
-			part(root,rig.root)
+			part(rig.track,root,rig.root)
 			local poses=runtime.SamplePoses(actor.data.animation,time)
 			for _,joint in rig.joints do
 				local edge=joint.edge
 				local frame=positions[edge.a]*joint.c0*(poses[edge.id] or CFrame.identity)*edge.c1
 				positions[edge.b]=frame
-				part(frame,joint.shape)
+				part(rig.track,frame,joint.shape)
 			end
 			for _,extra in rig.extras do
 				local edge=extra.edge
 				local frame=(positions[edge.a] or root)*edge.offset
 				positions[edge.b]=frame
-				part(frame,extra.shape)
+				part(rig.track,frame,extra.shape)
 			end
+			finishPose(rig.track)
 		end
 		for _,prop in props do
 			local pivot=samples.animated_props[prop.id].cframe
-			for _,piece in prop.pieces do part(pivot*piece.offset,piece.shape) end
+			for _,piece in prop.pieces do part(prop.track,pivot*piece.offset,piece.shape) end
+			finishPose(prop.track)
 		end
 		local camera=data.cameras[1] and samples.cameras[data.cameras[1].id]
 		if camera then
 			local delta=if camera.player_actor_id then runtime.PlayerDelta(data,camera.player_actor_id) else CFrame.identity
-			record(delta*camera.cframe,0.1)
+			record(cameraTrack,delta*camera.cframe,0.1)
+			finishPose(cameraTrack)
 		end
 	end
 	local previous=0
@@ -6948,7 +7019,17 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 		previous=time
 	end
 	local sites={}
-	for _,row in patches do for _,site in row do table.insert(sites,site) end end
+	local function append(group: any)
+		for _,row in group.patches do
+			for _,site in row do
+				site.lowestTop=group.lowestTop
+				table.insert(sites,site)
+			end
+		end
+	end
+	for _,rig in actors do append(rig.track) end
+	for _,prop in props do append(prop.track) end
+	if #sites==0 then append(cameraTrack) end
 	table.sort(sites,function(a,b) return a.bottom<b.bottom end)
 	cache[key]={signature=signature,sites=sites}
 	return sites
@@ -6982,12 +7063,17 @@ function Placement.Raise(anchor: CFrame, reference: CFrame, data: any, view: any
 	-- or higher storey just because a limb crosses its horizontal bounds.
 	local probeY=if ground then math.min(top,ground+1) else top
 	local sites=measure(data,runtime,view,anchor:VectorToObjectSpace(up),key)
-	local lift=0
-	for i=1,math.min(32,#sites) do
-		local site=sites[i]
+	local lift,probes=0,0
+	for _,site in sites do
+		-- A fully submerged pose is authored motion, not a contact point.
+		-- Skip its entire track, including the transition back through the floor.
+		local lowestTop=anchor.Position.Y+site.lowestTop
+		if ground and lowestTop<ground-1e-4 then continue end
 		local point=(anchor*CFrame.new(site.point)).Position
 		local floor=floorAt(point,probeY) or ground
-		if floor then lift=math.max(lift,floor-anchor.Position.Y-site.bottom) end
+		if floor and lowestTop>=floor-1e-4 then lift=math.max(lift,floor-anchor.Position.Y-site.bottom) end
+		probes+=1
+		if probes==32 then break end
 	end
 	-- Do not pull jumps, flying actors or intentionally high scenes down.
 	if lift<=1e-4 then return anchor end
@@ -7498,9 +7584,12 @@ require(root:WaitForChild("CinematicService")).Init()
 --            Without a player role, align the scene origin to HumanoidRootPart.
 -- Anchor     Начало сцены совпадает с Part, Attachment, Model или CFrame. Передавайте маркер
 --            нужной локации при каждом запуске. Pass the selected marker on each call.
--- OffsetMode "Auto" поднимает сцену над полом. "Manual" применяет только Offset.
---            Auto raises the whole shot to clear the floor. Manual uses the exact offset.
---            Omit both from Trigger to follow the Studio panel.
+-- OffsetMode По умолчанию Original сохраняет высоту из Blender, Player и Anchor учитывают пол.
+--            By default Original preserves authored height. Player and Anchor fit the floor.
+--            "Auto" учитывает пол в любом режиме. "Manual" применяет только Offset.
+--            Auto fits the floor everywhere. Manual applies only Offset.
+--            Omit both options to follow the Studio panel. For exact placement in any mode:
+-- bridge.Trigger(player, __RRB_SCENE__, {Mode="Player", OffsetMode="Manual", Offset=CFrame.identity})
 -- Offset     Локальный сдвиг и поворот, например CFrame.new(0, 0, -2) * CFrame.Angles(0, math.rad(90), 0).
 --            Local offset from the selected frame. Passing Offset alone selects Manual.
 -- bridge.Trigger(player, __RRB_SCENE__, {Mode="Player", OffsetMode="Auto"})
