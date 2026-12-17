@@ -7,7 +7,7 @@ local widget = instance("DockWidgetPluginGui")
 local enabled = signal()
 widget.Enabled, widget.WindowFocusReleased = true, signal()
 widget.GetPropertyChangedSignal = function() return enabled end
-local settings, shortcuts = {}, {}
+local settings, shortcuts = {Endpoint="http://127.0.0.1:32191"}, {}
 world.plugin = {
 	GetSetting=function(_,key) return settings[key] end,
 	SetSetting=function(_,key,value) settings[key]=value end,
@@ -29,10 +29,15 @@ world.services.ChangeHistoryService = {TryBeginRecording=function() return "undo
 world.services.AssetService, world.services.EncodingService = {}, {}
 world.services.UserInputService = {InputEnded=signal()}
 local http = world.services.HttpService
-function http:RequestAsync(options) return {Success=true,Body="response"} end
+local injected, lastUrl
+function http:RequestAsync(options)
+	lastUrl=options.Url
+	if injected then error(injected) end
+	return {Success=true,Body="response"}
+end
 function http:JSONEncode(payload) sent=payload; return "body" end
 function http:JSONDecode(body)
-	return {capabilities={"cinematic_scene_v2","cinematic_retarget","cinematic_named_scenes","geometry_ref"}}
+	return {protocol_version=1,capabilities={"cinematic_scene_v2","cinematic_retarget","cinematic_named_scenes","geometry_ref"}}
 end
 world.PluginManager = function()
 	return {ExportSelection=function(_,path) dialog=path end}
@@ -53,6 +58,11 @@ end})
 world.Instance.new = function(class)
 	local item=instance(class)
 	item.Visible=true
+	if class=="TextBox" then
+		item.FocusLost=signal()
+		item.CaptureFocus=function(self) self.focused=true end
+		item.IsFocused=function(self) return self.focused end
+	end
 	if class=="TextButton" then item.Activated,item.InputBegan,item.InputEnded=signal(),signal(),signal() end
 	return item
 end
@@ -85,6 +95,23 @@ end
 local function click(label) assert(button(label),"Missing button "..label).Activated:Fire() end
 assert(shortcuts.RRB_SendRig.Label=="Send Rig")
 assert(button("Cutscene"), "A new installation should start in English")
+injected="Тест UTF-8\nSecond line"
+click("Check connection")
+assert(lastUrl=="http://localhost:32191/v1/health")
+local selectError=button("Select error to copy")
+assert(selectError)
+local summary=selectError.Parent.Diagnostic
+assert(summary:IsA("TextBox") and not summary.ClearTextOnFocus and summary.MultiLine)
+local saved=summary.Text
+assert(string.find(saved,injected,1,true))
+selectError.Activated:Fire()
+assert(summary:IsFocused() and summary.SelectionStart==1 and summary.CursorPosition==#saved+1)
+summary.Text="Accidental edit"
+summary.FocusLost:Fire()
+assert(summary.Text==saved and not summary.TextEditable)
+injected=nil
+click("Check connection")
+assert(not selectError.Visible)
 click("Cutscene")
 assert(settings.RigBridgeWorkflow=="cinematic" and not button("Exact OBJ"))
 click("RU")
@@ -125,12 +152,16 @@ control("PositionX").Text="-1,5"
 control("PositionY").Text="wrong"
 click("Сохранить для игры")
 assert(cfg:GetAttribute("RRB_OffsetMode")=="Auto" and not cfg:GetAttribute("RRB_OffsetPosition"))
+click("Выделить ошибку для копирования")
+assert(summary.SelectionStart==1 and summary.CursorPosition==#summary.Text+1)
+summary.FocusLost:Fire()
 control("PositionY").Text="3.2"
 control("PositionZ").Text="2"
 control("RotationX").Text="10"
 control("RotationY").Text="-90"
 control("RotationZ").Text="27.5"
 click("Сохранить для игры")
+assert(not selectError.Visible)
 local p,r=cfg:GetAttribute("RRB_OffsetPosition"),cfg:GetAttribute("RRB_OffsetRotation")
 assert(cfg:GetAttribute("RRB_OffsetMode")=="Manual" and p.X==-1.5 and p.Y==3.2 and p.Z==2)
 assert(r.X==10 and r.Y==-90 and r.Z==27.5)

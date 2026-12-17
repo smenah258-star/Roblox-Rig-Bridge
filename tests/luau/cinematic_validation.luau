@@ -28,6 +28,11 @@ rejects(function(copy) copy.actors[2].animation.fps = 24 end)
 rejects(function(copy) copy.actors[2].animation.keyframes[1].time = 1 end)
 rejects(function(copy) copy.cameras[1].keyframes[1].field_of_view = 130 end)
 rejects(function(copy) copy.animated_props[1].keyframes[1].cframe[4] = 2 end)
+for _,bad in {{0,1,2},{1,-1,1},{1,1},{1,1,1,1},{0/0,1,1},{1,math.huge,1}} do
+	rejects(function(copy) copy.animated_props[1].keyframes[1].scale=bad end)
+end
+rejects(function(copy) copy.cameras[1].keyframes[1].scale={1,1,1} end)
+rejects(function(copy) copy.actors[1].root_motion.keyframes[1].scale={1,1,1} end)
 rejects(function(copy) copy.environment = {} end)
 rejects(function(copy) copy.scene_version = 99 end)
 rejects(function(copy) copy.actors[1].part_bindings[1].parent_id = copy.actors[1].part_bindings[1].id end)

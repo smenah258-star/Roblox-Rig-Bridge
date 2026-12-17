@@ -14,10 +14,16 @@ local function cframe(key: any): CFrame
 	return CFrame.new(table.unpack(key.cframe, 1, 12))
 end
 
+local unit = Vector3.new(1, 1, 1)
+local function keyScale(key: any): Vector3
+	return if key.scale then Vector3.new(key.scale[1], key.scale[2], key.scale[3]) else unit
+end
+
 local function sampleTrack(track: any, time: number): any
 	local a, b, alpha = Timeline.Interval(track.keyframes, time)
 	return {
 		cframe = cframe(a):Lerp(cframe(b), alpha),
+		scale = if a.scale or b.scale then keyScale(a)*(1-alpha) + keyScale(b)*alpha else nil,
 		field_of_view = if a.field_of_view then a.field_of_view + (b.field_of_view-a.field_of_view)*alpha else nil,
 		player_actor_id = a.player_actor_id,
 	}
@@ -81,9 +87,107 @@ local function rootPart(target: Instance, actor: any): BasePart?
 	return if named and named:IsA("BasePart") then named else target.PrimaryPart
 end
 
+-- Only props with size keys need this binding. The basis, offsets and sizes
+-- always come from the original geometry, including when seeking backwards.
+local function scaledOffset(offset: CFrame, factors: Vector3): CFrame
+	return CFrame.new(offset.Position * factors) * offset.Rotation
+end
+
+function Runtime.PropPart(piece: any, factors: Vector3?): (CFrame, Vector3)
+	local s: any = factors or unit
+	return scaledOffset(piece.offset, s), Vector3.new(s[piece.x], s[piece.y], s[piece.z])
+end
+
+function Runtime.PropLayout(target: any, track: any, translate: any?): any
+	local t = translate or bridgeText
+	local lower, upper = {X=1,Y=1,Z=1}, {X=1,Y=1,Z=1}
+	local xy, xz, yz, scaled = false, false, false, false
+	for _,key in track.keyframes do
+		if not key.scale then continue end
+		local s = keyScale(key)
+		scaled = true
+		for _,axis in {"X","Y","Z"} do
+			lower[axis] = math.min(lower[axis], s[axis])
+			upper[axis] = math.max(upper[axis], s[axis])
+		end
+		xy = xy or math.abs(s.X-s.Y)>1e-5*math.max(s.X,s.Y)
+		xz = xz or math.abs(s.X-s.Z)>1e-5*math.max(s.X,s.Z)
+		yz = yz or math.abs(s.Y-s.Z)>1e-5*math.max(s.Y,s.Z)
+	end
+	if not scaled then return nil end
+	local base = if target:IsA("Model") then target:GetPivot() else target.CFrame
+	local layout: any = {base=base, pieces={}, pivots={}, saved={}}
+	local function save(object: any, name: string)
+		local value = object[name]
+		table.insert(layout.saved, {object=object,name=name,value=value,propSize=true})
+		return value
+	end
+	local objects = target:GetDescendants()
+	table.insert(objects, target)
+	for _,part in objects do
+		if part:IsA("Model") and not part.PrimaryPart then
+			layout.pivots[part] = base:ToObjectSpace(part:GetPivot())
+		end
+		if not part:IsA("BasePart") then continue end
+		local label = track.name .. " / " .. part.Name
+		local offset = if part==target then CFrame.identity else base:ToObjectSpace(part.CFrame)
+		-- A rotated child can stretch along equal-scale axes. A mix of axes
+		-- with differing scale would shear the mesh, which Size cannot express.
+		local function axis(direction: Vector3, length: number): string
+			local v = offset:VectorToWorldSpace(direction)
+			local x,y,z = math.abs(v.X),math.abs(v.Y),math.abs(v.Z)
+			local skew = (xy and x>1e-4 and y>1e-4) or (xz and x>1e-4 and z>1e-4) or (yz and y>1e-4 and z>1e-4)
+			assert(not skew,label .. t(" — повёрнутая деталь требует одинакового масштаба по затронутым осям", " — use uniform scale on the rotated axes to avoid shear"))
+			local name = if x>=y and x>=z then "X" elseif y>=z then "Y" else "Z"
+			assert(length*lower[name]>=0.001-1e-8 and length*upper[name]<=2048.0001,
+				label .. t(" — размер выходит за пределы 0,001–2048 studs", " — size falls outside 0.001–2048 studs"))
+			return name
+		end
+		local size = save(part, "Size")
+		local piece: any = {offset=offset, size=size, x=axis(Vector3.new(1,0,0),size.X),
+			y=axis(Vector3.new(0,1,0),size.Y), z=axis(Vector3.new(0,0,1),size.Z), vectors={}}
+		if part.PivotOffset and part.PivotOffset.Position.Magnitude>0 then piece.pivot=save(part, "PivotOffset") end
+		local function vector(child: any, property: string)
+			table.insert(piece.vectors,{object=child,name=property,value=save(child,property)})
+		end
+		for _,child in part:GetChildren() do
+			if child:IsA("Attachment") and not child:IsA("Bone") then
+				vector(child,"Position")
+			elseif child:IsA("DataModelMesh") then
+				vector(child,"Offset")
+				if child.ClassName=="FileMesh" or (child:IsA("SpecialMesh") and child.MeshType==Enum.MeshType.FileMesh) then
+					vector(child,"Scale")
+				end
+			end
+		end
+		layout.pieces[part] = piece
+	end
+	return layout
+end
+
+local function sizeMover(layout: any)
+	local previous: Vector3? = nil
+	return function(frame: CFrame, factors: Vector3?)
+		local scale = factors or unit
+		for part,piece in layout.pieces do
+			if scale ~= previous then
+				local offset, localScale = Runtime.PropPart(piece, scale)
+				piece.current = offset
+				part.Size = piece.size * localScale
+				if piece.pivot then part.PivotOffset = scaledOffset(piece.pivot,localScale) end
+				for _,v in piece.vectors do v.object[v.name] = v.value * localScale end
+			end
+			part.CFrame = frame * piece.current
+		end
+		for model,pivot in layout.pivots do model.WorldPivot = frame * scaledOffset(pivot,scale) end
+		previous = scale
+	end
+end
+
 -- Part.CFrame does not carry loose descendants. Bind them once in the same
 -- Part frame used by the exporter, so seeking never integrates previous poses.
-function Runtime.PropMover(target: any): (CFrame) -> ()
+function Runtime.PropMover(target: any, layout: any?): any
+	if layout then return sizeMover(layout) end
 	if target:IsA("Model") then
 		return function(frame: CFrame) target:PivotTo(frame) end
 	end
@@ -101,6 +205,20 @@ function Runtime.PropMover(target: any): (CFrame) -> ()
 		for part, offset in offsets do part.CFrame = frame * offset end
 		for model, offset in pivots do model.WorldPivot = frame * offset end
 	end
+end
+
+-- Manual samplers can call Apply repeatedly with the same Props table.
+-- Cache per binding so a second sample never treats the previous Size as rest.
+local propBindings: any = setmetatable({}, {__mode="k"})
+local function propMove(bindings: any, target: any, track: any)
+	local mapped = propBindings[bindings]
+	if not mapped then mapped={}; propBindings[bindings]=mapped end
+	local entry = mapped[track.id]
+	if not entry or entry.object~=target or entry.track~=track then
+		entry = {object=target,track=track,move=Runtime.PropMover(target,Runtime.PropLayout(target,track))}
+		mapped[track.id] = entry
+	end
+	return entry.move
 end
 
 function Runtime.Apply(data: any, samples: any, anchor: any, bindings: any, offsets: any?)
@@ -123,9 +241,9 @@ function Runtime.Apply(data: any, samples: any, anchor: any, bindings: any, offs
 	for _, prop in data.animated_props do
 		local target = (bindings.Props or {})[prop.id]
 		if target then
-			local world = frame * samples.animated_props[prop.id].cframe
-			local move = (offsets and offsets[target]) or Runtime.PropMover(target)
-			move(world)
+			local sample = samples.animated_props[prop.id]
+			local move = (offsets and offsets[target]) or propMove(bindings.Props,target,prop)
+			move(frame * sample.cframe, sample.scale)
 		end
 	end
 	local camera = bindings.Camera
@@ -157,9 +275,14 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 			offsets[actor.id] = root.CFrame:ToObjectSpace(target:GetPivot())
 		end
 	end
+	local scaledProps = {}
 	for _, prop in data.animated_props do
 		local target = (bindings.Props or {})[prop.id]
-		if target then offsets[target] = Runtime.PropMover(target) end
+		if target then
+			local layout = Runtime.PropLayout(target,prop)
+			offsets[target] = Runtime.PropMover(target, layout)
+			if layout then scaledProps[target]=layout.base end
+		end
 	end
 	local camera = bindings.Camera
 	local previous = if camera then {
@@ -172,6 +295,7 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 		handle.stopped = true
 		if handle.connection then handle.connection:Disconnect() end
 		for _, track in tracks do track:Stop(0) end
+		for target,base in scaledProps do offsets[target](base,unit) end
 		if camera and previous and options.RestoreCamera ~= false then
 			camera.CameraType, camera.CameraSubject = previous.type, previous.subject
 			camera.FieldOfViewMode, camera.FieldOfView = previous.mode, previous.fov

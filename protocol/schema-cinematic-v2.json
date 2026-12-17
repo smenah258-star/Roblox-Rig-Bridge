@@ -462,6 +462,13 @@
           "minimum": 1,
           "maximum": 120
         },
+        "scale": {
+          "description": "Positive size multipliers in prop-local Roblox XYZ. Missing means [1,1,1].",
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 3.4e38}
+        },
         "cut": {
           "type": "boolean",
           "description": "Hard camera cut at this sample; hold the previous sample until its timestamp."
@@ -657,6 +664,7 @@
                 "root_part_id"
               ],
               "properties": {
+                "keyframes": {"items": {"not": {"required": ["scale"]}}},
                 "root_part_id": {
                   "$ref": "#/$defs/id"
                 },
@@ -727,6 +735,7 @@
                     "properties": {
                       "keyframes": {
                         "items": {
+                          "not": {"required": ["scale"]},
                           "required": [
                             "field_of_view"
                           ]

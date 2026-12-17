@@ -641,6 +641,7 @@ return function(deps: any): any
 				t("Подвижный предмет отсутствует в сцене: ", "Missing moving prop: ") .. prop.name .. t(". Восстановите объект в категории «Предмет».", ". Restore its source in AnimatedProps."))
 			assert(not SceneSelection.IsSkeletalProp(object),
 				t("У предмета ", "The joints of ") .. prop.name .. t(" изменилась структура суставов. Экспортируйте сцену в Blender повторно.", " changed. Send the cutscene to Blender again."))
+			if deps.propLayout then deps.propLayout(object,prop,t) end
 		end
 		local resolved, poseTrees, usedModels = {}, {}, {}
 		for _, actor in payload.actors do

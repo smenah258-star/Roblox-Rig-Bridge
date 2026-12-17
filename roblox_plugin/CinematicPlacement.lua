@@ -94,7 +94,7 @@ local function geometry(view: any, normal: Vector3)
 			if bounds then
 				local offset=if part==object then CFrame.identity else pivot:ToObjectSpace(part.CFrame)
 				table.insert(signature,offset)
-				table.insert(pieces,{offset=offset,shape=bounds})
+				table.insert(pieces,{offset=offset,shape=bounds,resize=prop.layout and prop.layout.pieces[part]})
 			end
 		end
 		table.insert(props,{id=prop.data.id,pieces=pieces})
@@ -148,9 +148,10 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 		if not row then row={}; patches[x]=row end
 		if not row[z] or row[z].bottom>bottom then row[z]={point=point,bottom=bottom} end
 	end
-	local function part(track: any, frame: CFrame, bounds: any)
+	local function part(track: any, frame: CFrame, bounds: any, factors: Vector3?)
 		if not bounds then return end
 		local v=frame:VectorToObjectSpace(normal)*bounds.half
+		if factors then v=v*factors end
 		record(track, frame, if bounds.rounded then v.Magnitude else math.abs(v.X)+math.abs(v.Y)+math.abs(v.Z))
 	end
 	local positions: any = {}
@@ -177,8 +178,15 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 			finishPose(rig.track)
 		end
 		for _,prop in props do
-			local pivot=samples.animated_props[prop.id].cframe
-			for _,piece in prop.pieces do part(prop.track,pivot*piece.offset,piece.shape) end
+			local sample=samples.animated_props[prop.id]
+			for _,piece in prop.pieces do
+				if piece.resize then
+					local offset,factors=runtime.PropPart(piece.resize,sample.scale)
+					part(prop.track,sample.cframe*offset,piece.shape,factors)
+				else
+					part(prop.track,sample.cframe*piece.offset,piece.shape)
+				end
+			end
 			finishPose(prop.track)
 		end
 		local camera=data.cameras[1] and samples.cameras[data.cameras[1].id]

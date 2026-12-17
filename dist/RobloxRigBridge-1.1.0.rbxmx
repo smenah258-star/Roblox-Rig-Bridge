@@ -4,7 +4,7 @@
 	<Item class="Script" referent="RBX_ROBLOX_RIG_BRIDGE">
 		<Properties>
 			<ProtectedString name="Source"><![CDATA[--!strict
--- Roblox Rig Bridge 1.0.0
+-- Roblox Rig Bridge 1.1.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -63,7 +63,8 @@ local locale = {
 }
 
 local PROTOCOL_VERSION = 1
-local DEFAULT_ENDPOINT = "http://127.0.0.1:32191"
+-- Studio may reject numeric loopback URLs for local plugins.
+local DEFAULT_ENDPOINT = "http://localhost:32191"
 local MAX_BODY_BYTES = 30 * 1024 * 1024
 local MAX_TEXTURE_RAW_BYTES = 8 * 1024 * 1024
 local INCLUDE_MESH_GEOMETRY = true
@@ -75,7 +76,7 @@ local LOG_PREFIX = "[RobloxRigBridge]"
 local uiLogSink: ((string, string, string?) -> ())? = nil
 
 local endpointSetting = plugin:GetSetting("Endpoint")
-local ENDPOINT = if typeof(endpointSetting) == "string" and endpointSetting ~= ""
+local ENDPOINT = if typeof(endpointSetting) == "string" and endpointSetting ~= "" and endpointSetting ~= "http://127.0.0.1:32191"
 	then endpointSetting
 	else DEFAULT_ENDPOINT
 
@@ -1688,6 +1689,7 @@ if cinematicModule and cinematicModule:IsA("ModuleScript")
 		request = request, endpoint = ENDPOINT, log = log,
 		locale = locale,
 		runtimeSource = cinematicRuntime.Source,
+		propLayout = require(cinematicRuntime).PropLayout,
 		validationSource = cinematicValidation.Source,
 		timelineSource = cinematicTimeline.Source,
 		playbackSources = playbackSources,
@@ -1743,8 +1745,12 @@ local function addPadding(parent: GuiObject, left: number, right: number, top: n
 	padding.Parent = parent
 end
 
-local function makeLabel(parent: Instance, ru: string, font: Enum.Font, textSize: number, color: Color3, en: string?): TextLabel
-	local label = Instance.new("TextLabel")
+local function makeLabel(parent: Instance, ru: string, font: Enum.Font, textSize: number, color: Color3, en: string?, selectable: boolean?): any
+	local label: any = if selectable then Instance.new("TextBox") else Instance.new("TextLabel")
+	if selectable then
+		label.Name = "Diagnostic"
+		label.ClearTextOnFocus, label.MultiLine, label.TextEditable = false, true, false
+	end
 	label.AutomaticSize = Enum.AutomaticSize.Y
 	label.Size = UDim2.new(1, 0, 0, 0)
 	label.BackgroundTransparency = 1
@@ -1835,7 +1841,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.0.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.1.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd
@@ -1892,14 +1898,14 @@ for index, slot in {2, 4, 3, 5} do
 	button.Size = UDim2.new(0.5, -3, 0, 34)
 	button.Position = UDim2.new(if right then 0.5 else 0, if right then 3 else 0, 0, if index <= 2 then 45 else 86)
 end
-local operationStatus = makeLabel(actionsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted)
+local operationStatus = makeLabel(actionsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
 operationStatus.LayoutOrder, operationStatus.Visible = 2, false
 
 
 local statisticsCard = makeCard(scroll, "Состав рига", 40, "Rig details")
 local statisticsLabel = makeLabel(statisticsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted)
 statisticsLabel.LayoutOrder = 1
-local warningsLabel = makeLabel(statisticsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted)
+local warningsLabel = makeLabel(statisticsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
 warningsLabel.LayoutOrder = 2
 local hierarchyButton = makeButton(statisticsCard, "")
 hierarchyButton.LayoutOrder = 3
@@ -1964,7 +1970,7 @@ if previewModule and controlsModule then
 	clipLayout.Parent = clipList
 	local clips = {} :: { KeyframeSequence }
 	local clipNames = {} :: { string }
-	local timelineMessage = makeLabel(timelineCard, "", Enum.Font.BuilderSans, 12, COLORS.error)
+	local timelineMessage = makeLabel(timelineCard, "", Enum.Font.BuilderSans, 12, COLORS.error, nil, true)
 	timelineMessage.LayoutOrder = 4
 	timelineMessage.Visible = false
 
@@ -2013,7 +2019,7 @@ if previewModule and controlsModule then
 			end)
 			finishRecording(recording, ok)
 			if not ok then error(problem, 0) end
-		end) else nil
+		end, log) else nil
 	local function setClip(model: Model?, sequence: KeyframeSequence?)
 		if previewModel ~= model or previewClip ~= sequence then
 			clearClipConnections()
@@ -2113,13 +2119,15 @@ local logCard = makeCard(scroll, "Связь и журнал", 60, "Connection a
 actionButtons[6].Parent = logCard
 actionButtons[6].Size = UDim2.new(1, 0, 0, 32)
 actionButtons[6].Position = UDim2.fromOffset(0, 0)
-actionButtons[6].LayoutOrder = 4
-local logSummary = makeLabel(logCard, "", Enum.Font.BuilderSans, 13, COLORS.muted)
+actionButtons[6].LayoutOrder = 5
+local logSummary = makeLabel(logCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
 logSummary.LayoutOrder = 1
+local selectError = makeButton(logCard, "Выделить ошибку для копирования", "Select error to copy")
+selectError.Name, selectError.LayoutOrder = "SelectError", 2
 local logButton = makeButton(logCard, "")
-logButton.LayoutOrder = 2
-local logDetails = makeLabel(logCard, "", Enum.Font.Code, 12, COLORS.muted)
-logDetails.LayoutOrder = 3
+logButton.LayoutOrder = 3
+local logDetails = makeLabel(logCard, "", Enum.Font.Code, 12, COLORS.muted, nil, true)
+logDetails.LayoutOrder = 4
 logDetails.Visible = false
 local recentLogs = {} :: { { level: string, message: string, id: string?, language: string } }
 local function refreshLog()
@@ -2127,8 +2135,8 @@ local function refreshLog()
 	-- above the actions in both workflows after the user switches languages.
 	local latest = recentLogs[#recentLogs]
 	local last = if latest and latest.language == language then latest else nil
-	logSummary.Text = if last and last.level == "INFO" then last.message
-		elseif last then last.message:gsub("\n.*", "") else ENDPOINT
+	selectError.Visible = last ~= nil and last.level == "ERROR"
+	logSummary.Text = if last then last.message else ENDPOINT
 	logSummary.TextColor3 = if last and last.level == "ERROR" then COLORS.error
 		elseif last and last.level == "WARNING" then COLORS.warning else COLORS.muted
 	operationStatus.Visible = last ~= nil
@@ -2148,6 +2156,25 @@ local function refreshLog()
 		logDetails.Text = table.concat(lines, "\n\n")
 	end
 end
+-- Studio exposes native text selection, but no direct plugin clipboard API.
+-- Focus an editable copy for Ctrl+C / Cmd+C and discard edits on blur.
+selectError.Activated:Connect(function()
+	local entry = recentLogs[#recentLogs]
+	if not entry or entry.level ~= "ERROR" then return end
+	logSummary.TextEditable = true
+	logSummary.Text = entry.message
+	logSummary:CaptureFocus()
+	task.defer(function()
+		if logSummary:IsFocused() and recentLogs[#recentLogs] == entry then
+			logSummary.CursorPosition = #entry.message + 1
+			logSummary.SelectionStart = 1
+		end
+	end)
+end)
+logSummary.FocusLost:Connect(function()
+	logSummary.TextEditable = false
+	refreshLog()
+end)
 logButton.Activated:Connect(function()
 	logDetails.Visible = not logDetails.Visible
 	refreshLog()
@@ -3071,7 +3098,7 @@ return RigPreview
 ]]></ProtectedString></Properties></Item>
 <Item class="ModuleScript" referent="RBX_PlaybackSettings"><Properties><string name="Name">PlaybackSettings</string><ProtectedString name="Source"><![CDATA[--!strict
 -- Shared by the selected KeyframeSequence and the per-scene server settings.
-return function(parent: Instance, order: number, colors: any, locale: any, withCamera: boolean, save: any)
+return function(parent: Instance, order: number, colors: any, locale: any, withCamera: boolean, save: any, log: any)
 	local t=locale.t
 	local fields={}
 	local selected: Instance?=nil
@@ -3095,7 +3122,8 @@ return function(parent: Instance, order: number, colors: any, locale: any, withC
 		local corner=Instance.new("UICorner")
 		corner.CornerRadius,corner.Parent=UDim.new(0,6),item
 	end
-	local feedback=Instance.new("TextLabel")
+	local feedback=Instance.new("TextBox")
+	feedback.ClearTextOnFocus,feedback.MultiLine,feedback.TextEditable=false,true,false
 	style(feedback,box,12)
 	feedback.BackgroundTransparency,feedback.TextWrapped,feedback.Visible=1,true,false
 	feedback.AutomaticSize=Enum.AutomaticSize.Y
@@ -3280,6 +3308,7 @@ return function(parent: Instance, order: number, colors: any, locale: any, withC
 		feedback.Text=if ok then t("Сохранено для игры","Saved for in-game playback") else tostring(message)
 		feedback.TextColor3=if ok then colors.good else colors.error
 		feedback.Visible=true
+		if log then log(if ok then "INFO" else "ERROR",feedback.Text) end
 	end)
 	return function(target: Instance?,source: Instance?)
 		box.Visible=target~=nil
@@ -4168,6 +4197,7 @@ return function(deps: any): any
 				t("Подвижный предмет отсутствует в сцене: ", "Missing moving prop: ") .. prop.name .. t(". Восстановите объект в категории «Предмет».", ". Restore its source in AnimatedProps."))
 			assert(not SceneSelection.IsSkeletalProp(object),
 				t("У предмета ", "The joints of ") .. prop.name .. t(" изменилась структура суставов. Экспортируйте сцену в Blender повторно.", " changed. Send the cutscene to Blender again."))
+			if deps.propLayout then deps.propLayout(object,prop,t) end
 		end
 		local resolved, poseTrees, usedModels = {}, {}, {}
 		for _, actor in payload.actors do
@@ -4360,10 +4390,16 @@ local function cframe(key: any): CFrame
 	return CFrame.new(table.unpack(key.cframe, 1, 12))
 end
 
+local unit = Vector3.new(1, 1, 1)
+local function keyScale(key: any): Vector3
+	return if key.scale then Vector3.new(key.scale[1], key.scale[2], key.scale[3]) else unit
+end
+
 local function sampleTrack(track: any, time: number): any
 	local a, b, alpha = Timeline.Interval(track.keyframes, time)
 	return {
 		cframe = cframe(a):Lerp(cframe(b), alpha),
+		scale = if a.scale or b.scale then keyScale(a)*(1-alpha) + keyScale(b)*alpha else nil,
 		field_of_view = if a.field_of_view then a.field_of_view + (b.field_of_view-a.field_of_view)*alpha else nil,
 		player_actor_id = a.player_actor_id,
 	}
@@ -4427,9 +4463,107 @@ local function rootPart(target: Instance, actor: any): BasePart?
 	return if named and named:IsA("BasePart") then named else target.PrimaryPart
 end
 
+-- Only props with size keys need this binding. The basis, offsets and sizes
+-- always come from the original geometry, including when seeking backwards.
+local function scaledOffset(offset: CFrame, factors: Vector3): CFrame
+	return CFrame.new(offset.Position * factors) * offset.Rotation
+end
+
+function Runtime.PropPart(piece: any, factors: Vector3?): (CFrame, Vector3)
+	local s: any = factors or unit
+	return scaledOffset(piece.offset, s), Vector3.new(s[piece.x], s[piece.y], s[piece.z])
+end
+
+function Runtime.PropLayout(target: any, track: any, translate: any?): any
+	local t = translate or bridgeText
+	local lower, upper = {X=1,Y=1,Z=1}, {X=1,Y=1,Z=1}
+	local xy, xz, yz, scaled = false, false, false, false
+	for _,key in track.keyframes do
+		if not key.scale then continue end
+		local s = keyScale(key)
+		scaled = true
+		for _,axis in {"X","Y","Z"} do
+			lower[axis] = math.min(lower[axis], s[axis])
+			upper[axis] = math.max(upper[axis], s[axis])
+		end
+		xy = xy or math.abs(s.X-s.Y)>1e-5*math.max(s.X,s.Y)
+		xz = xz or math.abs(s.X-s.Z)>1e-5*math.max(s.X,s.Z)
+		yz = yz or math.abs(s.Y-s.Z)>1e-5*math.max(s.Y,s.Z)
+	end
+	if not scaled then return nil end
+	local base = if target:IsA("Model") then target:GetPivot() else target.CFrame
+	local layout: any = {base=base, pieces={}, pivots={}, saved={}}
+	local function save(object: any, name: string)
+		local value = object[name]
+		table.insert(layout.saved, {object=object,name=name,value=value,propSize=true})
+		return value
+	end
+	local objects = target:GetDescendants()
+	table.insert(objects, target)
+	for _,part in objects do
+		if part:IsA("Model") and not part.PrimaryPart then
+			layout.pivots[part] = base:ToObjectSpace(part:GetPivot())
+		end
+		if not part:IsA("BasePart") then continue end
+		local label = track.name .. " / " .. part.Name
+		local offset = if part==target then CFrame.identity else base:ToObjectSpace(part.CFrame)
+		-- A rotated child can stretch along equal-scale axes. A mix of axes
+		-- with differing scale would shear the mesh, which Size cannot express.
+		local function axis(direction: Vector3, length: number): string
+			local v = offset:VectorToWorldSpace(direction)
+			local x,y,z = math.abs(v.X),math.abs(v.Y),math.abs(v.Z)
+			local skew = (xy and x>1e-4 and y>1e-4) or (xz and x>1e-4 and z>1e-4) or (yz and y>1e-4 and z>1e-4)
+			assert(not skew,label .. t(" — повёрнутая деталь требует одинакового масштаба по затронутым осям", " — use uniform scale on the rotated axes to avoid shear"))
+			local name = if x>=y and x>=z then "X" elseif y>=z then "Y" else "Z"
+			assert(length*lower[name]>=0.001-1e-8 and length*upper[name]<=2048.0001,
+				label .. t(" — размер выходит за пределы 0,001–2048 studs", " — size falls outside 0.001–2048 studs"))
+			return name
+		end
+		local size = save(part, "Size")
+		local piece: any = {offset=offset, size=size, x=axis(Vector3.new(1,0,0),size.X),
+			y=axis(Vector3.new(0,1,0),size.Y), z=axis(Vector3.new(0,0,1),size.Z), vectors={}}
+		if part.PivotOffset and part.PivotOffset.Position.Magnitude>0 then piece.pivot=save(part, "PivotOffset") end
+		local function vector(child: any, property: string)
+			table.insert(piece.vectors,{object=child,name=property,value=save(child,property)})
+		end
+		for _,child in part:GetChildren() do
+			if child:IsA("Attachment") and not child:IsA("Bone") then
+				vector(child,"Position")
+			elseif child:IsA("DataModelMesh") then
+				vector(child,"Offset")
+				if child.ClassName=="FileMesh" or (child:IsA("SpecialMesh") and child.MeshType==Enum.MeshType.FileMesh) then
+					vector(child,"Scale")
+				end
+			end
+		end
+		layout.pieces[part] = piece
+	end
+	return layout
+end
+
+local function sizeMover(layout: any)
+	local previous: Vector3? = nil
+	return function(frame: CFrame, factors: Vector3?)
+		local scale = factors or unit
+		for part,piece in layout.pieces do
+			if scale ~= previous then
+				local offset, localScale = Runtime.PropPart(piece, scale)
+				piece.current = offset
+				part.Size = piece.size * localScale
+				if piece.pivot then part.PivotOffset = scaledOffset(piece.pivot,localScale) end
+				for _,v in piece.vectors do v.object[v.name] = v.value * localScale end
+			end
+			part.CFrame = frame * piece.current
+		end
+		for model,pivot in layout.pivots do model.WorldPivot = frame * scaledOffset(pivot,scale) end
+		previous = scale
+	end
+end
+
 -- Part.CFrame does not carry loose descendants. Bind them once in the same
 -- Part frame used by the exporter, so seeking never integrates previous poses.
-function Runtime.PropMover(target: any): (CFrame) -> ()
+function Runtime.PropMover(target: any, layout: any?): any
+	if layout then return sizeMover(layout) end
 	if target:IsA("Model") then
 		return function(frame: CFrame) target:PivotTo(frame) end
 	end
@@ -4447,6 +4581,20 @@ function Runtime.PropMover(target: any): (CFrame) -> ()
 		for part, offset in offsets do part.CFrame = frame * offset end
 		for model, offset in pivots do model.WorldPivot = frame * offset end
 	end
+end
+
+-- Manual samplers can call Apply repeatedly with the same Props table.
+-- Cache per binding so a second sample never treats the previous Size as rest.
+local propBindings: any = setmetatable({}, {__mode="k"})
+local function propMove(bindings: any, target: any, track: any)
+	local mapped = propBindings[bindings]
+	if not mapped then mapped={}; propBindings[bindings]=mapped end
+	local entry = mapped[track.id]
+	if not entry or entry.object~=target or entry.track~=track then
+		entry = {object=target,track=track,move=Runtime.PropMover(target,Runtime.PropLayout(target,track))}
+		mapped[track.id] = entry
+	end
+	return entry.move
 end
 
 function Runtime.Apply(data: any, samples: any, anchor: any, bindings: any, offsets: any?)
@@ -4469,9 +4617,9 @@ function Runtime.Apply(data: any, samples: any, anchor: any, bindings: any, offs
 	for _, prop in data.animated_props do
 		local target = (bindings.Props or {})[prop.id]
 		if target then
-			local world = frame * samples.animated_props[prop.id].cframe
-			local move = (offsets and offsets[target]) or Runtime.PropMover(target)
-			move(world)
+			local sample = samples.animated_props[prop.id]
+			local move = (offsets and offsets[target]) or propMove(bindings.Props,target,prop)
+			move(frame * sample.cframe, sample.scale)
 		end
 	end
 	local camera = bindings.Camera
@@ -4503,9 +4651,14 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 			offsets[actor.id] = root.CFrame:ToObjectSpace(target:GetPivot())
 		end
 	end
+	local scaledProps = {}
 	for _, prop in data.animated_props do
 		local target = (bindings.Props or {})[prop.id]
-		if target then offsets[target] = Runtime.PropMover(target) end
+		if target then
+			local layout = Runtime.PropLayout(target,prop)
+			offsets[target] = Runtime.PropMover(target, layout)
+			if layout then scaledProps[target]=layout.base end
+		end
 	end
 	local camera = bindings.Camera
 	local previous = if camera then {
@@ -4518,6 +4671,7 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 		handle.stopped = true
 		if handle.connection then handle.connection:Disconnect() end
 		for _, track in tracks do track:Stop(0) end
+		for target,base in scaledProps do offsets[target](base,unit) end
 		if camera and previous and options.RestoreCamera ~= false then
 			camera.CameraType, camera.CameraSubject = previous.type, previous.subject
 			camera.FieldOfViewMode, camera.FieldOfView = previous.mode, previous.fov
@@ -4633,7 +4787,7 @@ function Validation.Animation(data: any, translate: Translator?)
 		t("Положение в мировых координатах нельзя включать в данные анимации", "The animation data must omit world placement."))
 	local ids, rigIds = {}, {}
 	local trackCount = 0
-	local function track(value: any, label: string, camera: boolean): any
+	local function track(value: any, label: string, camera: boolean, prop: boolean?): any
 		assert(typeof(value) == "table", label .. t(": нет дорожки", ": track is missing"))
 		local keys = array(value.keyframes, label .. ".keyframes", 10000)
 		assert(#keys > 0, label .. t(": нет кадров", ": no animation samples"))
@@ -4644,6 +4798,15 @@ function Validation.Animation(data: any, translate: Translator?)
 			previous = key.time
 			assert(math.abs(key.time-(key.frame-data.frame_start)/data.fps) < 1e-6, label .. t(": кадр или время отличаются от общей сцены", ": frame and timestamp differ from the cutscene timeline"))
 			cf(key.cframe, label .. ".cframe")
+			if key.scale ~= nil then
+				local where = label .. " [" .. tostring(key.frame) .. "]"
+				assert(prop, where .. t(" — масштаб допустим только у обычного предмета", " — only rigid props support scale"))
+				local factors = array(key.scale, where .. ".scale", 3)
+				assert(#factors == 3, where .. t(" — укажите масштаб по трём осям", " — expected scale on three axes"))
+				for _, factor in factors do
+					assert(finite(factor) and factor > 0 and factor < 3.4e38, where .. t(" — масштаб должен быть положительным", " — scale must be positive"))
+				end
+			end
 			if camera then assert(finite(key.field_of_view) and key.field_of_view >= 1 and key.field_of_view <= 120, t("Угол обзора камеры должен быть от 1 до 120 градусов", "Camera FOV must be between 1 and 120.")) end
 			if key.cut ~= nil then assert(camera and typeof(key.cut) == "boolean", t("Для переключения камеры нужно логическое значение", "Camera cut must be a boolean.")) end
 			if key.player_actor_id~=nil then assert(camera and typeof(key.player_actor_id)=="string",t("Привязка к игроку допустима только у камеры", "Player binding is only supported on camera tracks.")) end
@@ -4721,7 +4884,7 @@ function Validation.Animation(data: any, translate: Translator?)
 					end
 				end
 			else
-				track(item, item.name, group == "cameras")
+				track(item, item.name, group == "cameras", group == "animated_props")
 			end
 		end
 	end
@@ -5111,7 +5274,8 @@ return function(deps: any): any
 				local clone = cloneForPreview(source, nil)
 				sanitize(clone)
 				clone.Parent = self.folder
-				table.insert(self.props, {data=prop, object=clone, move=Runtime.PropMover(clone)})
+				local layout=Runtime.PropLayout(clone,prop,t)
+				table.insert(self.props, {data=prop, object=clone, layout=layout, move=Runtime.PropMover(clone,layout)})
 				sources[source] = true
 			end
 			if deps.placement then
@@ -5155,8 +5319,8 @@ return function(deps: any): any
 				for part, offset in actor.rest do part.CFrame = actor.root.CFrame*offset end
 			end
 			for _, prop in self.props do
-				local world = anchor*samples.animated_props[prop.data.id].cframe
-				prop.move(world)
+				local sample = samples.animated_props[prop.data.id]
+				prop.move(anchor*sample.cframe,sample.scale)
 			end
 			if useCamera and #data.cameras > 0 then
 				local camera = workspace.CurrentCamera
@@ -5383,8 +5547,9 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 	button(transferRow, "Забрать анимацию", "Import animation", function() api.PullAnimation() end, 0, 0.55)
 	button(transferRow, "Точный OBJ", "Exact OBJ", function() api.ExportExactOBJ() end, 0.55, 0.45)
 	button(row(3, 34, transferCard), "Настроить запуск в игре", "Set up in-game trigger", function() api.OpenTrigger() end)
-	local playbackSettings = require(script.Parent.PlaybackSettings)(transferCard, 4, colors, locale, true, api.SavePlayback)
-	local feedback = label("", nil, 5, transferCard)
+	local playbackSettings = require(script.Parent.PlaybackSettings)(transferCard, 4, colors, locale, true, api.SavePlayback, deps.log)
+	local feedback = makeLabel(transferCard, "", Enum.Font.BuilderSans, 14, colors.muted, nil, true)
+	feedback.LayoutOrder = 5
 	feedback.Visible = false
 	function api.Status(message: string, color: Color3)
 		feedback.Text, feedback.TextColor3, feedback.Visible = message, color, message ~= ""
@@ -5784,7 +5949,8 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		assert(object and (object:IsA("Model") or object:IsA("BasePart")), bridgeText("Не найден подвижный предмет: ", "Animated prop not found: ") .. prop.name)
 		local parts=partsOf(object)
 		assert(#parts>0,bridgeText("У подвижного предмета нет геометрии: ", "Animated prop has no geometry: ")..prop.name)
-		table.insert(self.props,{data=prop,object=object,parts=parts})
+		local layout=runtime.PropLayout and runtime.PropLayout(object,prop)
+		table.insert(self.props,{data=prop,object=object,parts=parts,layout=layout})
 	end
 	function self.CaptureLocalState(saved: any?)
 		assert(not self.localCaptured, bridgeText("Исходное состояние уже сохранено", "The original state has already been saved"))
@@ -5806,6 +5972,9 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		end
 		local seen={}
 		for _, prop in self.props do
+			if prop.layout then
+				for _,saved in prop.layout.saved do table.insert(self.LocalSnapshots,saved) end
+			end
 			local objects=prop.object:GetDescendants()
 			table.insert(objects,prop.object)
 			for _, object in objects do
@@ -5823,7 +5992,7 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		local errors={}
 		for index=#self.LocalSnapshots,1,-1 do
 			local saved=self.LocalSnapshots[index]
-			if (saved.name~="WorldPivot" and saved.name~="CFrame") or positions~=false then
+			if (saved.name~="WorldPivot" and saved.name~="CFrame" and not saved.propSize) or positions~=false then
 				local ok,message=pcall(function() if saved.object and saved.object.Parent then saved.object[saved.name]=saved.value end end)
 				if not ok then table.insert(errors,tostring(message)) end
 			end
@@ -5835,7 +6004,7 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		for _,prop in self.props do
 			local object=prop.object
 			if runtime.PropMover then
-				prop.move=runtime.PropMover(object)
+				prop.move=runtime.PropMover(object,prop.layout)
 			elseif object:IsA("Model") then
 				prop.move=function(frame) object:PivotTo(frame) end
 			else
@@ -5915,8 +6084,8 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 			for _, edge in actor.extra do edge.b.CFrame=edge.a.CFrame*edge.offset end
 		end
 		for _, prop in self.props do
-			local frame=self.Anchor*samples.animated_props[prop.data.id].cframe
-			prop.move(frame)
+			local sample=samples.animated_props[prop.data.id]
+			prop.move(self.Anchor*sample.cframe,sample.scale)
 		end
 	end
 	function self.Restore(positions: boolean?)
@@ -6917,7 +7086,7 @@ local function geometry(view: any, normal: Vector3)
 			if bounds then
 				local offset=if part==object then CFrame.identity else pivot:ToObjectSpace(part.CFrame)
 				table.insert(signature,offset)
-				table.insert(pieces,{offset=offset,shape=bounds})
+				table.insert(pieces,{offset=offset,shape=bounds,resize=prop.layout and prop.layout.pieces[part]})
 			end
 		end
 		table.insert(props,{id=prop.data.id,pieces=pieces})
@@ -6971,9 +7140,10 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 		if not row then row={}; patches[x]=row end
 		if not row[z] or row[z].bottom>bottom then row[z]={point=point,bottom=bottom} end
 	end
-	local function part(track: any, frame: CFrame, bounds: any)
+	local function part(track: any, frame: CFrame, bounds: any, factors: Vector3?)
 		if not bounds then return end
 		local v=frame:VectorToObjectSpace(normal)*bounds.half
+		if factors then v=v*factors end
 		record(track, frame, if bounds.rounded then v.Magnitude else math.abs(v.X)+math.abs(v.Y)+math.abs(v.Z))
 	end
 	local positions: any = {}
@@ -7000,8 +7170,15 @@ local function measure(data: any, runtime: any, view: any, normal: Vector3, key:
 			finishPose(rig.track)
 		end
 		for _,prop in props do
-			local pivot=samples.animated_props[prop.id].cframe
-			for _,piece in prop.pieces do part(prop.track,pivot*piece.offset,piece.shape) end
+			local sample=samples.animated_props[prop.id]
+			for _,piece in prop.pieces do
+				if piece.resize then
+					local offset,factors=runtime.PropPart(piece.resize,sample.scale)
+					part(prop.track,sample.cframe*offset,piece.shape,factors)
+				else
+					part(prop.track,sample.cframe*piece.offset,piece.shape)
+				end
+			end
 			finishPose(prop.track)
 		end
 		local camera=data.cameras[1] and samples.cameras[data.cameras[1].id]

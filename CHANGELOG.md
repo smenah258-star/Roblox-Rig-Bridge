@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0
+
+- Select a full Studio error message in the activity log and copy it with Ctrl+C or Cmd+C.
+- Animate the scale of rigid moving props in Blender, including held and released objects. Preserve size keys when exporting with a larger sample step.
+- Scale individual part sizes and offsets from the original prop pivot during preview and game playback. Include scaled geometry in automatic floor placement. Reject unsupported shear before import.
+- Connect from Studio through `http://localhost:32191` to accommodate builds that block the numeric loopback address. The Blender listener remains local.
+
 ## 1.0.0
 
 Initial public release package.

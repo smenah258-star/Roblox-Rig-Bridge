@@ -54,6 +54,12 @@ bpy.ops.object.select_all(action="DESELECT")
 prop.select_set(True)
 bpy.context.view_layer.objects.active = prop
 check_pose()
+# Exercise the viewport transform used by the S shortcut on the full hierarchy.
+for ratio in (1.5, .5, 2.0):
+    assert bpy.ops.transform.resize(value=(ratio,)*3) == {"FINISHED"}
+    check_pose()
+prop.scale = (1, 1, 1)
+check_pose()
 for step in range(10):
     assert bpy.ops.transform.translate(value=(.3, -.4, .12)) == {"FINISHED"}
     prop.rotation_euler.z += .17

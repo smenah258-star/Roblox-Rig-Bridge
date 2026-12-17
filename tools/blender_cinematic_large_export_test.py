@@ -69,12 +69,12 @@ try:
     # Export failure must also restore the user's current frame/subframe.
     prop.scale = (1, 1, 1)
     prop.keyframe_insert("scale", frame=17)
-    prop.scale = (2, 1, 1)
+    prop.scale = (0, 1, 1)
     prop.keyframe_insert("scale", frame=937)
     scene.frame_set(17, subframe=0)
     try:
         export_cinematic_animation(origin)
-        raise AssertionError("Animated non-uniform scale was accepted")
+        raise AssertionError("Animated zero scale was accepted")
     except ValueError:
         pass
     assert scene.frame_current == 17 and scene.frame_subframe == 0

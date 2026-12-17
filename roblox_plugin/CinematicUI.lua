@@ -151,8 +151,9 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 	button(transferRow, "Забрать анимацию", "Import animation", function() api.PullAnimation() end, 0, 0.55)
 	button(transferRow, "Точный OBJ", "Exact OBJ", function() api.ExportExactOBJ() end, 0.55, 0.45)
 	button(row(3, 34, transferCard), "Настроить запуск в игре", "Set up in-game trigger", function() api.OpenTrigger() end)
-	local playbackSettings = require(script.Parent.PlaybackSettings)(transferCard, 4, colors, locale, true, api.SavePlayback)
-	local feedback = label("", nil, 5, transferCard)
+	local playbackSettings = require(script.Parent.PlaybackSettings)(transferCard, 4, colors, locale, true, api.SavePlayback, deps.log)
+	local feedback = makeLabel(transferCard, "", Enum.Font.BuilderSans, 14, colors.muted, nil, true)
+	feedback.LayoutOrder = 5
 	feedback.Visible = false
 	function api.Status(message: string, color: Color3)
 		feedback.Text, feedback.TextColor3, feedback.Visible = message, color, message ~= ""

@@ -194,7 +194,8 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		assert(object and (object:IsA("Model") or object:IsA("BasePart")), bridgeText("Не найден подвижный предмет: ", "Animated prop not found: ") .. prop.name)
 		local parts=partsOf(object)
 		assert(#parts>0,bridgeText("У подвижного предмета нет геометрии: ", "Animated prop has no geometry: ")..prop.name)
-		table.insert(self.props,{data=prop,object=object,parts=parts})
+		local layout=runtime.PropLayout and runtime.PropLayout(object,prop)
+		table.insert(self.props,{data=prop,object=object,parts=parts,layout=layout})
 	end
 	function self.CaptureLocalState(saved: any?)
 		assert(not self.localCaptured, bridgeText("Исходное состояние уже сохранено", "The original state has already been saved"))
@@ -216,6 +217,9 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		end
 		local seen={}
 		for _, prop in self.props do
+			if prop.layout then
+				for _,saved in prop.layout.saved do table.insert(self.LocalSnapshots,saved) end
+			end
 			local objects=prop.object:GetDescendants()
 			table.insert(objects,prop.object)
 			for _, object in objects do
@@ -233,7 +237,7 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		local errors={}
 		for index=#self.LocalSnapshots,1,-1 do
 			local saved=self.LocalSnapshots[index]
-			if (saved.name~="WorldPivot" and saved.name~="CFrame") or positions~=false then
+			if (saved.name~="WorldPivot" and saved.name~="CFrame" and not saved.propSize) or positions~=false then
 				local ok,message=pcall(function() if saved.object and saved.object.Parent then saved.object[saved.name]=saved.value end end)
 				if not ok then table.insert(errors,tostring(message)) end
 			end
@@ -245,7 +249,7 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		for _,prop in self.props do
 			local object=prop.object
 			if runtime.PropMover then
-				prop.move=runtime.PropMover(object)
+				prop.move=runtime.PropMover(object,prop.layout)
 			elseif object:IsA("Model") then
 				prop.move=function(frame) object:PivotTo(frame) end
 			else
@@ -325,8 +329,8 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 			for _, edge in actor.extra do edge.b.CFrame=edge.a.CFrame*edge.offset end
 		end
 		for _, prop in self.props do
-			local frame=self.Anchor*samples.animated_props[prop.data.id].cframe
-			prop.move(frame)
+			local sample=samples.animated_props[prop.data.id]
+			prop.move(self.Anchor*sample.cframe,sample.scale)
 		end
 	end
 	function self.Restore(positions: boolean?)

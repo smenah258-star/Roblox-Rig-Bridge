@@ -823,6 +823,25 @@ def _rigid_object(obj: bpy.types.Object, result: ValidationResult, label: str) -
         result.errors.append(tr('{}: уберите масштаб или скос: экспорт поддерживает только положение и поворот', label))
 
 
+def _prop_transform(matrix: Matrix, name: str, frame: int):
+    """Separate the prop's local dimensions from its rigid scene-space pose."""
+    axes = matrix.to_3x3()
+    if not all(math.isfinite(v) for row in matrix for v in row) or axes.determinant() <= 0:
+        raise ValueError(tr('{} (кадр {}): задайте положительный масштаб предмета без отражения', name, frame))
+    lengths = [axis.length for axis in axes.col]
+    if min(lengths) <= 0 or not all(math.isfinite(v) for v in lengths):
+        raise ValueError(tr('{} (кадр {}): задайте положительный масштаб предмета без отражения', name, frame))
+    rotation = axes.normalized()
+    error = rotation.transposed() @ rotation - Matrix.Identity(3)
+    if max(abs(x) for row in error for x in row) > 1e-4:
+        raise ValueError(tr('{} (кадр {}): скос предмета не поддерживается. Задайте одинаковый масштаб по всем осям', name, frame))
+    rigid = rotation.to_4x4()
+    rigid.translation = matrix.translation
+    # Roblox Y points up, Blender Z points up. Size is a ratio, independent of stud scale.
+    factors = [1.0 if abs(lengths[i]-1) < 1e-6 else round(lengths[i], 9) for i in (0, 2, 1)]
+    return rigid, factors
+
+
 def validate_blender_scene(origin: bpy.types.Object | None = None) -> ValidationResult:
     result = ValidationResult()
     try:
@@ -904,7 +923,13 @@ def validate_blender_scene(origin: bpy.types.Object | None = None) -> Validation
                 cursor = cursor.parent
             if cursor != origin:
                 result.errors.append(tr('{}: объект отключён от системы координат сцены', obj.name))
-            _rigid_object(obj, result, obj.name)
+            if role == "PROP":
+                try:
+                    _prop_transform(obj.matrix_world, obj.name, bpy.context.scene.frame_current)
+                except ValueError as exc:
+                    result.errors.append(str(exc))
+            else:
+                _rigid_object(obj, result, obj.name)
             if role == "CAMERA" and (obj.type != "CAMERA" or obj.data.type != "PERSP"):
                 result.errors.append(tr('{}: Roblox поддерживает перспективную камеру', obj.name))
             elif role == "CAMERA" and "rrb_cinematic_fov" in obj:
@@ -1027,7 +1052,8 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
                               if entry["role"] == "ANIMATED_PROP" and entry["original"] is not None]
         frames = sorted(set(frames) | cinematic_camera.transition_frames(
             cameras, scene.frame_start, scene.frame_end) | cinematic_props.transition_frames(
-            bound_props, scene.frame_start, scene.frame_end))
+            bound_props, scene.frame_start, scene.frame_end) | cinematic_props.scale_frames(
+            props, scene.frame_start, scene.frame_end))
     payload: dict[str, Any] = {
         "protocol_version": 1, "scene_version": SCENE_VERSION,
         "kind": "cinematic_animation", "coordinate_space": "SCENE_LOCAL",
@@ -1108,15 +1134,20 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
             for role, objects in (("animated_props", props), ("cameras", cameras)):
                 for obj, entry in zip(objects, payload[role]):
                     evaluated = obj.evaluated_get(graph)
-                    checks = ValidationResult()
-                    _rigid_object(evaluated, checks, obj.name)
-                    checks.require_valid()
-                    convert = camera_components if role == "cameras" else _components
-                    key = {"time": time, "frame": frame,
-                           "cframe": convert(inverse @ evaluated.matrix_world, scale)}
-                    if role == "animated_props" and player_id and cinematic_props.placement_actor_id(evaluated) in player_ids:
-                        following_props.setdefault(entry["id"], set()).add(frame)
-                    if role == "cameras":
+                    local = inverse @ evaluated.matrix_world
+                    key = {"time": time, "frame": frame}
+                    if role == "animated_props":
+                        rigid, factors = _prop_transform(local, obj.name, frame)
+                        key["cframe"] = _components(rigid, scale)
+                        if any(value != 1 for value in factors):
+                            key["scale"] = factors
+                        if player_id and cinematic_props.placement_actor_id(evaluated) in player_ids:
+                            following_props.setdefault(entry["id"], set()).add(frame)
+                    else:
+                        checks = ValidationResult()
+                        _rigid_object(evaluated, checks, obj.name)
+                        checks.require_valid()
+                        key["cframe"] = camera_components(local, scale)
                         style = cinematic_camera.check_frame_binding(evaluated, frame)
                         player_binding = cinematic_camera.player_binding(evaluated)
                         if stand_in and style != "FREE":

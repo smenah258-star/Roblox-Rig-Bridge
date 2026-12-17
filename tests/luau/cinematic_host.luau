@@ -132,6 +132,7 @@ function Host.New()
 	local methods={}
 	function methods:IsA(kind)
 		return (kind=="LuaSourceContainer" and table.find({"Script","LocalScript","ModuleScript"},self.ClassName)~=nil)
+			or (kind=="DataModelMesh" and table.find({"SpecialMesh","BlockMesh","FileMesh"},self.ClassName)~=nil)
 			or (kind=="BaseScript" and table.find({"Script","LocalScript"},self.ClassName)~=nil)
 			or (kind=="GuiButton" and table.find({"ImageButton","TextButton"},self.ClassName)~=nil)
 			or (kind=="Light" and table.find({"PointLight","SpotLight","SurfaceLight"},self.ClassName)~=nil)
@@ -297,7 +298,7 @@ function Host.New()
 	world.Vector3=Host.Vector3
 	world.RaycastParams={new=function() return {} end}
 	world.Enum.RaycastFilterType={Exclude="EXCLUDE"}
-	world.Enum.MeshType={Head="HEAD"}
+	world.Enum.MeshType={Head="HEAD",FileMesh="FILE"}
 	world.Enum.PartType={Ball="BALL"}
 	world.require=function(object) return assert(object.Module,"Mock ModuleScript has no value: "..object.Name) end
 	return world

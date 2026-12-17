@@ -1,5 +1,5 @@
 --!strict
--- Roblox Rig Bridge 1.0.0
+-- Roblox Rig Bridge 1.1.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -58,7 +58,8 @@ local locale = {
 }
 
 local PROTOCOL_VERSION = 1
-local DEFAULT_ENDPOINT = "http://127.0.0.1:32191"
+-- Studio may reject numeric loopback URLs for local plugins.
+local DEFAULT_ENDPOINT = "http://localhost:32191"
 local MAX_BODY_BYTES = 30 * 1024 * 1024
 local MAX_TEXTURE_RAW_BYTES = 8 * 1024 * 1024
 local INCLUDE_MESH_GEOMETRY = true
@@ -70,7 +71,7 @@ local LOG_PREFIX = "[RobloxRigBridge]"
 local uiLogSink: ((string, string, string?) -> ())? = nil
 
 local endpointSetting = plugin:GetSetting("Endpoint")
-local ENDPOINT = if typeof(endpointSetting) == "string" and endpointSetting ~= ""
+local ENDPOINT = if typeof(endpointSetting) == "string" and endpointSetting ~= "" and endpointSetting ~= "http://127.0.0.1:32191"
 	then endpointSetting
 	else DEFAULT_ENDPOINT
 
@@ -1683,6 +1684,7 @@ if cinematicModule and cinematicModule:IsA("ModuleScript")
 		request = request, endpoint = ENDPOINT, log = log,
 		locale = locale,
 		runtimeSource = cinematicRuntime.Source,
+		propLayout = require(cinematicRuntime).PropLayout,
 		validationSource = cinematicValidation.Source,
 		timelineSource = cinematicTimeline.Source,
 		playbackSources = playbackSources,
@@ -1738,8 +1740,12 @@ local function addPadding(parent: GuiObject, left: number, right: number, top: n
 	padding.Parent = parent
 end
 
-local function makeLabel(parent: Instance, ru: string, font: Enum.Font, textSize: number, color: Color3, en: string?): TextLabel
-	local label = Instance.new("TextLabel")
+local function makeLabel(parent: Instance, ru: string, font: Enum.Font, textSize: number, color: Color3, en: string?, selectable: boolean?): any
+	local label: any = if selectable then Instance.new("TextBox") else Instance.new("TextLabel")
+	if selectable then
+		label.Name = "Diagnostic"
+		label.ClearTextOnFocus, label.MultiLine, label.TextEditable = false, true, false
+	end
 	label.AutomaticSize = Enum.AutomaticSize.Y
 	label.Size = UDim2.new(1, 0, 0, 0)
 	label.BackgroundTransparency = 1
@@ -1830,7 +1836,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.0.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.1.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd
@@ -1887,14 +1893,14 @@ for index, slot in {2, 4, 3, 5} do
 	button.Size = UDim2.new(0.5, -3, 0, 34)
 	button.Position = UDim2.new(if right then 0.5 else 0, if right then 3 else 0, 0, if index <= 2 then 45 else 86)
 end
-local operationStatus = makeLabel(actionsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted)
+local operationStatus = makeLabel(actionsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
 operationStatus.LayoutOrder, operationStatus.Visible = 2, false
 
 
 local statisticsCard = makeCard(scroll, "Состав рига", 40, "Rig details")
 local statisticsLabel = makeLabel(statisticsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted)
 statisticsLabel.LayoutOrder = 1
-local warningsLabel = makeLabel(statisticsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted)
+local warningsLabel = makeLabel(statisticsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
 warningsLabel.LayoutOrder = 2
 local hierarchyButton = makeButton(statisticsCard, "")
 hierarchyButton.LayoutOrder = 3
@@ -1959,7 +1965,7 @@ if previewModule and controlsModule then
 	clipLayout.Parent = clipList
 	local clips = {} :: { KeyframeSequence }
 	local clipNames = {} :: { string }
-	local timelineMessage = makeLabel(timelineCard, "", Enum.Font.BuilderSans, 12, COLORS.error)
+	local timelineMessage = makeLabel(timelineCard, "", Enum.Font.BuilderSans, 12, COLORS.error, nil, true)
 	timelineMessage.LayoutOrder = 4
 	timelineMessage.Visible = false
 
@@ -2008,7 +2014,7 @@ if previewModule and controlsModule then
 			end)
 			finishRecording(recording, ok)
 			if not ok then error(problem, 0) end
-		end) else nil
+		end, log) else nil
 	local function setClip(model: Model?, sequence: KeyframeSequence?)
 		if previewModel ~= model or previewClip ~= sequence then
 			clearClipConnections()
@@ -2108,13 +2114,15 @@ local logCard = makeCard(scroll, "Связь и журнал", 60, "Connection a
 actionButtons[6].Parent = logCard
 actionButtons[6].Size = UDim2.new(1, 0, 0, 32)
 actionButtons[6].Position = UDim2.fromOffset(0, 0)
-actionButtons[6].LayoutOrder = 4
-local logSummary = makeLabel(logCard, "", Enum.Font.BuilderSans, 13, COLORS.muted)
+actionButtons[6].LayoutOrder = 5
+local logSummary = makeLabel(logCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
 logSummary.LayoutOrder = 1
+local selectError = makeButton(logCard, "Выделить ошибку для копирования", "Select error to copy")
+selectError.Name, selectError.LayoutOrder = "SelectError", 2
 local logButton = makeButton(logCard, "")
-logButton.LayoutOrder = 2
-local logDetails = makeLabel(logCard, "", Enum.Font.Code, 12, COLORS.muted)
-logDetails.LayoutOrder = 3
+logButton.LayoutOrder = 3
+local logDetails = makeLabel(logCard, "", Enum.Font.Code, 12, COLORS.muted, nil, true)
+logDetails.LayoutOrder = 4
 logDetails.Visible = false
 local recentLogs = {} :: { { level: string, message: string, id: string?, language: string } }
 local function refreshLog()
@@ -2122,8 +2130,8 @@ local function refreshLog()
 	-- above the actions in both workflows after the user switches languages.
 	local latest = recentLogs[#recentLogs]
 	local last = if latest and latest.language == language then latest else nil
-	logSummary.Text = if last and last.level == "INFO" then last.message
-		elseif last then last.message:gsub("\n.*", "") else ENDPOINT
+	selectError.Visible = last ~= nil and last.level == "ERROR"
+	logSummary.Text = if last then last.message else ENDPOINT
 	logSummary.TextColor3 = if last and last.level == "ERROR" then COLORS.error
 		elseif last and last.level == "WARNING" then COLORS.warning else COLORS.muted
 	operationStatus.Visible = last ~= nil
@@ -2143,6 +2151,25 @@ local function refreshLog()
 		logDetails.Text = table.concat(lines, "\n\n")
 	end
 end
+-- Studio exposes native text selection, but no direct plugin clipboard API.
+-- Focus an editable copy for Ctrl+C / Cmd+C and discard edits on blur.
+selectError.Activated:Connect(function()
+	local entry = recentLogs[#recentLogs]
+	if not entry or entry.level ~= "ERROR" then return end
+	logSummary.TextEditable = true
+	logSummary.Text = entry.message
+	logSummary:CaptureFocus()
+	task.defer(function()
+		if logSummary:IsFocused() and recentLogs[#recentLogs] == entry then
+			logSummary.CursorPosition = #entry.message + 1
+			logSummary.SelectionStart = 1
+		end
+	end)
+end)
+logSummary.FocusLost:Connect(function()
+	logSummary.TextEditable = false
+	refreshLog()
+end)
 logButton.Activated:Connect(function()
 	logDetails.Visible = not logDetails.Visible
 	refreshLog()

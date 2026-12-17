@@ -27,8 +27,8 @@ venv/
 *.zip
 !tests/fixtures/studio_exact_rig.obj
 /dist/*
-!/dist/RobloxRigBridge-1.0.0.rbxmx
-!/dist/roblox_rig_bridge-1.0.0.zip
+!/dist/RobloxRigBridge-1.1.0.rbxmx
+!/dist/roblox_rig_bridge-1.1.0.zip
 !/dist/SHA256SUMS
 
 # Machine settings and credentials

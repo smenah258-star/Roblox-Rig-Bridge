@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Rig Bridge",
     "author": "Roblox Rig Bridge contributors",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > Roblox",
     "description": "Transfer rigs, animations and cutscenes between Roblox Studio and Blender",
@@ -22,7 +22,7 @@ if bpy is not None:
         # Blender may update files while keeping old Python submodules cached.
         # Reload only our package, after disposing its own previous listener/UI.
         global addon
-        if getattr(addon, "ADDON_VERSION", None) != "1.0.0":
+        if getattr(addon, "ADDON_VERSION", None) != "1.1.0":
             registration.dispose(addon)
             for name in (
                 "registration", "release_info", "localization", "matrix_codec", "protocol", "cinematic_protocol", "builtin_assets",

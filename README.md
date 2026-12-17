@@ -1,22 +1,26 @@
 # Roblox Rig Bridge
 
-[Русская версия](README.ru.md) · [Release 1.0.0](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
+[Русская версия](README.ru.md) · [Release 1.1.0](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
 
 Animate a Roblox rig or stage a multi-character cutscene in Blender. Bring the result back to Roblox Studio for preview and game playback. The Studio plugin and Blender extension communicate over HTTP on the same computer. Imported cutscenes run with the Luau scripts saved in your place. Players need neither authoring tool.
 
-## Install 1.0.0
+## Install 1.1.0
 
 | Component | Target | Installer |
 | --- | --- | --- |
-| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.0.0.rbxmx](dist/RobloxRigBridge-1.0.0.rbxmx) |
-| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.0.0.zip](dist/roblox_rig_bridge-1.0.0.zip) |
+| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.1.0.rbxmx](dist/RobloxRigBridge-1.1.0.rbxmx) |
+| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.1.0.zip](dist/roblox_rig_bridge-1.1.0.zip) |
 
 1. In Blender, open **Edit → Preferences**, open the extensions or add-ons menu and select **Install from Disk**. Choose the extension ZIP as downloaded. Enable **Roblox Rig Bridge**. In the 3D Viewport, press **N** and open **Roblox**.
 2. In Studio, open the local **Plugins Folder** from the Plugins tab. Copy the `.rbxmx` there, keeping only one local copy, then restart Studio. Open **Plugins → Rig Bridge**. Start in a disposable place.
-3. With both programs open, select **Rig / Camera → Check connection**. Allow Studio to contact `http://127.0.0.1:32191` if prompted. Allow local HTTP and script creation when needed for import. The extension starts a local listener automatically. If disconnected, choose **Connect to Studio** in Blender. Only one listener can own the port.
+3. With both programs open, select **Rig / Camera → Check connection**. Allow Studio to contact `http://localhost:32191` if prompted. Allow local HTTP and script creation when needed for import. The extension starts a local listener automatically. If disconnected, choose **Connect to Studio** in Blender. Only one listener can own the port.
 4. Both panels start in English. Use **EN / RU** separately in each program. Save Blender preferences if automatic saving is disabled. Host menus and operating system dialogs follow their own language settings.
 
 [SHA-256 checksums](dist/SHA256SUMS) cover both installers. The repository source archive is a separate download.
+
+Upgrading from 1.0.0? Update both tools. Reimport any animation that uses size keys so the saved playback scripts can read them. Older clips without size keys retain the original dimensions.
+
+If Studio shows an error, go to **Connection and activity → Select error to copy**. Press **Ctrl+C** on Windows or **Cmd+C** on macOS to copy the entire message, including all lines.
 
 ## First transfer
 
@@ -36,6 +40,14 @@ Use **Cutscene** on both sides for actors, moving props, camera movement and fie
 2. Choose **Send scene to Blender**. In Blender, click **Import scene**. Keep the scene origin fixed. Animate the rig bones, prop controllers and camera. Set the scene FPS and frame range. Enable camera export if needed.
 3. To cast a live player, assign **Player rig** and click **Use player rig**. Verify the target skeleton and map or skip optional bones. Use compatible joint names and hierarchy. Leave the player role unassigned for scenes with only NPCs, props or cameras.
 4. Choose **Send animation to Studio**. Return to the same cutscene and select **Import animation**. Preview the shot, inspect **Set up in-game trigger**, then save the place. Keep the scene model, source bindings, generated scripts and imported result together.
+
+### Animate prop size
+
+1. In Blender, go to **Moving props → Animate**. Select the first frame and press **Key pose** to keep the starting size.
+2. On a later frame, press **S**, type **2**, confirm and click **Key pose**. The prop grows to twice its original size. To edit individual axes, change **Scale** in the panel. Each edit inserts a size key on the current frame. A value of **1** restores the original size on that axis.
+3. Send and reimport the animation. Scrub the Studio preview. The parts move and resize about the prop pivot, including when the prop is held or released.
+
+Size keys work on ordinary moving parts, mesh parts and models without a skeleton. Animate their controller. Keep scale positive. If a rotated part would shear, use the same scale on all three axes. Skeletal props keep their existing joint animation behavior.
 
 ## Integrate in a game
 
@@ -124,7 +136,7 @@ python tools/build_roblox_plugin.py
 python tools/verify_cinematic_release.py
 ```
 
-The [test guide](CONTRIBUTING.md) covers Python, background Blender, schema validation, Luau and manual Studio checks. The [protocol](protocol/) keeps bridge version 1 and cinematic scene version 2 independent of product version 1.0.0.
+The [test guide](CONTRIBUTING.md) covers Python, background Blender, schema validation, Luau and manual Studio checks. The [protocol](protocol/) keeps bridge version 1 and cinematic scene version 2 independent of product version 1.1.0.
 
 ## License
 

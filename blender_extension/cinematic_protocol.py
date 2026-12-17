@@ -347,7 +347,7 @@ def validate_scene_payload(payload: Any) -> ValidationResult:
 
 
 def _track(track: Any, payload: dict, path: str, result: ValidationResult,
-           *, camera: bool = False) -> list[tuple[int, float]]:
+           *, camera: bool = False, prop: bool = False) -> list[tuple[int, float]]:
     if not isinstance(track, dict):
         result.errors.append(f"{path}: expected a transform track")
         return []
@@ -375,6 +375,12 @@ def _track(track: Any, payload: dict, path: str, result: ValidationResult,
                 if abs(time - (frame - start) / fps) > 1e-6:
                     result.errors.append(f"{p}.time: sample differs from the common scene clock")
         rigid_cframe(key.get("cframe"), p + ".cframe", result)
+        if "scale" in key:
+            if prop:
+                if _vector(key["scale"], p + ".scale", result, positive=True) and max(key["scale"]) >= 3.4e38:
+                    result.errors.append(f"{p}.scale: multiplier is out of range")
+            else:
+                result.errors.append(f"{p}.scale: scale is only supported on rigid props")
         if "cut" in key and (not camera or not isinstance(key["cut"], bool)):
             result.errors.append(f"{p}.cut: camera cuts must be boolean")
         if camera:
@@ -440,7 +446,7 @@ def validate_cinematic_animation(payload: Any) -> ValidationResult:
                 continue
             _entry_id(entry, path, seen, result)
             track = entry.get("root_motion") if group == "actors" else entry
-            clock = _track(track, payload, path, result, camera=group == "cameras")
+            clock = _track(track, payload, path, result, camera=group == "cameras", prop=group == "animated_props")
             if group == "actors":
                 if not isinstance(entry.get("role"), str) or entry["role"] not in ACTOR_ROLES:
                     result.errors.append(f"{path}: invalid actor role")

@@ -264,6 +264,20 @@ class CinematicValidationTests(unittest.TestCase):
         payload["environment"]["nodes"][0]["class_name"] = []
         self.assertFalse(validate_scene_payload(payload).ok)
 
+    def test_rigid_prop_scale_is_optional_and_positive(self):
+        payload = valid_cinematic_animation()
+        key = payload["animated_props"][0]["keyframes"][0]
+        key["scale"] = [1, .5, 2]
+        self.assertTrue(validate_cinematic_animation(payload).ok)
+        for value in (0, [1, 1], [1, 0, 1], [-1, 2, 3], [1, 2, float("inf")], [1, True, 3], [1, 2, 1e39]):
+            key["scale"] = value
+            self.assertFalse(validate_cinematic_animation(payload).ok)
+        for item in ("actors", "cameras"):
+            payload = valid_cinematic_animation()
+            track = payload[item][0]
+            track.get("root_motion", track)["keyframes"][0]["scale"] = [2, 2, 2]
+            self.assertFalse(validate_cinematic_animation(payload).ok)
+
     def test_common_clock_cannot_drift(self):
         payload = valid_cinematic_animation()
         payload["actors"][1]["animation"]["fps"] = 24

@@ -64,7 +64,7 @@ function Validation.Animation(data: any, translate: Translator?)
 		t("Положение в мировых координатах нельзя включать в данные анимации", "The animation data must omit world placement."))
 	local ids, rigIds = {}, {}
 	local trackCount = 0
-	local function track(value: any, label: string, camera: boolean): any
+	local function track(value: any, label: string, camera: boolean, prop: boolean?): any
 		assert(typeof(value) == "table", label .. t(": нет дорожки", ": track is missing"))
 		local keys = array(value.keyframes, label .. ".keyframes", 10000)
 		assert(#keys > 0, label .. t(": нет кадров", ": no animation samples"))
@@ -75,6 +75,15 @@ function Validation.Animation(data: any, translate: Translator?)
 			previous = key.time
 			assert(math.abs(key.time-(key.frame-data.frame_start)/data.fps) < 1e-6, label .. t(": кадр или время отличаются от общей сцены", ": frame and timestamp differ from the cutscene timeline"))
 			cf(key.cframe, label .. ".cframe")
+			if key.scale ~= nil then
+				local where = label .. " [" .. tostring(key.frame) .. "]"
+				assert(prop, where .. t(" — масштаб допустим только у обычного предмета", " — only rigid props support scale"))
+				local factors = array(key.scale, where .. ".scale", 3)
+				assert(#factors == 3, where .. t(" — укажите масштаб по трём осям", " — expected scale on three axes"))
+				for _, factor in factors do
+					assert(finite(factor) and factor > 0 and factor < 3.4e38, where .. t(" — масштаб должен быть положительным", " — scale must be positive"))
+				end
+			end
 			if camera then assert(finite(key.field_of_view) and key.field_of_view >= 1 and key.field_of_view <= 120, t("Угол обзора камеры должен быть от 1 до 120 градусов", "Camera FOV must be between 1 and 120.")) end
 			if key.cut ~= nil then assert(camera and typeof(key.cut) == "boolean", t("Для переключения камеры нужно логическое значение", "Camera cut must be a boolean.")) end
 			if key.player_actor_id~=nil then assert(camera and typeof(key.player_actor_id)=="string",t("Привязка к игроку допустима только у камеры", "Player binding is only supported on camera tracks.")) end
@@ -152,7 +161,7 @@ function Validation.Animation(data: any, translate: Translator?)
 					end
 				end
 			else
-				track(item, item.name, group == "cameras")
+				track(item, item.name, group == "cameras", group == "animated_props")
 			end
 		end
 	end

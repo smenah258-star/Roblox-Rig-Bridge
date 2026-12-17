@@ -176,8 +176,11 @@ try:
     for key in after["cameras"][0]["keyframes"]:
         placed = placed_cframe(anchor, key["cframe"])
         close(local_cframe(anchor, placed), key["cframe"])
-    # Guard animated scale instead of silently discarding it.
+    # Positive prop scale is valid, reflections are not.
     prop.scale = (2, 1, 1)
+    bpy.context.view_layer.update()
+    assert validate_blender_scene(origin).ok
+    prop.scale = (-1, 1, 1)
     bpy.context.view_layer.update()
     assert not validate_blender_scene(origin).ok
     prop.scale = (1, 1, 1)

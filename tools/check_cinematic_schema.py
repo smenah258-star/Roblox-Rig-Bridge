@@ -71,6 +71,14 @@ def main():
     prop_scale = json.loads((ROOT / "artifacts/cinematic_prop_scale_roundtrip.json").read_text(encoding="utf-8"))
     for case in prop_scale:
         validator.validate(case["bundle"])
+    sizes = json.loads((ROOT / "artifacts/cinematic_size_roundtrip.json").read_text(encoding="utf-8"))
+    validator.validate(sizes)
+    for group in ("animated_props", "cameras", "actors"):
+        bad = deepcopy(sizes if group == "animated_props" else modes)
+        item = bad[group][0]
+        track = item["root_motion"] if group == "actors" else item
+        track["keyframes"][0]["scale"] = [2, 0, 1] if group == "animated_props" else [1, 1, 1]
+        assert not validator.is_valid(bad), f"Invalid size accepted for {group}"
     bad = deepcopy(modes)
     bad["animated_props"][0]["keyframes"][0]["cut"] = True
     assert not validator.is_valid(bad), "Camera cut accepted on a prop track"

@@ -194,12 +194,25 @@ def _constant(owner, paths):
             curve.update()
 
 
-def _key_transform(obj, frame):
+def scale_frames(props, start, end):
+    """Keep short size changes even when the export samples every N frames."""
+    frames = set()
+    for prop in props:
+        controls = [prop] + [c.target for c in prop.constraints if _owned_constraint(c) and c.target]
+        for control in controls:
+            for frame in keyed_frames(control, paths={"scale", "delta_scale"}):
+                if start <= frame <= end:
+                    frames.add(round(frame))
+    return frames
+
+
+def _key_transform(obj, frame, *, include_scale=False):
     rotation = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
         obj.rotation_mode, "rotation_euler")
-    for path in ("location", rotation):
+    paths = ("location", rotation, "scale") if include_scale else ("location", rotation)
+    for path in paths:
         obj.keyframe_insert(path, frame=frame, group=tr('Предмет — положение'))
-    return ("location", rotation)
+    return paths
 
 
 def binding_actor(prop):
@@ -500,7 +513,8 @@ def attach(origin, prop, actor, bone, *, whole_scene=False):
     target_world = target.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world
     offset.matrix_basis = target_world.inverted() @ world
     scene = bpy.context.scene
-    _key_transform(offset, scene.frame_start if whole_scene else scene.frame_current)
+    _key_transform(offset, scene.frame_start if whole_scene else scene.frame_current,
+                   include_scale=prop.get("rrb_scene_role") == "PROP")
     prop.rrb_prop_actor, prop.rrb_prop_bone = source, mapping[part_id]
     prop["rrb_binding_bone"] = mapping[part_id]
     prop[TARGET_ID], prop[PART_ID] = entry["id"], part_id
@@ -523,7 +537,7 @@ def release(prop):
     if prior_actor:
         helper[ACTOR_ID] = prior_actor
     helper.matrix_basis = origin.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.inverted() @ world
-    _key_transform(helper, bpy.context.scene.frame_current)
+    _key_transform(helper, bpy.context.scene.frame_current, include_scale=prop.get("rrb_scene_role") == "PROP")
     _segment_constraint(prop, helper, segment, "RELEASED")
     _switch(prop, segment, 2)
 
@@ -559,7 +573,7 @@ def remove_binding(prop):
     setattr(prop, STATE, 0)
     setattr(prop, SEGMENT, 0)
     prop.matrix_world = world
-    _key_transform(prop, bpy.context.scene.frame_current)
+    _key_transform(prop, bpy.context.scene.frame_current, include_scale=prop.get("rrb_scene_role") == "PROP")
     prop.update_tag()
     bpy.context.view_layer.update()
 
@@ -569,7 +583,7 @@ def offset_values(origin, prop):
     if control is None:
         raise ValueError(tr('Контроллер предмета удалён'))
     return (tuple(control.matrix_basis.translation / origin["rrb_stud_scale"]),
-            tuple(control.matrix_basis.to_euler("XYZ")))
+            tuple(control.matrix_basis.to_euler("XYZ")), tuple(control.scale))
 
 
 def key_position(prop):
@@ -577,17 +591,28 @@ def key_position(prop):
     control = animation_control(prop)
     if control is None:
         raise ValueError(tr('Контроллер предмета удалён'))
-    _key_transform(control, bpy.context.scene.frame_current)
+    _key_transform(control, bpy.context.scene.frame_current, include_scale=prop.get("rrb_scene_role") == "PROP")
     bpy.context.view_layer.update()
 
 
-def set_offset(origin, prop, *, position=None, rotation=None):
+def set_offset(origin, prop, *, position=None, rotation=None, size=None):
     """Panel edits key the active segment, never a constrained object's basis."""
     validate(prop)
     control = animation_control(prop)
     if control is None:
         raise ValueError(tr('Контроллер предмета удалён'))
     frame, start = bpy.context.scene.frame_current, bpy.context.scene.frame_start
+    if size is not None:
+        if prop.get("rrb_scene_role") != "PROP" or not all(0 < v < float("inf") for v in size):
+            raise ValueError(tr("Выберите обычный предмет и задайте положительный масштаб"))
+        if frame > start and not any(f < frame for f in keyed_frames(control, paths={"scale"})):
+            control.keyframe_insert("scale", frame=start, group=tr("Предмет — положение"))
+        control.scale = size
+        control.keyframe_insert("scale", frame=frame, group=tr("Предмет — положение"))
+        control.update_tag()
+        prop.update_tag()
+        bpy.context.view_layer.update()
+        return
     # First edit of an otherwise static controller must preserve earlier
     # poses. Attached segments already have their initial grip key.
     if frame > start and not any(c.data_path in {"location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle"}

@@ -95,6 +95,8 @@ def main():
     (ROOT / "artifacts/cinematic_authoring_roundtrip.luau").write_text("return " + literal(authoring_bundle), encoding="utf-8")
     prop_scale = json.loads((ROOT / "artifacts/cinematic_prop_scale_roundtrip.json").read_text(encoding="utf-8"))
     (ROOT / "artifacts/cinematic_prop_scale_roundtrip.luau").write_text("return " + literal(prop_scale), encoding="utf-8")
+    sizes = json.loads((ROOT / "artifacts/cinematic_size_roundtrip.json").read_text(encoding="utf-8"))
+    (ROOT / "artifacts/cinematic_size_roundtrip.luau").write_text("return " + literal(sizes), encoding="utf-8")
     for name in ("CinematicRuntime", "CinematicPlayback", "CinematicService", "CinematicPlacement", "CinematicClient", "CinematicPreview"):
         source = (ROOT / "roblox_plugin" / (name + ".lua")).read_text(encoding="utf-8")
         (ROOT / "artifacts" / (name.lower() + "_factory.luau")).write_text(
@@ -105,6 +107,7 @@ def main():
             + ("local Color3, UDim2, UDim, Vector2 = env.Color3, env.UDim2, env.UDim, env.Vector2\n" if name == "CinematicClient" else "")
             + source + "\n" + ("return {}" if name == "CinematicClient" else "") + "\nend\n", encoding="utf-8")
     tests = ["rig_preview.luau", "rig_retarget.luau", "cinematic_validation.luau", "cinematic_timeline.luau", "cinematic_storage.luau", "cinematic_scene.luau", "cinematic_playback.luau", "cinematic_alignment.luau", "cinematic_camera.luau", "cinematic_player_placement.luau", "cinematic_authoring.luau", "cinematic_prop_scale.luau"]
+    tests.append("cinematic_size.luau")
     tests.append("cinematic_trigger.luau")
     tests.append("cinematic_multiplayer.luau")
     mixed_fixture = ROOT / "artifacts/cinematic_mixed_sources_roundtrip.json"
@@ -119,7 +122,7 @@ def main():
         tests = [name for name in tests if name in {
             "cinematic_timeline.luau", "cinematic_player_placement.luau", "cinematic_playback.luau",
             "cinematic_scene.luau", "cinematic_trigger.luau", "rig_preview.luau", "studio_panel.luau",
-            "cinematic_multiplayer.luau",
+            "cinematic_multiplayer.luau", "cinematic_size.luau",
         }]
     for filename in tests:
         subprocess.run([executable("luau"), str(ROOT / "tests/luau" / filename)],

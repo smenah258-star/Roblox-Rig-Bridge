@@ -1,6 +1,6 @@
 --!strict
 -- Shared by the selected KeyframeSequence and the per-scene server settings.
-return function(parent: Instance, order: number, colors: any, locale: any, withCamera: boolean, save: any)
+return function(parent: Instance, order: number, colors: any, locale: any, withCamera: boolean, save: any, log: any)
 	local t=locale.t
 	local fields={}
 	local selected: Instance?=nil
@@ -24,7 +24,8 @@ return function(parent: Instance, order: number, colors: any, locale: any, withC
 		local corner=Instance.new("UICorner")
 		corner.CornerRadius,corner.Parent=UDim.new(0,6),item
 	end
-	local feedback=Instance.new("TextLabel")
+	local feedback=Instance.new("TextBox")
+	feedback.ClearTextOnFocus,feedback.MultiLine,feedback.TextEditable=false,true,false
 	style(feedback,box,12)
 	feedback.BackgroundTransparency,feedback.TextWrapped,feedback.Visible=1,true,false
 	feedback.AutomaticSize=Enum.AutomaticSize.Y
@@ -209,6 +210,7 @@ return function(parent: Instance, order: number, colors: any, locale: any, withC
 		feedback.Text=if ok then t("Сохранено для игры","Saved for in-game playback") else tostring(message)
 		feedback.TextColor3=if ok then colors.good else colors.error
 		feedback.Visible=true
+		if log then log(if ok then "INFO" else "ERROR",feedback.Text) end
 	end)
 	return function(target: Instance?,source: Instance?)
 		box.Visible=target~=nil

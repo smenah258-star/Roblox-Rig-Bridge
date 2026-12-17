@@ -312,7 +312,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "process_id": os.getpid(),
                     "capabilities": ["rig", "skinned_mesh", "shared_skin", "geometry_gzip", "geometry_ref", "retarget_animation", "camera_animation", "cinematic_scene_v2",
                                      "cinematic_retarget", "cinematic_camera_modes",
-                                     "cinematic_named_scenes", "cinematic_player_start"],
+                                     "cinematic_named_scenes", "cinematic_player_start", "prop_scale"],
                 },
             )
             return

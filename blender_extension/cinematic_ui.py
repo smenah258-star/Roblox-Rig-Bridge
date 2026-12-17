@@ -643,7 +643,7 @@ def _prop_offset_get(settings, index):
             return cinematic_props.offset_values(scene_origin(), settings.attachment_prop)[index]
     except (ValueError, ReferenceError):
         pass
-    return (0.0, 0.0, 0.0)
+    return (1.0, 1.0, 1.0) if index == 2 else (0.0, 0.0, 0.0)
 
 
 def _prop_offset_set(settings, value, index):
@@ -652,7 +652,7 @@ def _prop_offset_set(settings, value, index):
         if settings.attachment_prop is None:
             raise ValueError(tr("Выберите подвижный предмет"))
         cinematic_props.set_offset(scene_origin(), settings.attachment_prop,
-                                  **{("position", "rotation")[index]: value})
+                                  **{("position", "rotation", "size")[index]: value})
     except Exception as exc:
         settings.prop_error = ui_message(exc)
 
@@ -727,6 +727,10 @@ class RRB_CinematicSettings(bpy.types.PropertyGroup):
     prop_rotation: FloatVectorProperty(name=tr('Поворот'), size=3, subtype="EULER", unit="ROTATION", options=set(),
         get=lambda s: _prop_offset_get(s, 1), set=lambda s, v: _prop_offset_set(s, v, 1),
         description=tr('Поворот предмета при активной привязке или после отпускания. Изменение сразу записывает ключ'))
+    prop_scale: FloatVectorProperty(name=tr("Масштаб"), size=3, subtype="XYZ", options=set(),
+        min=0.000001, default=(1, 1, 1), precision=3,
+        get=lambda s: _prop_offset_get(s, 2), set=lambda s, v: _prop_offset_set(s, v, 2),
+        description=tr("Масштаб предмета по осям Blender. 1 соответствует исходному размеру. Изменение записывает ключ"))
     prop_show_offsets: BoolProperty(name=tr('Точные координаты'), default=False)
     prop_error: StringProperty(options={"SKIP_SAVE"})
 
@@ -900,7 +904,7 @@ class RRB_OT_CinematicFocus(bpy.types.Operator):
     bl_options = {"UNDO"}
     target: localized_enum(items=(
         ("CAMERA", "Ключи камеры", "Выбрать камеру и показать её ключи в таймлайне Blender"),
-        ("PROP_POSE", "Двигать в 3D", "Выбрать контроллер текущего участка. G и R меняют позу, I ставит ключ"),
+        ("PROP_POSE", "Двигать в 3D", "Выбрать контроллер текущего участка. G — перемещение, R — поворот, S — размер обычного предмета, I — ключ"),
         ("PROP_BINDING", "Ключи привязки", "Выбрать предмет, чтобы редактировать ключи захвата и отпускания в Dope Sheet"),
     ))
 
@@ -930,7 +934,7 @@ class RRB_OT_PropAttachment(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
     action: localized_enum(items=[("OPEN", "Настроить", ""), ("ATTACH", "Прикрепить", ""), ("RELEASE", "Отпустить", ""),
                               ("REMOVE", "Удалить привязку", "Удалить всю привязку и её ключи, сохранив текущую позу предмета"),
-                              ("KEY", "Записать положение", "Записать положение и поворот предмета на текущем кадре")])
+                              ("KEY", "Записать положение", "Записать позу предмета, включая масштаб обычного предмета")])
     object_name: StringProperty()
 
     def execute(self, context):
@@ -964,7 +968,7 @@ class RRB_OT_PropAttachment(bpy.types.Operator):
                 self.report({"INFO"}, tr("Привязка удалена; текущая поза предмета сохранена"))
             else:
                 cinematic_props.key_position(prop)
-                self.report({"INFO"}, tr("Положение и поворот предмета записаны на текущем кадре"))
+                self.report({"INFO"}, tr("Поза предмета записана на текущем кадре"))
         except Exception as exc:
             self.report({"ERROR"}, ui_message(exc))
             return {"CANCELLED"}
@@ -1613,7 +1617,11 @@ class RRB_PT_Cinematic(bpy.types.Panel):
                     row = binding.row(align=True)
                     row.operator("rrb.cinematic_focus", text=tr("Двигать в 3D"), icon="ORIENTATION_GLOBAL").target = "PROP_POSE"
                     row.operator("rrb.prop_attachment", text=tr("Ключ позы"), icon="KEY_HLT").action = "KEY"
-                    binding.label(text=tr("G — переместить · R — повернуть · I — ключ"))
+                    if prop.get("rrb_scene_role") == "PROP":
+                        binding.label(text=tr("G — движение · R — поворот · S — размер · I — ключ"))
+                        binding.prop(settings, "prop_scale", text=tr("Масштаб"))
+                    else:
+                        binding.label(text=tr("G — переместить · R — повернуть · I — ключ"))
                     binding.operator("rrb.cinematic_focus", text=tr("Ключи привязки"), icon="ACTION").target = "PROP_BINDING"
                     binding.prop(settings, "prop_show_offsets", toggle=True, text=tr("Точные координаты"))
                     if settings.prop_show_offsets:
@@ -1771,7 +1779,7 @@ class RRB_PT_Cinematic(bpy.types.Panel):
                 tr("   Анимируйте Empty предмета вместо меша."),
                 tr("   Предмет в руке: значок кости → прикрепить."),
                 tr("   Другая кость → Прикрепить / сменить."),
-                tr("   Двигать в 3D → G / R → Ключ позы."),
+                tr("   Двигать в 3D → G / R / S → Ключ позы."),
                 tr("5. Задайте FPS и начало / конец таймлайна."),
                 tr("6. Экспорт здесь → импорт / просмотр в Studio."),
                 tr("Окружение возвращаться как анимация не будет."),

@@ -60,7 +60,8 @@ return function(deps: any): any
 				local clone = cloneForPreview(source, nil)
 				sanitize(clone)
 				clone.Parent = self.folder
-				table.insert(self.props, {data=prop, object=clone, move=Runtime.PropMover(clone)})
+				local layout=Runtime.PropLayout(clone,prop,t)
+				table.insert(self.props, {data=prop, object=clone, layout=layout, move=Runtime.PropMover(clone,layout)})
 				sources[source] = true
 			end
 			if deps.placement then
@@ -104,8 +105,8 @@ return function(deps: any): any
 				for part, offset in actor.rest do part.CFrame = actor.root.CFrame*offset end
 			end
 			for _, prop in self.props do
-				local world = anchor*samples.animated_props[prop.data.id].cframe
-				prop.move(world)
+				local sample = samples.animated_props[prop.data.id]
+				prop.move(anchor*sample.cframe,sample.scale)
 			end
 			if useCamera and #data.cameras > 0 then
 				local camera = workspace.CurrentCamera
