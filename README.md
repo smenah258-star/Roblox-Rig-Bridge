@@ -1,8 +1,46 @@
 # Roblox Rig Bridge
 
-[Русская версия](README.ru.md) · [Release 1.1.0](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
+[Русская версия](README.ru.md) · [Download 1.1.0](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/tag/v1.1.0) · [Release notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
 
-Animate a Roblox rig or stage a multi-character cutscene in Blender. Bring the result back to Roblox Studio for preview and game playback. The Studio plugin and Blender extension communicate over HTTP on the same computer. Imported cutscenes run with the Luau scripts saved in your place. Players need neither authoring tool.
+**Roblox Rig Bridge** is a free, open-source bridge between Roblox Studio and Blender for character animation and realistic cutscenes. For example, you can have one character hand a key to another, follow the hand with the camera and show the exchange from the recipient’s point of view.
+
+> **Blender is the animation editor.** Pose characters, set keyframes and refine motion curves there. Rig Bridge handles scene setup, transfer, preview and game playback. It has no standalone animation editor of its own.
+
+The Studio plugin and Blender extension communicate locally over HTTP on the same computer. After import, Luau scripts saved in your place play the scene in game. Players need neither tool.
+
+[Install](#install-110) · [First transfer](#first-transfer) · [Game integration](#integrate-in-a-game) · [Troubleshooting](#limits-and-troubleshooting)
+
+## Features
+
+### Roblox Studio
+
+- **Rigs and geometry**
+  - Send R6, R15 and custom Motor6D rigs to Blender. Transfer bones and skin weights for supported skinned meshes when Studio can read them.
+  - Use **Exact OBJ** for missing geometry. OBJ carries no skin weights.
+- **Scene setup and preview**
+  - Organize actors, moving props and static scenery in named cutscenes. A single rig or camera can also travel separately.
+  - Import a rig animation as a `KeyframeSequence` or preview a whole cutscene. Scrub, pause, loop, change speed and check the camera.
+
+### Blender
+
+- **Characters**
+  - Animate several rigs and their root motion on one timeline. Map a compatible Blender armature to a Roblox rig and skip optional bones.
+  - Assign one player role to use a live avatar in game. NPC, prop and camera shots work without a player rig.
+- **Props and handoffs**
+  - Attach a prop to a rig bone for the whole shot or from a chosen frame. Adjust the grip, switch hands or characters, then release it.
+  - Key position, rotation and size on one controller for a rigid prop. Nested parts follow the same pivot. Animate jointed props through their bones.
+- **Camera and timing**
+  - Switch between **Free**, **Follow** and **First person** on specific frames. Follow a selected body part or use mouse look through the camera.
+  - Edit pose, offsets and field of view in Blender’s camera channels. Set the frame range, frame rate and export sample step.
+
+### In your game
+
+- **Triggers and placement**
+  - Start and stop playback from server Luau. Trigger a cutscene at its original location, relative to a player or at a marker such as a Part.
+  - Reuse the same shot in different rooms. Keep actors, props and camera paths together with automatic floor fitting or manual offsets.
+- **Multiplayer**
+  - Choose the animation audience and camera viewers independently. Target everyone, a single player or a group, or leave all cameras alone.
+  - Let everyone see the key change hands while only the recipient gets the first-person view. Clients sample the animation locally from a shared server start time.
 
 ## Install 1.1.0
 
@@ -40,6 +78,13 @@ Use **Cutscene** on both sides for actors, moving props, camera movement and fie
 2. Choose **Send scene to Blender**. In Blender, click **Import scene**. Keep the scene origin fixed. Animate the rig bones, prop controllers and camera. Set the scene FPS and frame range. Enable camera export if needed.
 3. To cast a live player, assign **Player rig** and click **Use player rig**. Verify the target skeleton and map or skip optional bones. Use compatible joint names and hierarchy. Leave the player role unassigned for scenes with only NPCs, props or cameras.
 4. Choose **Send animation to Studio**. Return to the same cutscene and select **Import animation**. Preview the shot, inspect **Set up in-game trigger**, then save the place. Keep the scene model, source bindings, generated scripts and imported result together.
+
+### Pass a prop between characters
+
+1. In **Moving props**, click **Animate** beside the key. Place it in the first character’s hand on the pickup frame.
+2. In **Target participant**, choose that character. Pick the hand under **Bone / body part**, leave **Whole scene** off and click **Attach / change**. The attachment keeps the key’s current pose.
+3. On the handoff frame, bring both hands together. Choose the second character and their hand bone, then click **Attach / change** again. The earlier grip stays on the timeline.
+4. Click **Release** on the frame when the key should move independently. Animate the rest of its path in Blender.
 
 ### Animate prop size
 

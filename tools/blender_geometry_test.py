@@ -33,23 +33,29 @@ class Layout:
 
     column = box = row
 
+    def record_text(self, kwargs, context="*"):
+        text = kwargs.get("text")
+        if text and kwargs.get("translate", True):
+            text = bpy.app.translations.pgettext_iface(text, context)
+        self.texts.append(text)
+
     def label(self, **kwargs):
         assert isinstance(kwargs["text"], str)
-        self.texts.append(kwargs["text"])
+        self.record_text(kwargs)
 
     def panel(self, name, **kwargs):
         assert "panel" in bpy.types.UILayout.bl_rna.functions
         return self, self if self.opened else None
 
     def prop(self, owner, name, *args, **kwargs):
-        self.texts.append(kwargs.get("text"))
+        self.record_text(kwargs)
         if not name.startswith("["):
             assert hasattr(owner, name), name
 
     prop_search = prop
 
     def operator(self, name, **kwargs):
-        self.texts.append(kwargs.get("text"))
+        self.record_text(kwargs, "Operator")
         namespace, op = name.split(".")
         getattr(getattr(bpy.ops, namespace), op).get_rna_type()
         self.operators.append(name)
@@ -97,10 +103,34 @@ try:
     assert cached_scene(bpy.context.scene) == scene
     settings = bpy.context.scene.rrb_settings
     settings.workflow = "CINEMATIC"
-    for code, text in (("EN", "Advanced"), ("RU", "Дополнительно")):
+    # Check the bridge in a Russian host, including dropdown values which
+    # Blender translates separately from their captions.
+    view = bpy.context.preferences.view
+    if bpy.app.build_options.international:
+        view.language = "ru_RU"
+        view.use_translate_interface = True
+    host_language = view.language
+    controls = bpy.context.scene.rrb_cinematic_settings
+    prop_control, = cinematic_scene.role_objects(scene_origin(), "PROP")
+    controls.attachment_prop = prop_control
+    saved_name = prop_control.name
+    prop_control.name = "Head"
+    for code in ("EN", "RU", "EN"):
         settings.language = code
-        assert text in check_layout(cinematic_ui.RRB_PT_Cinematic, "rrb.export_cinematic")
-        assert settings.workflow == "CINEMATIC"
+        captions = check_layout(cinematic_ui.RRB_PT_Cinematic, "rrb.export_cinematic")
+        expected = ("Advanced", "Camera", "Scale") if code == "EN" else ("Дополнительно", "Камера", "Масштаб")
+        assert all(label in captions for label in (*expected, "Head")), captions
+        assert settings.workflow == "CINEMATIC" and view.language == host_language
+        for owner, field, key, label in (
+                (controls, "camera_view", "FOLLOW", "Follow" if code == "EN" else "За персонажем"),
+                (settings, "camera_mode", "WORLD", "World" if code == "EN" else "Мировое"),
+                (settings, "priority", "Action", "Action" if code == "EN" else "Действие")):
+            assert bpy.types.UILayout.enum_item_name(owner, field, key) == label
+        assert settings.bl_rna.properties["camera_mode"].translation_context == "RobloxRigBridge"
+        tooltip = addon.RRB_OT_StartServer.description(bpy.context, None)
+        assert tooltip.startswith("Start a local" if code == "EN" else "Запустить")
+    prop_control.name = saved_name
+    controls.attachment_prop = None
     # One validation per unique rig, not per enum, frame or redraw.
     origin = scene_origin()
     cinematic_scene.clear_panel_cache()
@@ -153,7 +183,10 @@ try:
     bpy.context.scene.rrb_settings.workflow = "LEGACY"
     for code, text in (("EN", "Studio geometry"), ("RU", "Геометрия из Studio")):
         settings.language = code
-        assert text in check_layout(addon.RRB_PT_MainPanel, "rrb.attach_studio_obj")
+        captions = check_layout(addon.RRB_PT_MainPanel, "rrb.attach_studio_obj")
+        assert text in captions
+        assert ("Start" if code == "EN" else "Начало") in captions
+        assert ("Language" if code == "EN" else "Язык") in captions
         assert settings.workflow == "LEGACY"
     bpy.ops.object.mode_set(mode="POSE")
     with tempfile.TemporaryDirectory() as folder:

@@ -1,6 +1,9 @@
 """Rig Bridge UI language. Independent of Blender's global interface language."""
 from .localization import russian
 
+# Blender can otherwise translate extension text a second time, including
+# user-supplied names such as "Head". Panels opt out via translate=False.
+RNA_CONTEXT = "RobloxRigBridge"
 _language = "EN"
 
 
@@ -27,6 +30,7 @@ def message(value):
 def localized_enum(*, items, **kwargs):
     """Cache both sets of strings for RNA, retaining numeric IDs and saved data."""
     from bpy.props import EnumProperty
+    kwargs.setdefault("translation_context", RNA_CONTEXT)
     if callable(items):
         return EnumProperty(items=items, **kwargs)
     ru, en = [], []
@@ -54,6 +58,7 @@ def register_class(cls):
         if "_rrb_label" not in cls.__dict__:
             cls._rrb_label = cls.bl_label
             cls._rrb_description = cls.__dict__.get("bl_description", cls.bl_label)
+        cls.bl_translation_context = RNA_CONTEXT
         cls.bl_label = tr(cls._rrb_label)
         cls.bl_description = tr(cls._rrb_description)
         if "description" not in cls.__dict__:

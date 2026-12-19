@@ -2,8 +2,8 @@
 import zlib
 
 import bpy
-from .ui_language import tr
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, PointerProperty, StringProperty
+from .ui_language import localized_enum, tr
+from bpy.props import BoolProperty, FloatProperty, PointerProperty, StringProperty
 from mathutils import Euler, Matrix, Vector
 
 from . import cinematic_retarget as retarget
@@ -128,7 +128,7 @@ def _target_set(prop, number):
 
 def register():
     bpy.types.Object.rrb_prop_actor = PointerProperty(type=bpy.types.Object)
-    bpy.types.Object.rrb_prop_target = EnumProperty(name=tr('Целевой участник'), items=_target_items,
+    bpy.types.Object.rrb_prop_target = localized_enum(name=tr('Целевой участник'), items=_target_items,
         get=_target_get, set=_target_set)
     bpy.types.Object.rrb_prop_bone = StringProperty(name=tr('Кость / часть тела'))
     bpy.types.Object.rrb_prop_whole_scene = BoolProperty(name=tr('Всю сцену'), default=False,

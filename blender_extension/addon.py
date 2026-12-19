@@ -30,7 +30,7 @@ from . import cinematic_ui
 from .cinematic_scene import repair_prop_parents
 from . import registration
 from .release_info import ADDON_VERSION
-from .ui_language import tr, message as ui_message, sync_language, localized_enum, register_class, current_language
+from .ui_language import tr, message as ui_message, sync_language, localized_enum, register_class, current_language, RNA_CONTEXT
 
 
 _LOG_LINES: deque[tuple[str, str]] = deque(maxlen=50)
@@ -176,7 +176,7 @@ def _process_import_queue() -> float | None:
 
 class RRB_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__
-    language: EnumProperty(items=[("RU", "RU", ""), ("EN", "EN", "")], default="EN")
+    language: EnumProperty(translation_context=RNA_CONTEXT, items=[("RU", "RU", ""), ("EN", "EN", "")], default="EN")
 
 
 def _preferences():
@@ -210,7 +210,7 @@ def _language_changed(settings, context):
 
 class RRB_Settings(bpy.types.PropertyGroup):
     language: EnumProperty(
-        name="RU / EN", items=[("RU", "RU", ""), ("EN", "EN", "")],
+        name="RU / EN", translation_context=RNA_CONTEXT, items=[("RU", "RU", ""), ("EN", "EN", "")],
         get=_get_language, set=_set_language,
         default="EN", options=set(), update=_language_changed,
     )
@@ -348,28 +348,28 @@ class RRB_OT_ImportPendingRig(bpy.types.Operator):
         self, context: bpy.types.Context, _event: bpy.types.Event
     ) -> set[str]:
         self.move_to_origin = context.scene.rrb_settings.move_to_origin_default
-        return context.window_manager.invoke_props_dialog(self, width=430, title=tr(self._rrb_label))
+        return context.window_manager.invoke_props_dialog(self, width=430, title=tr(self._rrb_label), translate=False)
 
     def draw(self, _context: bpy.types.Context) -> None:
         layout = self.layout
         payload = _PENDING_RIG
         if payload is None:
-            layout.label(text=tr("Нет рига для импорта"))
+            layout.label(text=tr("Нет рига для импорта"), translate=False)
             return
         box = layout.box()
-        box.label(text=payload.get("name", tr("Без имени")))
+        box.label(text=payload.get("name", tr("Без имени")), translate=False)
         parts = payload["parts"]
         bones = sum(part["class_name"] == "Bone" for part in parts)
-        box.label(text=tr('Деталей {}   ·   Motor6D {}   ·   Костей {}', len(parts) - bones, len(payload['motors']) - bones, bones))
+        box.label(text=tr('Деталей {}   ·   Motor6D {}   ·   Костей {}', len(parts) - bones, len(payload['motors']) - bones, bones), translate=False)
         proxies = sum(geometry_source(part) == "bounds" and "geometry_ref" not in part for part in parts)
         if proxies:
-            box.label(text=tr('Упрощённых деталей {}. Подключите OBJ после импорта.', proxies))
+            box.label(text=tr('Упрощённых деталей {}. Подключите OBJ после импорта.', proxies), translate=False)
 
-        layout.prop(self, "move_to_origin", text=tr("Перенести риг к нулю"))
+        layout.prop(self, "move_to_origin", text=tr("Перенести риг к нулю"), translate=False)
         if self.move_to_origin:
-            layout.label(text=tr("Риг будет расположен в точке 0, 0, 0"))
+            layout.label(text=tr("Риг будет расположен в точке 0, 0, 0"), translate=False)
         else:
-            layout.label(text=tr("Сохранятся исходные мировые координаты Roblox"))
+            layout.label(text=tr("Сохранятся исходные мировые координаты Roblox"), translate=False)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         global _IMPORT_DIALOG_OPEN, _PENDING_RIG
@@ -530,12 +530,12 @@ class RRB_OT_BoneTarget(bpy.types.Operator):
         bone = armature.data.bones.active
         if bone:
             self.source_bone = bone.name
-        return context.window_manager.invoke_props_dialog(self, title=tr(self._rrb_label))
+        return context.window_manager.invoke_props_dialog(self, title=tr(self._rrb_label), translate=False)
 
     def draw(self, context):
-        self.layout.prop_search(self, "source_bone", _selected_armature(context).data, "bones", text=tr("Кость Blender"))
-        self.layout.prop(self, "target_part", text=tr("Часть Studio"))
-        self.layout.label(text=tr("Пустое имя включает автоматический подбор"))
+        self.layout.prop_search(self, "source_bone", _selected_armature(context).data, "bones", text=tr("Кость Blender"), translate=False)
+        self.layout.prop(self, "target_part", text=tr("Часть Studio"), translate=False)
+        self.layout.label(text=tr("Пустое имя включает автоматический подбор"), translate=False)
 
     def execute(self, context):
         armature = _selected_armature(context)
@@ -660,104 +660,104 @@ class RRB_PT_MainPanel(bpy.types.Panel):
         settings = context.scene.rrb_settings
         sync_language(settings)
         language = layout.row(align=True)
-        language.label(text=tr("Язык"))
-        language.prop(settings, "language", expand=True, text="")
+        language.label(text=tr("Язык"), translate=False)
+        language.prop(settings, "language", expand=True, text="", translate=False)
         modes = layout.row(align=True)
         modes.scale_y = 1.25
-        modes.prop(settings, "workflow", expand=True, text=tr("Режим"))
+        modes.prop(settings, "workflow", expand=True, text=tr("Режим"), translate=False)
         server = layout.box()
         status = server.row(align=True)
         if _LISTENER is None:
-            status.label(text=tr('Нет связи   ·   {}', ADDON_VERSION))
-            status.prop(settings, "port", text=tr("Порт"))
-            server.operator("rrb.start_server", text=tr("Подключить Studio"))
+            status.label(text=tr('Нет связи   ·   {}', ADDON_VERSION), translate=False)
+            status.prop(settings, "port", text=tr("Порт"), translate=False)
+            server.operator("rrb.start_server", text=tr("Подключить Studio"), translate=False)
             if _CONNECTION_ERROR:
                 lang, reason, port = _CONNECTION_ERROR
                 if lang != current_language():
                     reason = tr("Не удалось подключиться к порту {}. Проверьте другие копии Rig Bridge.", port)
                 for line in textwrap.wrap(reason, width=34):
-                    server.label(text=line)
+                    server.label(text=line, translate=False)
         else:
-            status.label(text=tr('Порт {}   ·   v{}', _LISTENER.port, ADDON_VERSION))
-            status.operator("rrb.stop_server", text=tr("Отключить"))
+            status.label(text=tr('Порт {}   ·   v{}', _LISTENER.port, ADDON_VERSION), translate=False)
+            status.operator("rrb.stop_server", text=tr("Отключить"), translate=False)
         if settings.workflow == "CINEMATIC":
             return
 
         armature = _selected_armature(context)
         if _PENDING_RIG is not None:
             pending = layout.box()
-            pending.label(text=tr('Из Studio   ·   {}', _PENDING_RIG.get('name') or tr('Без имени')))
+            pending.label(text=tr('Из Studio   ·   {}', _PENDING_RIG.get('name') or tr('Без имени')), translate=False)
             row = pending.row(align=True)
             row.scale_y = 1.2
-            row.operator("rrb.import_pending_rig", text=tr("Импортировать"))
-            row.operator("rrb.discard_pending_rig", text=tr("Отклонить"))
+            row.operator("rrb.import_pending_rig", text=tr("Импортировать"), translate=False)
+            row.operator("rrb.discard_pending_rig", text=tr("Отклонить"), translate=False)
         elif armature:
-            layout.label(text=tr('Риг   ·   {}', armature.name))
+            layout.label(text=tr('Риг   ·   {}', armature.name), translate=False)
         else:
-            layout.label(text=tr("В Studio нажмите «Отправить риг»."))
+            layout.label(text=tr("В Studio нажмите «Отправить риг»."), translate=False)
 
         header, body = layout.panel("RRB_rig_import", default_closed=False)
-        header.label(text=tr("Геометрия из Studio"))
+        header.label(text=tr("Геометрия из Studio"), translate=False)
         if body:
-            body.prop(settings, "stud_scale", text=tr("Масштаб stud"))
-            body.prop(settings, "move_to_origin_default", text=tr("Перенести риг к нулю"))
+            body.prop(settings, "stud_scale", text=tr("Масштаб stud"), translate=False)
+            body.prop(settings, "move_to_origin_default", text=tr("Перенести риг к нулю"), translate=False)
             if armature:
                 proxies = sum(obj.get("rrb_geometry_source") == "bounds" for obj in armature.children)
                 estimates = sum(obj.get("rrb_weight_source") == "estimated" for obj in armature.children)
                 if estimates:
-                    body.label(text=tr("Приблизительные веса · {}", estimates))
-                    body.label(text=tr("Проверьте сгибы в режиме позы."))
+                    body.label(text=tr("Приблизительные веса · {}", estimates), translate=False)
+                    body.label(text=tr("Проверьте сгибы в режиме позы."), translate=False)
                 if proxies:
-                    body.label(text=tr('Упрощённых деталей   ·   {}', proxies))
-            body.operator("rrb.attach_studio_obj", text=tr("Подключить OBJ из Studio"))
-            body.operator("rrb.enable_material_preview", text=tr("Показать материалы"))
+                    body.label(text=tr('Упрощённых деталей   ·   {}', proxies), translate=False)
+            body.operator("rrb.attach_studio_obj", text=tr("Подключить OBJ из Studio"), translate=False)
+            body.operator("rrb.enable_material_preview", text=tr("Показать материалы"), translate=False)
 
         scene = context.scene
         header, body = layout.panel("RRB_rig_time", default_closed=False)
-        header.label(text=tr("Таймлайн Blender"))
+        header.label(text=tr("Таймлайн Blender"), translate=False)
         if body:
             limits = body.row(align=True)
-            limits.prop(scene, "frame_preview_start" if scene.use_preview_range else "frame_start", text=tr("Начало"))
-            limits.prop(scene, "frame_preview_end" if scene.use_preview_range else "frame_end", text=tr("Конец"))
-            body.prop(scene, "frame_current", text=tr("Кадр"))
+            limits.prop(scene, "frame_preview_start" if scene.use_preview_range else "frame_start", text=tr("Начало"), translate=False)
+            limits.prop(scene, "frame_preview_end" if scene.use_preview_range else "frame_end", text=tr("Конец"), translate=False)
+            body.prop(scene, "frame_current", text=tr("Кадр"), translate=False)
             transport = body.row(align=True)
-            transport.operator("screen.frame_jump", text="|‹").end = False
+            transport.operator("screen.frame_jump", text="|‹", translate=False).end = False
             playing = context.screen is not None and context.screen.is_animation_playing
-            transport.operator("screen.animation_play", text=tr("Пауза") if playing else tr("Пуск"))
-            transport.operator("screen.frame_jump", text="›|").end = True
+            transport.operator("screen.animation_play", text=tr("Пауза") if playing else tr("Пуск"), translate=False)
+            transport.operator("screen.frame_jump", text="›|", translate=False).end = True
 
         header, body = layout.panel("RRB_rig_export", default_closed=False)
-        header.label(text=tr("Анимация рига"))
+        header.label(text=tr("Анимация рига"), translate=False)
         if body:
-            body.prop(settings, "sample_step", text=tr("Шаг кадров"))
-            body.prop(settings, "loop_animation", text=tr("Повтор"))
-            body.prop(settings, "priority", text=tr("Приоритет"))
+            body.prop(settings, "sample_step", text=tr("Шаг кадров"), translate=False)
+            body.prop(settings, "loop_animation", text=tr("Повтор"), translate=False)
+            body.prop(settings, "priority", text=tr("Приоритет"), translate=False)
             if armature and not armature.get("rrb_metadata_zlib_b64"):
-                body.operator("rrb.bone_target", text=tr("Сопоставление костей"))
+                body.operator("rrb.bone_target", text=tr("Сопоставление костей"), translate=False)
             else:
-                body.operator("rrb.validate_active_rig", text=tr("Проверить выбранный риг"))
+                body.operator("rrb.validate_active_rig", text=tr("Проверить выбранный риг"), translate=False)
             send = body.row()
             send.scale_y = 1.35
-            send.operator("rrb.prepare_animation", text=tr("Отправить анимацию в Studio"))
+            send.operator("rrb.prepare_animation", text=tr("Отправить анимацию в Studio"), translate=False)
 
         header, body = layout.panel("RRB_camera_export", default_closed=True)
-        header.label(text=tr("Камера"))
+        header.label(text=tr("Камера"), translate=False)
         if body:
-            body.prop(settings, "camera_mode", text=tr("Пространство камеры"))
-            body.prop(settings, "camera_sample_step", text=tr("Шаг кадров камеры"))
-            body.prop(settings, "camera_loop", text=tr("Повтор камеры"))
+            body.prop(settings, "camera_mode", text=tr("Пространство камеры"), translate=False)
+            body.prop(settings, "camera_sample_step", text=tr("Шаг кадров камеры"), translate=False)
+            body.prop(settings, "camera_loop", text=tr("Повтор камеры"), translate=False)
             if settings.camera_mode != "WORLD":
-                body.label(text=tr("Выберите опорный риг."))
-            body.operator("rrb.prepare_camera", text=tr("Отправить камеру в Studio"))
+                body.label(text=tr("Выберите опорный риг."), translate=False)
+            body.operator("rrb.prepare_camera", text=tr("Отправить камеру в Studio"), translate=False)
 
         logs = _last_logs(4)
         if logs:
             header, body = layout.panel("RRB_log", default_closed=True)
-            header.label(text=tr("Журнал"))
+            header.label(text=tr("Журнал"), translate=False)
             if body:
                 for line in reversed(logs):
                     for chunk in textwrap.wrap(line.removeprefix("[RobloxRigBridge]"), width=36)[:4]:
-                        body.label(text=chunk)
+                        body.label(text=chunk, translate=False)
 
 
 

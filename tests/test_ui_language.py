@@ -19,6 +19,20 @@ class LanguageTests(unittest.TestCase):
         ui_language.sync_language(SimpleNamespace(language="RU"))
         self.assertEqual(ui_language.tr(caption, name), "Риг   ·   " + name)
 
+    def test_panel_text_is_not_translated_twice(self):
+        # Every caption and dynamic name passes through Blender's translator
+        # by default. Even a Roblox bone named "Head" can become "Начало".
+        calls = {"label", "prop", "prop_search", "operator", "invoke_props_dialog"}
+        for path in Path(ui_language.__file__).parent.glob("*.py"):
+            for call in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and call.func.attr in calls):
+                    continue
+                kw = {item.arg: item.value for item in call.keywords}
+                if "text" in kw or "title" in kw:
+                    with self.subTest(file=path.name, line=call.lineno):
+                        self.assertIs(getattr(kw.get("translate"), "value", None), False)
+
     def test_translation_fields_match(self):
         def fields(text):
             return [(key, spec, conv) for _, key, spec, conv in Formatter().parse(text) if key is not None]
