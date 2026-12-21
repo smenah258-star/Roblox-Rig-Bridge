@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.0 · Timeline Events
+
+### Added
+
+- Blender timeline markers with stable IDs, repeatable names, per-scene isolation and server, animation-viewer and camera channels. Studio shows marker times and seeks in preview without calling game code.
+- Server-side `Events` handlers, `OnClientEvent` subscriptions and explicit late admission through `shot.AddViewer`. Each run owns its cursor and token. [English guide](TIMELINE.md).
+- In-place scene updates, duplication, renaming, deletion with confirmation and a shortcut for selecting an imported scene in Play Test.
+
+### Fixed
+
+- Keep the final hold and dispatch events after the last motion key. Validate and store event-bearing scenes as v3, preserve v2 compatibility and report outdated importers before transfer.
+- Preserve the scene ID, result folder, `Play` RemoteEvent, trigger code and bindings on update. Restore the previous version if an import fails.
+- Fix the `Name conflict with user content: Play` error on repeated updates of scenes imported with 1.1.0. A single legacy remote is reused without taking ownership of it. Conflicting scripts and duplicate remotes still block the update.
+
+### Изменения в 1.2.0
+
+- Маркеры Blender запускают серверные обработчики или локальные эффекты для зрителей анимации и камеры. В Studio можно перейти к кадру события без вызова игрового кода. Зрителя можно подключить во время показа.
+- При обновлении сохраняются ID, настройки, привязки и код запуска. Если импорт прерван ошибкой, прежняя версия остаётся доступной. Добавлены дублирование и удаление с подтверждением, упрощены переименование и выбор сцены для теста.
+- Исправлен конфликт с `Play` при повторном обновлении сцен из 1.1.0. Сохраняется прежний RemoteEvent. Если имя занято скриптом или найдено несколько таких событий, обновление останавливается.
+- Восстановлена пауза после последнего ключа. Сцены без событий используют формат v2, с событиями — v3. [Руководство на русском](TIMELINE.ru.md).
+
 ## 1.1.0
 
 ### Added

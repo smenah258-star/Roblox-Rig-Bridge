@@ -306,10 +306,72 @@ dependencies.playbackSources.CinematicClient=previousClientSource
 selected={scene}
 local repeated=api.ImportAnimation(large)
 check(#configs:GetChildren()==1 and config.Source=="return {Mode='Player'}","Reimport reset or duplicated trigger settings")
-check(repeated~=imported and not imported.destroyed,"Repeat import overwrote prior animation")
+check(repeated==imported and not imported.destroyed and saved.destroyed,"Expected a stable result with fresh data")
 check(scene.attrs.RRB_LastResult==repeated.Name,"Repeat import not activated")
 check(repeated:FindFirstChild("Bindings"):FindFirstChild(firstActor.id).Value==firstModel,"Recovered actor lost its scene identity")
 check(not firstModel.attrs.RRB_RigId and another.attrs.RRB_RigId=="stale-rig-id","Import changed registered rig IDs")
 for _, part in bindings[firstModel][1] do check(not part.attrs.RRB_PartId,"Import rewrote missing part IDs") end
 for _, part in bindings[another][1] do check(part.attrs.RRB_PartId=="copied-part-id","Import rewrote copied part IDs") end
+-- Stable references, event-bearing data and reimport without replacing game code.
+local originalPlay=repeated:FindFirstChild("Play")
+-- 1.1 made a Play remote without ownership metadata. The first 1.2 import
+-- retains it in a result that now has an event count. The next update must work too.
+repeated:SetAttribute("RRB_EventCount",nil)
+originalPlay:SetAttribute("RRB_Generated",nil)
+local extension=instance("ModuleScript","GameIntegration",repeated)
+extension.Source="return {Custom=true}"
+config:SetAttribute("RRB_Camera","Off")
+config:SetAttribute("RRB_Audience","All")
+config:SetAttribute("RRB_OffsetMode","Manual")
+local cue=table.clone(large)
+cue.scene_version=3
+cue.events={{id=1,frame=137,name="Grab",channel="SERVER"}}
+local encoded
+http.JSONEncode=function(_,document)
+	encoded=document
+	return '{"scene_version":3,"events":[{"id":1,"name":"Grab","channel":"SERVER","frame":'..document.events[1].frame..'}]}'
+end
+local stable=api.ImportAnimation(cue)
+check(stable==repeated and stable:FindFirstChild("Play")==originalPlay,"Result or remote was replaced")
+check(stable:GetAttribute("RRB_EventCount")==1 and encoded.events[1].frame==137,"Lost event before storage")
+local firstData=stable:FindFirstChild("SceneData")
+check(firstData:GetChildren()[1].Value:find('"frame":137',1,true),"Stored data lost event")
+cue.events[1].frame=138
+failSelection=true
+local swapped,swapError=pcall(api.ImportAnimation,cue)
+failSelection=false
+check(not swapped and tostring(swapError):find("injected selection failure",1,true),"Legacy Play blocked the swap: "..tostring(swapError))
+check(not firstData.destroyed and stable:FindFirstChild("SceneData")==firstData,"Rollback did not restore SceneData")
+check(api.EventList()[1].frame==137 and stable:FindFirstChild("Play")==originalPlay,"Rollback lost active cue or remote")
+api.RenameScene("Renamed")
+check(config.Name=="Renamed" and config.Source=="return {Mode='Player'}","Rename lost script")
+api.ImportAnimation(cue)
+check(stable:FindFirstChild("SceneData")~=firstData and firstData.destroyed,"Data not replaced on update")
+check(scene.Name=="Renamed" and api.EventList()[1].frame==138 and config.attrs.RRB_Camera=="Off","Reimport lost settings")
+check(stable:FindFirstChild("Play")==originalPlay and originalPlay:GetAttribute("RRB_Generated")==nil,"Replaced or claimed an unmarked remote")
+for _,class in {"Script","RemoteEvent"} do
+	local extra=instance(class,"Play",stable)
+	local stored=stable:FindFirstChild("SceneData")
+	local success,reason=pcall(api.ImportAnimation,cue)
+	check(not success and tostring(reason):find("Play",1,true),"Accepted ambiguous Play: "..class)
+	check(stable:FindFirstChild("SceneData")==stored and extra.Parent==stable and originalPlay.Parent==stable,"Play conflict modified the scene")
+	extra:Destroy()
+end
+local duplicate=api.DuplicateScene("Another")
+local copyId=duplicate:GetAttribute("RRB_SceneId")
+local copyOutput=stable.Parent:FindFirstChild(duplicate.attrs.RRB_LastResult)
+check(copyId~=large.scene_id and copyOutput~=stable and encoded.scene_id==copyId,"Copy did not get independent IDs")
+check(api.EventList()[1].frame==138 and api.PlaybackSettings(duplicate).attrs.RRB_Audience=="All","Copy lost data")
+check(copyOutput:FindFirstChild("Bindings"):FindFirstChild(firstActor.id).Value==firstModel,"Copy cloned the source model")
+check(not copyOutput:FindFirstChild("GameIntegration"),"Cloned game code")
+check(not pcall(api.DeleteScene,scene,large.scene_id),"Stale confirmation deleted a different selection")
+check(not pcall(api.DeleteScene,duplicate,"incorrect"),"Foreign ID accepted")
+api.DeleteScene(duplicate,copyId)
+check(copyOutput.destroyed and duplicate.destroyed and not scene.destroyed,"Deleted unrelated scene")
+api.SelectScene(scene)
+api.DeleteScene(scene,large.scene_id)
+check(not firstModel.destroyed and not moving.destroyed and not extension.destroyed and not config.destroyed,"Deleted user content")
+check(not originalPlay.destroyed,"Deleted an unmarked Play remote")
+check(not scene.attrs.RRB_CinematicScene and not stable:FindFirstChild("SceneData"),"Managed scene left active")
+check(bridge:FindFirstChild("CinematicService")~=nil,"Removed shared runtime")
 print("RRB_CINEMATIC_SCENE_OK: "..checks.." checks; prop classification, round-trip, missing/stale IDs and rollback")

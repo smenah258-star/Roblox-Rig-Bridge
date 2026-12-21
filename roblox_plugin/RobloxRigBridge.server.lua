@@ -1,5 +1,5 @@
 --!strict
--- Roblox Rig Bridge 1.1.0
+-- Roblox Rig Bridge 1.2.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -1836,7 +1836,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.1.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.2.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd

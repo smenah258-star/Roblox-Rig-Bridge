@@ -156,7 +156,10 @@ end
 remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamera,presentation)
 	if command=="error" then showError(result); return end
 	if command=="stop" then
-		if sessions[result] then stop(sessions[result]); status("Катсцена завершена","Cutscene finished") end
+		local ending=sessions[result]
+		-- A completion packet can beat the last RenderStepped on a slow client.
+		if ending and start=="Completed" and ending.advance then ending.advance(ending.data.duration) end
+		if ending then stop(ending); status("Катсцена завершена","Cutscene finished") end
 		return
 	end
 	if command~="start" or sessions[token] then return end
@@ -178,6 +181,21 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 			return
 		end
 		state.data=data
+		if data.events then
+			local timeline=require(root:WaitForChild("CinematicTimeline"))
+			if sessions[token]~=state then return end
+			local cursor=timeline.Events(data,workspace:GetServerTimeNow()-start)
+			local context={SceneId=data.scene_id,SceneName=result:GetAttribute("RRB_SceneName") or data.name,Token=token,StartTime=start,
+				Player=presentation.Owner,Anchor=anchor,Result=result,Duration=data.duration}
+			local function alive() return sessions[token]==state end
+			local function emit(event,seconds)
+				if (event.channel=="VISUAL" and presentation.Visual)
+					or (event.channel=="CAMERA" and state.useCamera and (cameraState==state or not state.ready)) then
+					timeline.Local(context,event,seconds,alive)
+				end
+			end
+			state.advance=function(now) cursor(now,emit,alive) end
+		end
 		if state.poses and not visibilityBound then
 			visibilityBound=true
 			RunService:BindToRenderStep("RRB_PrivateSceneVisibility",Enum.RenderPriority.Last.Value,function()
@@ -202,8 +220,10 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 					if state.camera then runtime.Apply(data,runtime.Sample(data,time),anchor,{Camera=state.camera.object}) end
 				end
 				if not state.started and state.poses then state.poses.StartSounds() end
+				if state.advance then state.advance(time) end
 			end)
 			if not applied then fail(problem); return end
+			if sessions[token]~=state then return end
 			if not state.started then
 				state.started=true
 				remote:FireServer("started",token)

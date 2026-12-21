@@ -213,6 +213,7 @@ return function(parent: GuiObject, options: any): any
 	redraw()
 	return {
 		Refresh = redraw,
+		Seek = function(seconds: number) preview().Seek(seconds); redraw() end,
 		SetDuration = function(value: number?)
 			duration = value
 			redraw()

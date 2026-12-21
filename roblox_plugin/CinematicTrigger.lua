@@ -45,6 +45,13 @@
 -- Never take a player, hit, scene coordinates or permissions from a client.
 
 return {
+	-- Events are matched by exact name. Moving a marker keeps this binding.
+	-- Укажите точное имя серверного события. Перенос маркера сохранит привязку.
+	Events = {
+		-- GrabPlayer = function(context, event)
+		--     print(context.Player, context.Token, event.frame, event.time)
+		-- end,
+	},
 	Mode = "Original",
 	-- Для «Старт у объекта» укажите свой маркер или функцию поиска при каждом вызове.
 	-- For "Start at anchor", set a marker or resolve the anchor each time.

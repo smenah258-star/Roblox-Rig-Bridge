@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .ui_language import tr
+from . import cinematic_events
 import math
 import base64
 import binascii
@@ -147,8 +148,9 @@ def _header(payload: Any, kind: str, result: ValidationResult) -> bool:
         return False
     if payload.get("protocol_version") != PROTOCOL_VERSION:
         result.errors.append("protocol_version: unsupported bridge version")
-    if payload.get("scene_version") != SCENE_VERSION:
-        result.errors.append(f"scene_version: unsupported metadata version; expected {SCENE_VERSION}")
+    versions = (SCENE_VERSION, 3)
+    if payload.get("scene_version") not in versions:
+        result.errors.append(f"scene_version: unsupported metadata version; expected {versions}")
     if payload.get("kind") != kind:
         result.errors.append(f"kind: expected {kind}")
     if payload.get("coordinate_space") != "SCENE_LOCAL":
@@ -164,7 +166,7 @@ def _header(payload: Any, kind: str, result: ValidationResult) -> bool:
     duration = payload.get("duration")
     if not _is_number(duration) or duration < 0:
         result.errors.append("duration: expected non-negative seconds")
-    elif kind == "cinematic_scene" and _is_number(fps) and fps > 0 and isinstance(start, int) and isinstance(end, int):
+    elif (kind == "cinematic_scene" or payload.get("scene_version") == 3) and _is_number(fps) and fps > 0 and isinstance(start, int) and isinstance(end, int):
         if abs(duration - (end - start) / fps) > 1e-6:
             result.errors.append("duration: does not match the common FPS and frame range")
     origin = payload.get("origin")
@@ -279,8 +281,9 @@ def _nodes(group: Any, path: str, result: ValidationResult, seen: set[str]) -> i
 
 def validate_scene_payload(payload: Any) -> ValidationResult:
     result = ValidationResult()
-    if not _header(payload, "cinematic_scene", result):
+    if not _header(payload, "cinematic_scene", result) or result.errors:
         return result
+    cinematic_events.validate(payload, result.errors)
     seen: set[str] = set()
     rig_ids: set[str] = set()
     part_ids: set[str] = set()
@@ -365,6 +368,8 @@ def _track(track: Any, payload: dict, path: str, result: ValidationResult,
         frame, time = key.get("frame"), key.get("time")
         if not isinstance(frame, int) or isinstance(frame, bool) or not _is_number(time):
             result.errors.append(f"{p}: invalid frame/time")
+        elif payload.get("scene_version") == 3 and not payload["frame_start"] <= frame <= payload["frame_end"]:
+            result.errors.append(f"{p}: outside the scene range")
         elif time < 0 or time <= previous:
             result.errors.append(f"{p}.time: samples must be strictly increasing and non-negative")
         else:
@@ -434,8 +439,9 @@ def _bindings(entry: dict, animation: dict, path: str, result: ValidationResult)
 
 def validate_cinematic_animation(payload: Any) -> ValidationResult:
     result = ValidationResult()
-    if not _header(payload, "cinematic_animation", result):
+    if not _header(payload, "cinematic_animation", result) or result.errors:
         return result
+    cinematic_events.validate(payload, result.errors)
     seen: set[str] = set()
     rig_ids: set[str] = set()
     for group in ("actors", "animated_props", "cameras"):

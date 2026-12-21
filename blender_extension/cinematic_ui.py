@@ -6,7 +6,7 @@ import zlib
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty, FloatProperty, FloatVectorProperty, PointerProperty, StringProperty, CollectionProperty
+from bpy.props import IntProperty, BoolProperty, FloatProperty, FloatVectorProperty, PointerProperty, StringProperty, CollectionProperty
 from mathutils import Matrix
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 
@@ -30,7 +30,7 @@ from . import cinematic_retarget as retarget
 from . import cinematic_camera
 from . import cinematic_props
 from . import cinematic_navigation
-from . import cinematic_lifecycle
+from . import cinematic_lifecycle, cinematic_events
 from . import registration
 from .ui_language import tr, message as ui_message, sync_language, localized_enum, register_class
 
@@ -1120,6 +1120,115 @@ def _attach_actor(origin, actor, role="ACTOR"):
                 mesh["rrb_external_member"] = True
 
 
+_EVENT_CHANNELS = (("S", "Сервер", "Одно игровое действие на запуск"),
+                   ("V", "Зрители", "Локально для зрителей анимации"),
+                   ("C", "Камера", "Локально для зрителей камеры"))
+
+
+class RRB_OT_TimelineEvent(bpy.types.Operator):
+    bl_idname = "rrb.timeline_event"
+    bl_label = "Событие на таймлайне"
+    bl_description = "Поставьте маркер на кадр. После экспорта его имя вызывает привязанный обработчик в игре"
+    bl_options = {"UNDO"}
+
+    command: StringProperty(options={"SKIP_SAVE"}, default="ADD")
+    marker: StringProperty(options={"SKIP_SAVE"})
+    event_name: StringProperty(options={"SKIP_SAVE"})
+    frame: IntProperty(options={"SKIP_SAVE"})
+    channel: localized_enum(items=_EVENT_CHANNELS, default="S", options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, props):
+        return tr({"JUMP": "Перейти к кадру события", "DELETE": "Удалить событие",
+                   "EDIT": "Изменить имя, кадр или канал события"}.get(props.command, cls._rrb_description))
+
+    def invoke(self, context, event):
+        if self.command == "JUMP":
+            return self.execute(context)
+        if self.command == "DELETE":
+            return context.window_manager.invoke_confirm(self, event, title=tr("Удалить событие"), translate=False)
+        self.frame = context.scene.frame_current
+        if self.command == "EDIT":
+            try:
+                m, self.event_name, self.channel, _ = self._find(context.scene, scene_origin())
+                self.frame = m.frame
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, title=tr(self._rrb_label), translate=False)
+
+    def draw(self, context):
+        self.layout.prop(self, "event_name", text=tr("Название"), translate=False)
+        self.layout.prop(self, "frame", text=tr("Кадр"), translate=False)
+        self.layout.prop(self, "channel", text=tr("Канал"), translate=False)
+        self.layout.label(text=tr("Одинаковое имя вызывает один обработчик в разные моменты."), translate=False)
+
+    def _find(self, scene, origin):
+        matches = [row for row in cinematic_events.rows(scene, origin) if row[0].name == self.marker]
+        if len(matches) != 1:
+            raise ValueError(tr("Маркер исчез или повторяется. Проверьте таймлайн."))
+        return matches[0]
+
+    def execute(self, context):
+        scene = context.scene
+        try:
+            origin = scene_origin()
+            if self.command == "ADD":
+                entries = cinematic_events.rows(scene, origin)
+                if len(entries) >= cinematic_events.MAX_EVENTS:
+                    raise ValueError(tr("В сцене больше {} событий", cinematic_events.MAX_EVENTS))
+                serial = 1 + max([origin.get("rrb_event_serial", 0)] + [e[3] for e in entries])
+            else:
+                marker, _, _, serial = self._find(scene, origin)
+                if self.command == "DELETE":
+                    scene.timeline_markers.remove(marker)
+                    return {"FINISHED"}
+                if self.command == "JUMP":
+                    scene.frame_set(marker.frame)
+                    return {"FINISHED"}
+            if not scene.frame_start <= self.frame <= scene.frame_end:
+                raise ValueError(tr("Событие {} на кадре {} вне диапазона сцены", self.event_name, self.frame))
+            name = cinematic_events.marker_name(origin, self.event_name, self.channel, serial)
+            if self.command == "ADD":
+                scene.timeline_markers.new(name, frame=self.frame)
+                origin["rrb_event_serial"] = serial
+            else:
+                marker.name = name
+                marker.frame = self.frame
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+def _draw_events(layout, scene, origin):
+    box = layout.box()
+    expanded = scene.rrb_events_open
+    box.prop(scene, "rrb_events_open", text=tr("События таймлайна"), translate=False,
+             icon="TRIA_DOWN" if expanded else "TRIA_RIGHT", emboss=False)
+    if not expanded:
+        return
+    box.operator("rrb.timeline_event", text=tr("Добавить событие"), translate=False, icon="ADD")
+    try:
+        rows = cinematic_events.rows(scene, origin)
+    except ValueError as exc:
+        box.label(text=str(exc), translate=False, icon="ERROR")
+        return
+    box.label(text=tr("Двигайте маркеры на таймлайне. Сохраните суффикс [RB:…]."), translate=False)
+    page = min(scene.rrb_event_page - 1, max(0, (len(rows) - 1) // 8))
+    if len(rows) > 8:
+        box.prop(scene, "rrb_event_page", text=tr("Страница · всего {}", (len(rows)+7)//8), translate=False)
+    for marker, name, channel, serial in rows[page * 8:page * 8 + 8]:
+        row = box.row(align=True)
+        row.alert = not scene.frame_start <= marker.frame <= scene.frame_end
+        channel_text = tr(next(label for key, label, hint in _EVENT_CHANNELS if key == channel))
+        for action, caption, icon in (("JUMP", str(marker.frame), "MARKER"),
+                                      ("EDIT", f"{name} · {channel_text}", "GREASEPENCIL"),
+                                      ("DELETE", "", "X")):
+            op = row.operator("rrb.timeline_event", text=caption, translate=False, icon=icon)
+            op.command, op.marker = action, marker.name
+
+
 class RRB_OT_RenameCinematic(bpy.types.Operator):
     bl_idname = "rrb.rename_cinematic"
     bl_label = "Название катсцены"
@@ -1407,7 +1516,7 @@ class RRB_OT_ExportCinematic(bpy.types.Operator):
         except Exception as exc:
             self.report({"ERROR"}, ui_message(exc))
             return {"CANCELLED"}
-        self.report({"INFO"}, tr("В Studio нажмите «Забрать анимацию» и проверьте её на таймлайне"))
+        self.report({"INFO"}, tr("В Studio выберите «Забрать анимацию» или «Обновить сцену». Событий: {}", len(payload.get("events", ()))))
         return {"FINISHED"}
 
 
@@ -1754,6 +1863,7 @@ class RRB_PT_Cinematic(bpy.types.Panel):
         primary = layout.column()
 
         if origin:
+            _draw_events(primary, context.scene, origin)
             records = primary.box()
             expanded = context.scene.rrb_cinematic_members
             records.prop(context.scene, "rrb_cinematic_members", text=tr("Записи сцены"), translate=False, emboss=False,
@@ -1815,7 +1925,7 @@ class RRB_PT_Cinematic(bpy.types.Panel):
                 tools.operator("rrb.cinematic_tool", text=label, translate=False).tool = tool
 
 
-CLASSES = (RRB_CinematicBoneBinding, RRB_CinematicSettings, RRB_OT_RenameCinematic, RRB_OT_CinematicActorSource,
+CLASSES = (RRB_OT_TimelineEvent, RRB_CinematicBoneBinding, RRB_CinematicSettings, RRB_OT_RenameCinematic, RRB_OT_CinematicActorSource,
            RRB_OT_UseCinematicPlayer, RRB_OT_UseCinematicCamera, RRB_OT_KeyCameraStyle,
            RRB_OT_KeyCameraPose, RRB_OT_KeyCameraFOV, RRB_OT_CinematicFocus, RRB_OT_CinematicMember,
            RRB_OT_PropAttachment, RRB_OT_UseLookBone, cinematic_navigation.RRB_OT_CinematicLook,
@@ -1836,6 +1946,8 @@ def register(state_provider, log):
     bpy.types.Scene.rrb_cinematic_help = BoolProperty(default=False)
     bpy.types.Scene.rrb_cinematic_advanced = BoolProperty(default=False)
     bpy.types.Scene.rrb_cinematic_members = BoolProperty(default=False)
+    bpy.types.Scene.rrb_events_open = BoolProperty(default=False)
+    bpy.types.Scene.rrb_event_page = IntProperty(default=1, min=1, options={"SKIP_SAVE"})
     # addon_utils.enable runs inside RestrictBlend: no active Scene or data.
     # The existing main-thread timer performs scene access once context is ready.
     _ui_restore_pending = True
@@ -1851,7 +1963,7 @@ def unregister():
     cinematic_navigation.unregister()
     cinematic_props.unregister()
     cinematic_camera.unregister()
-    for name in ("rrb_cinematic_settings", "rrb_cinematic_help", "rrb_cinematic_advanced", "rrb_cinematic_members"):
+    for name in ("rrb_cinematic_settings", "rrb_cinematic_help", "rrb_cinematic_advanced", "rrb_cinematic_members", "rrb_events_open", "rrb_event_page"):
         if hasattr(bpy.types.Scene, name):
             delattr(bpy.types.Scene, name)
     registration.unregister_classes(CLASSES)

@@ -1,0 +1,80 @@
+# Rig Bridge 1.2.0 · Timeline events and cutscene management
+
+[Русский](TIMELINE.ru.md) · [Setup](README.md)
+
+## Open a gate when a character touches a lever
+
+1. Update both components. Name the Studio scene `Gate`, send it to Blender, import it and animate a lever pull.
+2. At the contact frame, open **Timeline events → Add event**. Enter `GateOpen` and select **Server**. Optionally add a `Flash` event on the **Camera** channel at the same frame.
+3. Drag the marker in Blender's timeline. Keep the `[RB:…]` suffix that identifies the scene and marker. Use the pencil to edit a name, frame or channel, the frame button to jump, or the X to remove. To repeat a name, add another event. Copying the marker directly duplicates its ID and blocks export. Ordinary notes and camera markers are ignored.
+4. Choose **Send animation to Studio**. Select the matching cutscene and choose **Import animation**, then **Update scene** on subsequent transfers. Expand the event list under Preview. Each entry seeks to its frame. Edit preview, scrubbing, pause and looping never execute game code.
+5. Put the following function in a Script under `ServerScriptService`. Call `local shot = startGate(player, room)` after the server approves an interaction. Provide a room model with `CutsceneAnchor` and an anchored BasePart named `Gate`. This example changes the real door until your game resets it.
+
+```luau
+local Bridge = require(game:GetService("ReplicatedStorage")
+    :WaitForChild("RobloxRigBridge"):WaitForChild("CinematicService"))
+
+local function startGate(player, room)
+    return Bridge.Trigger(player, "Gate", {
+        Mode = "Anchor",
+        Anchor = room.CutsceneAnchor,
+        Audience = "All",
+        Camera = player,
+        Events = {
+            GateOpen = function(context, event)
+                local gate = room:FindFirstChild("Gate")
+                if gate and gate:IsA("BasePart") then
+                    gate.CanCollide = false
+                    gate.Transparency = 1
+                end
+                print(context.Token, event.frame, event.time)
+            end,
+        },
+    })
+end
+```
+
+Alternatively add `Events` to the table returned by **Set up in-game trigger**. Per-call options override defaults. Passing an `Events` table replaces the configured table for that run. Existing trigger modules are preserved, so add the field yourself when upgrading. Only your game supplies functions. Markers carry data.
+
+## Subscribe on a client
+
+Create a LocalScript under `StarterPlayerScripts`. Subscribe before playback using a scene name or ID plus an exact event name. A subscription persists across playbacks until disconnected. It does not replay previous cues.
+
+```luau
+local Bridge = require(game:GetService("ReplicatedStorage")
+    :WaitForChild("RobloxRigBridge"):WaitForChild("CinematicService"))
+
+local disconnect = Bridge.OnClientEvent("Gate", "Flash", function(context, event)
+    print(context.SceneName, event.channel, event.id, event.time)
+end)
+script.Destroying:Connect(disconnect)
+```
+
+| Channel | Dispatch |
+|---|---|
+| Server · `SERVER` | Once per marker per active playback through the server's `Events` table, regardless of viewer count. |
+| Viewers · `VISUAL` | Locally for animation recipients in `Audience`. |
+| Camera · `CAMERA` | On the client with the active shot camera. Disabled by `Camera = false`. |
+
+Events contain `id`, `name`, `channel`, `frame` and computed `time` in seconds. Context provides `SceneId`, `SceneName`, `Token`, `StartTime`, `Duration`, `Anchor`, `Result` and an optional `Player`. The server also has `Actors`, `Props` and `Character` when an avatar is bound. Use the token to isolate per-run state. The `RRB_SceneId` attribute on the scene model survives renaming.
+
+## Timing and authority
+
+- Time in seconds is `(frame − start frame) / (FPS / FPS Base)`. Frame 137 with frame 17 as the start at 60 FPS is 2 seconds. Export step does not quantize markers. The server checks the elapsed interval on Heartbeat. Skipped frames dispatch in order by frame, then creation ID, at the next update. Exact wall-clock simultaneity across devices is not guaranteed.
+- The last pose holds until the authored end. The last frame's events run before normal completion. Each replay has a fresh token. `shot.Stop()` cancels remaining events. Replacement, a bound character change or losing the last viewer can interrupt the run. Game changes and handlers already started are the game's responsibility.
+- Call `shot.AddViewer(otherPlayer, true)` on the server to admit a viewer mid-scene with camera permission. Omit the second argument for animation only. Returns false for a current viewer or a finished run. `Audience = "All"` selects connected players at launch. Authorize late joiners explicitly. A late client catches up to the current pose and skips past local cues. Server actions never restart.
+- A new run with the same owner replaces that owner's old run. For independent shows without a player role, use `nil` as the first argument, explicit `Audience` and `Original` or `Anchor`. `Player` placement needs a connected player as reference. Stop a particular instance using its handle.
+- Keep callbacks short. Handler errors are logged with the scene, marker and frame. Later events still run. Check game conditions again at the point of damage or rewards. Clients cannot submit a marker name to run a server action. Client requests pass through `Authorize`. Event names are replicated metadata, so keep secrets in server scripts.
+- Moving a cue from frame 85 to 120 preserves the binding. Renaming a cue requires matching the new case-sensitive handler name. Unbound or deleted events do nothing. Repeated names have distinct IDs. A scene can have 4,096 events. Names allow 32 UTF-8 bytes.
+- Use Cinematic Mode with `CinematicService.Trigger`, `Play` or `PlayAtPlayer`. Standalone `PlayAnimation` clips and low-level pose sampling do not dispatch scene events. These are discrete signals. Dedicated sound, light, effects and dialogue tracks are outside 1.2.
+
+## Manage existing scenes
+
+- Open the scene list. **Imported** marks a playable result. **Select for in-game test (F5)** selects the scene for the test panel. Start Play with F5, then press **Play** in the panel. This runs configured trigger handlers. Test per-call callbacks through your own Script.
+- **Update scene** stages new tracks and data, keeping the ID, result folder, `Play` RemoteEvent, preferences and game trigger module. Generated child modules and KeyframeSequences are replaced. Resolve those children again after updates. Failed import leaves the previous result usable. Transport stays at v1. Event-free scenes use v2 and event-bearing data uses v3. Re-export old truncated holds from the source project.
+- Enter a name and press **Rename**. Update calls that used the old name or use the scene ID. **Duplicate** creates an independent ID, copies events and audience, camera and offset attributes, and references the same originals. It gets a fresh default trigger without copying game code. Sending a copy to Blender restores the timing and markers. Existing local markers take precedence. A Studio scene transfer does not reconstruct original Blender Actions or control rigs. Keep the source .blend.
+- **Delete** asks for confirmation. The bridge removes scene-owned results and references, preserving shared runtime, source objects and game scripts. Containers with nested originals stay in Explorer without scene registration. An edited trigger module is kept. Move or rename it if it occupies a name you want to reuse.
+
+## Third-party IK/FK controls
+
+For example, `Armature.008` drives `_Rig.001` using Child Of and Copy Location. Use `_Rig.001` as the R6 Dummy source and map HumanoidRootPart, Torso, Head, both arms and both legs. Extra hands and controls need no matching R6 joints. The bridge bakes evaluated poses. IK solvers, arbitrary bone stretch and mesh modifiers do not transfer. Version 1.2 keeps this mapping workflow intact.

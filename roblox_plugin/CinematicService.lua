@@ -272,10 +272,11 @@ local sessions={}
 local function finish(state,restorePosition,reason)
 	if not state or sessions[state.token]~=state then return end
 	sessions[state.token]=nil
+	state.admit=nil
 	if state.owner and active[state.owner]==state then active[state.owner]=nil end
-	if state.connection then state.connection:Disconnect() end
+	if state.connection then state.connection:Disconnect(); state.connection=nil end
 	for player in state.viewers do
-		if player.Parent then root.PlayCinematic:FireClient(player,"stop",state.token,restorePosition~=false) end
+		if player.Parent then root.PlayCinematic:FireClient(player,"stop",state.token,restorePosition~=false,reason) end
 	end
 	if state.temporary then state.temporary:Destroy() end
 	if state.options.BeforeRestore then
@@ -297,7 +298,9 @@ local function dropViewer(state,player,reason)
 	if not next(state.viewers) then finish(state,true,reason) end
 end
 
-local function launch(owner,result,anchor,options,context,viewers,sources,temporary)
+local function launch(owner,result,anchor,options,context,viewers,sources,temporary,data)
+	assert(options.Events==nil or type(options.Events)=="table",bridgeText("Events должна быть таблицей","Events must be a table"))
+	if data then context.SceneId,context.SceneName=data.scene_id,result:GetAttribute("RRB_SceneName") or data.name end
 	if owner then finish(active[owner],true,"Replaced") end
 	local token=game:GetService("HttpService"):GenerateGUID(false)
 	local state={token=token,owner=owner,viewers=viewers,context=context,options=options,temporary=temporary}
@@ -308,13 +311,44 @@ local function launch(owner,result,anchor,options,context,viewers,sources,tempor
 		if sessions[token]~=state then return end
 		local start=workspace:GetServerTimeNow()+0.15
 		state.start=start
-		for player,view in viewers do
-			if sessions[token]~=state then return end
+		context.Token,context.StartTime=token,start
+		local function send(player,view)
 			root.PlayCinematic:FireClient(player,"start",result,anchor,start,token,view.camera,{
 				Private=true,Visual=view.visual,Sources=if view.visual then sources else nil,
 				Owner=owner,Clip=context.Clip,Loop=context.Loop,Duration=context.Duration,
-				Temporary=if temporary and view.visual then temporary.Name else nil,
+				Temporary=if state.temporary and view.visual then state.temporary.Name else nil,
 			})
+		end
+		for player,view in viewers do
+			if sessions[token]~=state then return end
+			send(player,view)
+		end
+		if data then
+			-- Late admission is an explicit server decision. Never restart the clock.
+			state.admit=function(player,withCamera)
+				assert(typeof(player)=="Instance" and player:IsA("Player") and player.Parent and Players:GetPlayerByUserId(player.UserId)==player,
+					bridgeText("Укажите подключённого игрока","Expected a connected player"))
+				if viewers[player] or workspace:GetServerTimeNow()>=start+context.Duration then return false end
+				if context.Character and player~=owner and not state.temporary then
+					state.temporary=snapshot(context.Character)
+				end
+				local view={visual=true,camera=withCamera==true and #data.cameras>0}
+				viewers[player]=view
+				send(player,view)
+				return true
+			end
+		end
+		local advance=nil
+		if data and data.events and options.Events then
+			local timeline=require(root:WaitForChild("CinematicTimeline"))
+			local cursor=timeline.Events(data)
+			local function alive() return sessions[token]==state end
+			local function emit(event,seconds)
+				if event.channel~="SERVER" then return end
+				local handler=options.Events[event.name]
+				if handler then timeline.Invoke(handler,context,event,seconds) end
+			end
+			advance=function(elapsed) cursor(elapsed,emit,alive) end
 		end
 		if sessions[token]~=state then return end
 		state.connection=RunService.Heartbeat:Connect(function()
@@ -329,13 +363,20 @@ local function launch(owner,result,anchor,options,context,viewers,sources,tempor
 				for player in viewers do
 					if player.Parent then root.PlayCinematic:FireClient(player,"error",bridgeText("Клиент не начал воспроизведение", "The client did not start playback")) end
 				end
-			elseif not context.Loop and elapsed>=context.Duration then
-				finish(state,options.RestorePosition==true,"Completed")
+			elseif elapsed>=0 then
+				if advance then advance(math.min(elapsed,context.Duration)) end
+				if not context.Loop and elapsed>=context.Duration then
+					finish(state,options.RestorePosition==true,"Completed")
+				end
 			end
 		end)
 	end)
 	if not ok then finish(state,true,"Failed"); error(message,0) end
-	return {Stop=function() finish(state,true,"Stopped") end,Token=token,StartTime=state.start,Duration=context.Duration}
+	return {Stop=function() finish(state,true,"Stopped") end,Token=token,StartTime=state.start,Duration=context.Duration,
+		AddViewer=if data then function(player,withCamera)
+			if sessions[token]~=state or not state.admit then return false end
+			return state.admit(player,withCamera)
+		end else nil}
 end
 
 local function resolveSources(player,value,anchor)
@@ -457,7 +498,7 @@ local function play(player, value, anchor, options, atPlayer, configured)
 	return launch(player,result,anchor,options,{
 		Player=player,Character=bindings.PlayerCharacter,Anchor=anchor,Duration=data.duration,
 		Actors=bindings.Actors,Props=bindings.Props,Result=result,
-	},viewers,sources,temporary)
+	},viewers,sources,temporary,data)
 end
 function Service.Play(player, value, anchor, options)
 	return play(player, value, anchor, options, false)
@@ -519,6 +560,15 @@ function Service.PlayAnimation(player,sequence,overrides)
 end
 
 -- Client request only. The server decides if, where and for whom to play.
+-- LocalScript only. Returns an unsubscribe function. No client-to-server
+-- message accepts an event name, frame, time, or callback.
+function Service.OnClientEvent(scene, name, callback)
+	assert(RunService:IsClient() and type(scene)=="string" and scene~="" and type(name)=="string"
+		and name~="" and type(callback)=="function",
+		bridgeText("В LocalScript укажите сцену, имя события и функцию","In a LocalScript provide a scene, event name and callback"))
+	return require(root:WaitForChild("CinematicTimeline")).Listen(scene,name,callback)
+end
+
 function Service.Request(name)
 	assert(RunService:IsClient() and typeof(name)=="string",bridgeText("Вызывайте Request(sceneName) из LocalScript", "Use Request(sceneName) from a LocalScript"))
 	root:WaitForChild("PlayCinematic"):FireServer("request",name)

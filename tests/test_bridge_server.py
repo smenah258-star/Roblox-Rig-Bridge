@@ -251,6 +251,32 @@ class BridgeServerTests(unittest.TestCase):
         self.assertEqual([], received["actors"])
         self.assertEqual("TestProp", received["animated_props"][0]["name"])
 
+    def test_event_transport_and_reimport(self):
+        payload = valid_cinematic_animation()
+        first, last = payload["frame_start"], payload["frame_end"] + 30
+        payload.update(scene_version=3, frame_end=last, duration=(last-first)/payload["fps"],
+                       events=[dict(id=1, name="Grab", frame=first, channel="SERVER"),
+                               dict(id=2, name="Grab", frame=last, channel="SERVER")])
+        self.assertIn("timeline_events_v1", self.request("/v1/health")[1]["capabilities"])
+        url = "/v1/cinematics/latest?scene_id=" + payload["scene_id"] + "&scene_version=3"
+        for frame in (first, first + 3):
+            payload["events"][0]["frame"] = frame
+            self.state.publish_cinematic(payload)
+            self.assertEqual(self.request(url), (200, payload))
+        self.assertEqual(self.request("/v1/cinematics/latest")[0], 409)
+        self.assertIn("обновите", self.request("/v1/cinematics/latest", language="ru")[1]["error"])
+        for patch in (dict(id=1), dict(frame=last+1), dict(name=" "), dict(channel="ALL"),
+                      dict(frame=True), dict(name="я"*17), dict(code="print(1)")):
+            bad = deepcopy(payload)
+            bad["events"][1].update(patch)
+            with self.assertRaises(ValueError):
+                self.state.publish_cinematic(bad)
+        for patch in (dict(scene_version=2), dict(duration=0), dict(events=[]),
+                      dict(events=list(reversed(payload["events"])))):
+            with self.assertRaises(ValueError):
+                self.state.publish_cinematic({**payload, **patch})
+        self.assertEqual(self.request(url), (200, payload))
+
     def test_cinematic_publication_does_not_replace_legacy_animation(self):
         self.state.publish_animation(valid_animation())
         self.state.publish_cinematic(valid_cinematic_animation())

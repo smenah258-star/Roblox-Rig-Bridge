@@ -4,7 +4,7 @@
 	<Item class="Script" referent="RBX_ROBLOX_RIG_BRIDGE">
 		<Properties>
 			<ProtectedString name="Source"><![CDATA[--!strict
--- Roblox Rig Bridge 1.1.0
+-- Roblox Rig Bridge 1.2.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -1841,7 +1841,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.1.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.2.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd
@@ -3539,6 +3539,7 @@ return function(parent: GuiObject, options: any): any
 	redraw()
 	return {
 		Refresh = redraw,
+		Seek = function(seconds: number) preview().Seek(seconds); redraw() end,
 		SetDuration = function(value: number?)
 			duration = value
 			redraw()
@@ -3579,6 +3580,7 @@ return function(deps: any): any
 	local upgradeScene: any = nil
 	local preview: any = nil
 	local previewData: any = nil
+	local previewSource: Instance? = nil
 	local previewScene: Model? = nil
 	local lastVisualObjects: { [string]: Instance } = {}
 	local visualIds: any = setmetatable({}, {__mode = "k"})
@@ -3765,17 +3767,23 @@ return function(deps: any): any
 		Selection:Set({scene})
 		return scene
 	end
+	local function outputFor(scene)
+		local root=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
+		local results=root and root:FindFirstChild("Cinematics")
+		local name=scene:GetAttribute("RRB_LastResult")
+		local output=results and name and results:FindFirstChild(name)
+		if output and output:IsA("Folder") and output:GetAttribute("RRB_SceneId")==scene:GetAttribute("RRB_SceneId") then
+			return output
+		end
+		return nil
+	end
 	function api.Info(): any
 		local ok, scene = pcall(getScene)
 		if not ok then return nil end
-		local duration = if previewData and previewScene == scene then previewData.duration else nil
-		if not duration then
-			local root = ReplicatedStorage:FindFirstChild("RobloxRigBridge")
-			local results = root and root:FindFirstChild("Cinematics")
-			local output = results and results:FindFirstChild(scene:GetAttribute("RRB_LastResult") or "")
-			duration = output and output:GetAttribute("Duration")
-		end
-		return {scene=scene, actors=#refs(scene,"Actors"), props=#refs(scene,"AnimatedProps"),
+		local output = outputFor(scene)
+		local duration = output and output:GetAttribute("Duration")
+		return {scene=scene, data=output and output:FindFirstChild("SceneData"),
+			count=output and output:GetAttribute("RRB_EventCount"), actors=#refs(scene,"Actors"), props=#refs(scene,"AnimatedProps"),
 			environment=#refs(scene,"Environment"), duration=duration}
 	end
 	function api.Scenes(): any
@@ -3788,7 +3796,7 @@ return function(deps: any): any
 	end
 	function api.SelectScene(scene: Model)
 		assert(scene and scene.Parent and scene:GetAttribute("RRB_CinematicScene"),t("Выберите существующую катсцену", "Select an existing cutscene."))
-		api.StopPreview(); previewData=nil; previewScene=nil
+		api.StopPreview(); previewData=nil; previewScene=nil; previewSource=nil
 		activeScene=scene; Selection:Set({scene})
 	end
 	local function sceneName(value: string, current: any?): string
@@ -3797,10 +3805,131 @@ return function(deps: any): any
 		for _, scene in api.Scenes() do assert(scene==current or string.lower(scene.Name)~=string.lower(value),t("Сцена с таким именем уже существует", "A cutscene with that name already exists.")) end
 		return value
 	end
+	local function editable()
+		assert(not game:GetService("RunService"):IsRunning(),
+			t("Завершите тестовый запуск перед редактированием","Stop Play Test before editing scenes"))
+	end
+
+	local function unique(scene)
+		local id=scene:GetAttribute("RRB_SceneId")
+		assert(hasId(id),t("Нет идентификатора сцены","Missing scene ID"))
+		for _,other in api.Scenes() do
+			assert(other==scene or other:GetAttribute("RRB_SceneId")~=id,
+				t("Повторяется ID сцены. Используйте «Дублировать» в плагине.","Duplicate scene ID. Use Duplicate in the plugin."))
+		end
+	end
+
+	-- Only generated artifacts belong to the bridge. In particular, neither
+	-- the target of an ObjectValue nor a game-authored ModuleScript is ours.
+	local function owned(item)
+		if item.Parent and item.Parent:GetAttribute("RRB_EventCount")~=nil
+			and item:GetAttribute("RRB_Generated")~=true then return false end
+		if item:IsA("KeyframeSequence") then return hasId(item:GetAttribute("RRB_ActorId")) end
+		if item.Name=="SceneData" and item:IsA("ModuleScript") then return item:GetAttribute("RRB_CinematicData")==true end
+		if item.Name=="Bindings" and item:IsA("Folder") then return true end
+		if item.Name=="Play" and item:IsA("RemoteEvent") then return true end
+		if item:IsA("ModuleScript") then
+			local signatures={PlaybackAdapter="function Runtime.Sample(",CinematicValidation="function Validation.Normalize(",
+				CinematicTimeline="function Timeline.Interval("}
+			local signature=signatures[item.Name]
+			-- Recognize 1.1 generated adapters without treating arbitrary siblings as ours.
+			return signature and (item:GetAttribute("RRB_Generated")==true or item.Source:find(signature,1,true)~=nil)
+		end
+		return false
+	end
+	local function safeContents(item)
+		if item:IsA("ModuleScript") and item:GetAttribute("RRB_Generated") then
+			local source=({PlaybackAdapter=deps.runtimeSource,CinematicValidation=deps.validationSource,
+				CinematicTimeline=deps.timelineSource})[item.Name]
+			if source and item.Source~=source then return false end
+		end
+		for _,child in item:GetDescendants() do
+			if item:IsA("KeyframeSequence") and (child:IsA("Keyframe") or child:IsA("Pose") or child:IsA("NumberPose")) then continue end
+			if child.Parent==item then
+				if item.Name=="Bindings" and child:IsA("ObjectValue") then continue end
+				if item.Name=="SceneData" and child:IsA("StringValue") and child.Name:match("^Chunk_%d+$") then continue end
+			end
+			return false
+		end
+		return true
+	end
+
+	local function readScene(scene)
+		local output=outputFor(scene)
+		local data=output and output:FindFirstChild("SceneData")
+		assert(data and data:IsA("ModuleScript") and data:GetAttribute("RRB_CinematicData"),
+			t("Сначала импортируйте анимацию этой сцены.","Import this scene's animation first."))
+		if previewSource==data and previewScene==scene and previewData then return previewData end
+		api.StopPreview()
+		local payload=deps.normalizeCinematic(require(data),t)
+		assert(payload.scene_id==scene:GetAttribute("RRB_SceneId"),t("Данные от другой сцены","Scene ID mismatch"))
+		previewData,previewScene,previewSource=payload,scene,data
+		return payload
+	end
+
+	function api.EventList()
+		local data=readScene(getScene())
+		return data.events or {},data.frame_start,data.fps
+	end
+	function api.TestScene()
+		editable()
+		local scene=getScene()
+		assert(outputFor(scene),t("Сначала импортируйте анимацию","Import an animation first"))
+		local root=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
+		root:SetAttribute("RRB_TestSceneId",scene:GetAttribute("RRB_SceneId"))
+		deps.log("INFO",t("Нажмите F5, затем «Пуск» на панели катсцен в игре. Выбрана сцена ","Press F5, then Play in the in-game cutscene panel. Selected ")..scene.Name)
+	end
+
+	-- Called only after the replacement package, bindings and scripts are complete.
+	-- Keep the folder and Play remote stable for game-side object references.
+	local function replaceData(output, staged, previous, installed, attrs)
+		local managed=output:FindFirstChild("SceneData")
+		assert(managed and owned(managed),t("Не удалось проверить владельца SceneData","Cannot verify SceneData ownership"))
+		local keepPlay=false
+		for _,child in output:GetChildren() do
+			-- 1.1 created Play without RRB_Generated. Reuse that endpoint on
+			-- every update without claiming ownership of it for deletion.
+			if child.Name=="Play" and child:IsA("RemoteEvent") then
+				local generated=child:GetAttribute("RRB_Generated")
+				assert(not keepPlay and (generated==nil or generated==true),
+					t("Конфликт с пользовательским объектом: Play","Name conflict with user content: Play"))
+				keepPlay=true
+			elseif owned(child) then
+				assert(safeContents(child),t("Сначала перенесите пользовательские данные из ","Move custom content out of ")..child:GetFullName())
+				table.insert(previous,child)
+			elseif staged:FindFirstChild(child.Name) then
+				error(t("Конфликт с пользовательским объектом: ","Name conflict with user content: ")..child.Name)
+			end
+		end
+		for _,child in previous do child.Parent=nil end
+		for _,child in staged:GetChildren() do
+			if keepPlay and child.Name=="Play" and child:IsA("RemoteEvent") then continue end
+			table.insert(installed,child)
+			child.Parent=output
+		end
+		for _,key in {"FPS","Duration","RRB_Language","RRB_EventCount","RRB_SceneName"} do
+			table.insert(attrs,{key,output:GetAttribute(key)})
+			output:SetAttribute(key,staged:GetAttribute(key))
+		end
+	end
+
 	function api.RenameScene(value: string)
 		local scene=getScene()
 		value=sceneName(value,scene)
-		recording(t("Переименовать катсцену", "Rename cutscene"),function() scene.Name=value end)
+		editable()
+		unique(scene)
+		local config=api.PlaybackSettings(scene)
+		if config then
+			local taken=config.Parent:FindFirstChild(value)
+			assert(not taken or taken==config,t("Имя настроек уже занято","Trigger name is in use"))
+		end
+		recording(t("Переименовать катсцену", "Rename cutscene"),function()
+			if config then config.Name=value end
+			scene.Name=value
+			scene:SetAttribute("RRB_StudioName",value)
+			local output=outputFor(scene)
+			if output then output:SetAttribute("RRB_SceneName",value) end
+		end)
 	end
 	function api.StopPreview()
 		if preview then preview.Destroy(); preview = nil end
@@ -3808,23 +3937,15 @@ return function(deps: any): any
 	end
 	function api.Preview(): any
 		local scene = getScene()
-		if previewScene ~= scene then api.StopPreview(); previewData = nil end
-		if not previewData then
-			local root = ReplicatedStorage:FindFirstChild("RobloxRigBridge")
-			local results = root and root:FindFirstChild("Cinematics")
-			local output = results and results:FindFirstChild(scene:GetAttribute("RRB_LastResult") or "")
-			local data = output and output:FindFirstChild("SceneData")
-			assert(data and data:IsA("ModuleScript") and data:GetAttribute("RRB_CinematicData"), t("Сначала нажмите «Забрать анимацию» для этой сцены", "Import the animation for this cutscene from Blender first."))
-			previewData, previewScene = deps.normalizeCinematic(require(data), t), scene
-		end
+		local data=readScene(scene)
 		if not preview then
 			local models, byRig = actorModels(scene)
 			local bindings = {Actors={}, Props={}, Settings=api.PlaybackSettings(scene)}
-			for _, actor in previewData.actors do
+			for _, actor in data.actors do
 				bindings.Actors[actor.id] = models[actor.id] or byRig[actor.animation.rig_id] or nil
 			end
 			for _, entry in refs(scene,"AnimatedProps") do bindings.Props[entry.link:GetAttribute("RRB_ObjectId")] = entry.object end
-			preview = deps.createPreview(previewData, api.VirtualOrigin(false), bindings, function(message: string) deps.log("ERROR",message) end)
+			preview = deps.createPreview(data, api.VirtualOrigin(false), bindings, function(message: string) deps.log("ERROR",message) end)
 		end
 		return preview
 	end
@@ -4086,6 +4207,14 @@ return function(deps: any): any
 			origin = { id = scene:GetAttribute("RRB_SceneId") .. ":origin", name = "SceneOrigin", cframe = components(CFrame.identity) },
 			actors = {}, animated_props = {}, cameras = {}, export_camera = false,
 		}
+		local saved=outputFor(scene)
+		if saved and (saved:GetAttribute("RRB_EventCount") or 0)>0 then
+			local data=readScene(scene)
+			payload.events=data.events
+			payload.scene_version=3
+			payload.fps,payload.duration=data.fps,data.duration
+			payload.frame_start,payload.frame_end=data.frame_start,data.frame_end
+		end
 		local blocked = {}
 		local identityScope = {rigIds = {}, partIds = {}, meshCache = {}}
 		for _, entry in api.RigEntries(scene) do
@@ -4126,6 +4255,8 @@ return function(deps: any): any
 				"Blender extension version %s is out of date. Update Rig Bridge and restart Blender. If port 32191 is busy, close the older Blender instance."),
 				tostring(health.addon_version or t("неизвестна", "unknown"))))
 		local payload = api.Serialize()
+		assert(not payload.events or table.find(capabilities,"timeline_events_v1"),
+			t("Для событий обновите расширение Blender до 1.2.0","Update the Blender extension to 1.2.0 for timeline events"))
 		for _, actor in payload.actors do
 			if actor.rig_type == "SKINNED" then
 				assert(table.find(capabilities, "skinned_mesh"), t("Для мешей с костями обновите расширение Blender до 1.0.0.", "Skinned rigs require Blender extension 1.0.0 or newer."))
@@ -4170,15 +4301,22 @@ return function(deps: any): any
 	end
 
 
-	function api.ImportAnimation(payload: any): Instance
+	function api.ImportAnimation(payload: any, destination: Model?, copyFrom: Model?): Instance
 		api.StopPreview()
 		assert(not game:GetService("RunService"):IsRunning(),t("Завершите тестовый запуск перед импортом", "Stop Play Test before importing."))
 		payload = deps.normalizeCinematic(payload, t) -- validates before copying; do not walk every pose twice
-		assert(payload.protocol_version == 1 and payload.scene_version == 2 and payload.kind == "cinematic_animation"
+		assert(payload.protocol_version == 1 and (payload.scene_version == 2 or payload.scene_version == 3) and payload.kind == "cinematic_animation"
 			and payload.coordinate_space == "SCENE_LOCAL", t("Формат данных катсцены не поддерживается", "Unsupported cutscene metadata format."))
-		local scene = getScene()
+		local scene = destination or getScene()
+		unique(scene)
 		assert(payload.scene_id == scene:GetAttribute("RRB_SceneId"), t("Анимация относится к другой катсцене", "This animation belongs to a different cutscene."))
-		local importedName=sceneName(payload.name,scene)
+		local importedName=sceneName(scene:GetAttribute("RRB_StudioName") or payload.name,scene)
+		payload.name=importedName
+		local existing=outputFor(scene)
+		local root=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
+		local results=root and root:FindFirstChild("Cinematics")
+		assert(existing or not results or not results:FindFirstChild(scene:GetAttribute("RRB_LastResult") or ""),
+			t("Конфликт идентификаторов результата","Imported result has a different scene ID"))
 		assert(typeof(payload.origin) == "table" and #payload.origin.cframe == 12, t("Нет данных о начале координат катсцены", "The SceneOrigin metadata is missing."))
 		local originDelta = CFrame.new(table.unpack(payload.origin.cframe))
 		local _, angle = originDelta:ToAxisAngle()
@@ -4222,6 +4360,7 @@ return function(deps: any): any
 		return recording(t("Импортировать анимацию катсцены", "Import cutscene animation"), function()
 			local created: { Instance } = {}
 			local undoInstall=nil
+			local previous,installed,attrs={},{},{}
 			local oldName,oldResult=scene.Name,scene:GetAttribute("RRB_LastResult")
 			local existingBridge=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
 			local oldTestId=existingBridge and existingBridge:GetAttribute("RRB_TestSceneId")
@@ -4286,36 +4425,160 @@ return function(deps: any): any
 					local link=Instance.new("ObjectValue"); link.Name=prop.id; link.Value=propsById[prop.id]; link.Parent=links
 				end
 				local event=Instance.new("RemoteEvent"); event.Name="Play"; event.Parent=resultFolder
-				undoInstall=Install.Apply(deps.playbackSources, if locale then locale.get() else nil, payload.scene_id, importedName)
+				local config
+				undoInstall,config=Install.Apply(deps.playbackSources, if locale then locale.get() else nil, payload.scene_id, importedName)
+				if copyFrom and config then
+					local from=api.PlaybackSettings(copyFrom)
+					if from then
+						for _,attr in {"RRB_Audience","RRB_Camera","RRB_OffsetMode","RRB_OffsetPosition","RRB_OffsetRotation"} do
+							config:SetAttribute(attr,from:GetAttribute(attr))
+						end
+					end
+				end
+				for _,item in resultFolder:GetChildren() do item:SetAttribute("RRB_Generated",true) end
+				resultFolder:SetAttribute("RRB_EventCount",if payload.events then #payload.events else 0)
+				resultFolder:SetAttribute("RRB_SceneName",importedName)
 				resultFolder:SetAttribute("RRB_SceneId", payload.scene_id)
 				resultFolder:SetAttribute("FPS", payload.fps)
 				resultFolder:SetAttribute("Duration", payload.duration)
-				resultFolder.Parent = folder(folder(ReplicatedStorage, "RobloxRigBridge"), "Cinematics")
+				if destination then destination.Parent=workspace end
+				if existing then
+					replaceData(existing,resultFolder,previous,installed,attrs)
+				else
+					resultFolder.Parent = folder(folder(ReplicatedStorage, "RobloxRigBridge"), "Cinematics")
+				end
+				local committed=existing or resultFolder
 				local bridge=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
 				bridge:SetAttribute("RRB_TestSceneId",payload.scene_id)
-				Selection:Set({ resultFolder })
+				Selection:Set({ committed })
 				scene.Name=importedName
-				scene:SetAttribute("RRB_LastResult", resultFolder.Name)
-				previewData, previewScene = payload, scene
-				return resultFolder
+				scene:SetAttribute("RRB_LastResult", committed.Name)
+				previewData, previewScene, previewSource = payload, scene, data
+				return committed
 			end)
 			if not ok then
 				scene.Name=oldName
 				scene:SetAttribute("RRB_LastResult",oldResult)
 				local bridge=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
 				if bridge then bridge:SetAttribute("RRB_TestSceneId",oldTestId) end
+				if existing then
+					for _,item in installed do item:Destroy() end
+					for _,item in previous do item.Parent=existing end
+					for _,entry in attrs do existing:SetAttribute(entry[1],entry[2]) end
+				end
 				if undoInstall then undoInstall() end
 				for _, object in created do object:Destroy() end
 				error(result, 0)
 			end
+			if existing then
+				for _,item in previous do item:Destroy() end
+				created[1]:Destroy()
+			end
 			return result
 		end)
 	end
+	function api.DuplicateScene(value: string?)
+		editable()
+		local source=getScene()
+		unique(source)
+		local payload=table.clone(readScene(source))
+		if not value or value=="" then
+			local taken={}
+			for _,item in api.Scenes() do taken[string.lower(item.Name)]=true end
+			local n=1
+			repeat
+				value=source.Name..t(" копия "," copy ")..n
+				n+=1
+			until not taken[string.lower(value)]
+		end
+		payload.name=sceneName(value)
+		payload.scene_id=guid()
+		payload.origin=table.clone(payload.origin)
+		payload.origin.id=payload.scene_id..":origin"
+		local copy=Instance.new("Model")
+		local ok,result=pcall(function()
+			copy.Name=payload.name
+			copy:SetAttribute("RRB_CinematicScene",true)
+			copy:SetAttribute("RRB_SceneId",payload.scene_id)
+			copy:SetAttribute("RRB_SceneVersion",2)
+			copy.WorldPivot=source:GetPivot()
+			for _,attr in {"FPS","FrameStart","FrameEnd","EnvironmentMode","RRB_VirtualOrigin","RRB_OriginPolicy"} do
+				copy:SetAttribute(attr,source:GetAttribute(attr))
+			end
+			-- Preserve track IDs inside the new namespace. Never clone scripts or actors.
+			for _,role in {"Actors","AnimatedProps","Environment"} do
+				local group=folder(copy,role)
+				for _,entry in refs(source,role) do
+					local link=Instance.new("ObjectValue")
+					link.Name=entry.link.Name
+					link.Value=entry.object
+					link:SetAttribute("RRB_ObjectId",entry.link:GetAttribute("RRB_ObjectId"))
+					link:SetAttribute("RRB_ActorRole",entry.link:GetAttribute("RRB_ActorRole"))
+					link.Parent=group
+				end
+			end
+			return api.ImportAnimation(payload,copy,source)
+		end)
+		if not ok then copy:Destroy(); error(result,0) end
+		activeScene=copy
+		return copy
+	end
+
+	function api.DeleteScene(expected: Model, confirmedId: string)
+		editable()
+		local scene=getScene()
+		assert(scene==expected and confirmedId==scene:GetAttribute("RRB_SceneId"),
+			t("Сцена изменилась. Подтвердите удаление заново.","Scene changed. Confirm deletion again."))
+		unique(scene)
+		api.StopPreview()
+		local bridge=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
+		local results=bridge and bridge:FindFirstChild("Cinematics")
+		local settings=api.PlaybackSettings(scene)
+		recording(t("Удалить катсцену","Delete cutscene"),function()
+			if results then
+				for _,output in results:GetChildren() do
+					local data=output:FindFirstChild("SceneData")
+					if output:IsA("Folder") and output:GetAttribute("RRB_SceneId")==confirmedId and data and owned(data) then
+						for _,item in output:GetChildren() do
+							if owned(item) and safeContents(item) then item:Destroy() end
+						end
+						if #output:GetChildren()==0 then output:Destroy()
+						else output:SetAttribute("RRB_SceneId",nil) end
+					end
+				end
+			end
+			if bridge and bridge:GetAttribute("RRB_TestSceneId")==confirmedId then bridge:SetAttribute("RRB_TestSceneId",nil) end
+			-- A trigger becomes user-owned as soon as its source is edited.
+			if settings and settings:IsA("ModuleScript") and #settings:GetChildren()==0
+				and settings.Source==settings:GetAttribute("RRB_DefaultTrigger") then settings:Destroy() end
+			for _,role in {"Actors","AnimatedProps","Environment"} do
+				local group=scene:FindFirstChild(role)
+				if group and group:IsA("Folder") then
+					for _,link in group:GetChildren() do
+						if link:IsA("ObjectValue") and hasId(link:GetAttribute("RRB_ObjectId"))
+							and #link:GetChildren()==0 then link:Destroy() end
+					end
+					if #group:GetChildren()==0 then group:Destroy() end
+				end
+			end
+			-- Explorer also supports directly nested source Models. Keep their parent intact.
+			if #scene:GetChildren()==0 then scene:Destroy()
+			else
+				for _,key in {"RRB_CinematicScene","RRB_SceneId","RRB_LastResult","RRB_SceneVersion","RRB_StudioName"} do
+					scene:SetAttribute(key,nil)
+				end
+			end
+			activeScene,previewData,previewScene,previewSource=nil,nil,nil,nil
+			Selection:Set({})
+		end)
+	end
+
 	function api.PullAnimation()
 		local scene=getScene()
-		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
+		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_version=3&scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
+		assert(scene==getScene(),t("Сцена изменилась","The selection changed"))
 		local result = api.ImportAnimation(payload)
-		deps.log("INFO", t("Сохранены анимации и данные сцены · ", "Created KeyframeSequence and SceneData: ") .. result:GetFullName(), payload.correlation_id)
+		deps.log("INFO", t("Сцена сохранена · ", "Saved cutscene · ") .. result:GetFullName(), payload.correlation_id)
 	end
 
 	function api.PlaybackSettings(scene: Model)
@@ -4421,7 +4684,7 @@ function Runtime.PlayerDelta(data: any, actorId: string): CFrame
 end
 
 function Runtime.Sample(data: any, time: number): any
-	assert(data.kind == "cinematic_animation" and data.scene_version == 2
+	assert(data.kind == "cinematic_animation" and (data.scene_version == 2 or data.scene_version == 3)
 		and data.coordinate_space == "SCENE_LOCAL", bridgeText("Неподдерживаемые данные катсцены", "Unsupported cutscene data"))
 	time = math.clamp(time, 0, Timeline.Duration(data))
 	local result: any = { time = time, actors = {}, animated_props = {}, cameras = {} }
@@ -4765,7 +5028,7 @@ function Validation.Animation(data: any, translate: Translator?)
 	end
 
 	assert(typeof(data) == "table" and data.kind == "cinematic_animation"
-		and data.protocol_version == 1 and data.scene_version == 2
+		and data.protocol_version == 1 and (data.scene_version == 2 or data.scene_version == 3)
 		and data.coordinate_space == "SCENE_LOCAL", t("Неподдерживаемый формат катсцены или система координат", "Unsupported cutscene metadata format or coordinate space."))
 	stringValue(data.scene_id, "scene_id")
 	stringValue(data.name, "name")
@@ -4775,6 +5038,36 @@ function Validation.Animation(data: any, translate: Translator?)
 		and data.frame_start % 1 == 0 and data.frame_end % 1 == 0 and data.frame_end >= data.frame_start,
 		t("Некорректный общий диапазон кадров", "Invalid frame range."))
 	assert(finite(data.duration) and data.duration >= 0, t("Неверная длительность катсцены", "Invalid duration."))
+	if data.scene_version==3 then
+		local duration=(data.frame_end-data.frame_start)/data.fps
+		assert(math.abs(data.duration-duration)<1e-6, t("Длительность не совпадает с диапазоном кадров","Duration does not match the frame range"))
+		local events=array(data.events,t("События","Events"),4096)
+		assert(#events>0,t("Нет событий в пакете v3","Missing events in v3 data"))
+		local seen,previous={},nil
+		for i,event in events do
+			local label=t("Событие ","Event ")..i
+			assert(type(event)=="table",label)
+			for key in event do
+				assert(key=="id" or key=="name" or key=="frame" or key=="channel",
+					label..t(" · неизвестное поле"," · unexpected field"))
+			end
+			local id,name,frame=event.id,event.name,event.frame
+			assert(finite(id) and id%1==0 and id>0 and id<=2147483647 and not seen[id],
+				label..t(" · неверный или повторный ID"," · invalid or duplicate ID"))
+			assert(type(name)=="string" and #name>0 and #name<=32 and utf8.len(name)
+				and not name:find("%c") and not name:find("^ ") and not name:find(" $")
+				and not name:find("[RB:",1,true),label..t(" · неверное имя"," · invalid name"))
+			assert(event.channel=="SERVER" or event.channel=="VISUAL" or event.channel=="CAMERA",
+				label.." "..name..t(" · неверный канал"," · invalid channel"))
+			assert(finite(frame) and frame%1==0 and frame>=data.frame_start and frame<=data.frame_end,
+				label.." "..name..t(" · кадр вне сцены"," · frame outside the scene"))
+			assert(not previous or frame>previous.frame or (frame==previous.frame and id>previous.id),
+				label..t(" · нарушен порядок кадров или ID"," · expected frame and ID order"))
+			seen[id],previous=true,event
+		end
+	else
+		assert(data.events==nil,t("События требуют формат v3","Events require scene format v3"))
+	end
 	assert(typeof(data.origin) == "table", t("Отсутствует начало координат катсцены", "The SceneOrigin metadata is missing."))
 	stringValue(data.origin.id, "origin.id")
 	cf(data.origin.cframe, "SceneOrigin")
@@ -4796,7 +5089,7 @@ function Validation.Animation(data: any, translate: Translator?)
 			assert(typeof(key) == "table" and finite(key.time) and finite(key.frame)
 				and key.frame % 1 == 0 and key.time >= 0 and key.time > previous, label .. t(": кадры должны идти по порядку", ": samples must be strictly ordered"))
 			previous = key.time
-			assert(math.abs(key.time-(key.frame-data.frame_start)/data.fps) < 1e-6, label .. t(": кадр или время отличаются от общей сцены", ": frame and timestamp differ from the cutscene timeline"))
+			assert((data.scene_version==2 or key.frame<=data.frame_end) and math.abs(key.time-(key.frame-data.frame_start)/data.fps) < 1e-6, label .. t(": кадр или время отличаются от общей сцены", ": frame and timestamp differ from the cutscene timeline"))
 			cf(key.cframe, label .. ".cframe")
 			if key.scale ~= nil then
 				local where = label .. " [" .. tostring(key.frame) .. "]"
@@ -4870,7 +5163,7 @@ function Validation.Animation(data: any, translate: Translator?)
 				for index, poseKey in poses do
 					assert(typeof(poseKey) == "table", item.name .. t(": требуется ключевой кадр позы", ": expected a pose keyframe"))
 					assert(finite(poseKey.frame) and finite(poseKey.time) and poseKey.time >= 0
-						and math.abs(poseKey.time-(poseKey.frame-data.frame_start)/data.fps) < 1e-6, t("Кадр или время участника отличаются от общей сцены", "The actor frame and timestamp differ from the cutscene timeline."))
+						and (data.scene_version==2 or poseKey.frame<=data.frame_end) and math.abs(poseKey.time-(poseKey.frame-data.frame_start)/data.fps) < 1e-6, t("Кадр или время участника отличаются от общей сцены", "The actor frame and timestamp differ from the cutscene timeline."))
 					assert(poseKey.frame % 1 == 0 and poseKey.time > previousPoseTime, t("Время поз участника должно возрастать", "Actor pose timestamps must increase."))
 					previousPoseTime = poseKey.time
 					local poseIds = {}
@@ -4917,14 +5210,16 @@ function Validation.Normalize(data: any, translate: Translator?): any
 	local result = {}
 	for _, key in {"protocol_version","scene_version","kind","coordinate_space","correlation_id",
 		"scene_id","name","fps","frame_start","frame_end","duration","origin","export_camera",
-		"actors","animated_props","cameras","player_start"} do result[key] = copy(data[key]) end
-	local duration = 0
+		"actors","animated_props","cameras","player_start","events"} do result[key] = copy(data[key]) end
+	local duration = (data.frame_end-data.frame_start)/data.fps
 	local function include(track: any) duration = math.max(duration, track.keyframes[#track.keyframes].time) end
 	for _, actor in result.actors do include(actor.animation); include(actor.root_motion) end
 	for _, prop in result.animated_props do include(prop) end
 	for _, camera in result.cameras do include(camera) end
-	result.duration = duration
-	result.frame_end = result.frame_start + math.ceil(duration*result.fps-1e-7)
+	-- Keep the authored hold even if all motion has already stopped.
+	local span = math.max(data.frame_end-data.frame_start, math.ceil(duration*data.fps-1e-6))
+	result.frame_end = result.frame_start + span
+	result.duration = span/data.fps
 	return result
 end
 
@@ -4942,7 +5237,7 @@ local Timeline = {}
 local KEY_TIME_EPSILON = 1e-9
 
 function Timeline.Duration(data: any): number
-	local duration = 0
+	local duration = if data.frame_end and data.frame_start and data.fps then (data.frame_end-data.frame_start)/data.fps else 0
 	local function include(track: any)
 		if track and track.keyframes and #track.keyframes > 0 then
 			duration = math.max(duration, track.keyframes[#track.keyframes].time)
@@ -4952,6 +5247,65 @@ function Timeline.Duration(data: any): number
 	for _, prop in data.animated_props do include(prop) end
 	for _, camera in data.cameras do include(camera) end
 	return duration
+end
+
+-- One forward-only cursor per playback. A seek in the editor never creates one.
+-- Binary search skips history when a viewer joins a running show.
+function Timeline.Events(data: any, skipThrough: number?): (number, (any, number) -> (), () -> boolean) -> ()
+	local events, fps, first = data.events, data.fps, data.frame_start
+	local nextIndex = 1
+	if skipThrough and skipThrough > 0 then
+		local hi = #events + 1
+		while nextIndex < hi do
+			local mid = math.floor((nextIndex + hi)/2)
+			if (events[mid].frame-first)/fps <= skipThrough + KEY_TIME_EPSILON then nextIndex=mid+1 else hi=mid end
+		end
+	end
+	return function(now, emit, alive)
+		while nextIndex <= #events and alive() do
+			local event = events[nextIndex]
+			local seconds = (event.frame-first)/fps
+			if now + KEY_TIME_EPSILON < seconds then break end
+			nextIndex += 1 -- consume before user code can stop or replace this playback
+			emit(event, seconds)
+		end
+	end
+end
+
+-- Module state belongs to one client VM. Subscriptions are owned by the
+-- caller, never attached to a RemoteEvent or to each individual marker.
+local listeners: any = {}
+function Timeline.Listen(scene: string, name: string, callback: any)
+	local item = {scene=scene, callback=callback}
+	local group = listeners[name] or {}
+	listeners[name] = group
+	table.insert(group,item)
+	return function()
+		local index = table.find(group,item)
+		if index then table.remove(group,index) end
+		if #group==0 and listeners[name]==group then listeners[name]=nil end
+	end
+end
+
+function Timeline.Invoke(callback: any, context: any, event: any, seconds: number)
+	local copy = table.clone(event)
+	copy.time = seconds
+	local ok, problem = pcall(callback, context, copy)
+	if not ok then
+		local report = warn or print
+		report(("[Rig Bridge] %s · %s @ %d · %s"):format(context.SceneName,event.name,event.frame,tostring(problem)))
+	end
+end
+
+function Timeline.Local(context: any, event: any, seconds: number, alive: () -> boolean)
+	local group = listeners[event.name]
+	if not group then return end
+	for _,item in table.clone(group) do
+		if not alive() then break end
+		if item.scene==context.SceneId or item.scene==context.SceneName then
+			Timeline.Invoke(item.callback,context,event,seconds)
+		end
+	end
 end
 
 function Timeline.Interval(keys: any, time: number): (any, any, number)
@@ -5465,7 +5819,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 			api.Refresh()
 		end)
 		-- Dynamic scene entries disconnect when their rows are removed.
-		if container.Parent ~= sceneMenu then table.insert(connections, connection) end
+		if container.Parent ~= sceneMenu and container.Parent.Name~="EventRows" then table.insert(connections, connection) end
 		return item
 	end
 
@@ -5490,7 +5844,8 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		local scenes = api.Scenes()
 		if #scenes == 0 then label(t("Сохранённых катсцен пока нет.", "No saved cutscenes yet."), nil, 1, sceneMenu) end
 		for index, scene in scenes do
-			button(row(index, 32, sceneMenu), scene.Name, nil, function()
+			local suffix=if scene:GetAttribute("RRB_LastResult") then t("   ·   Импортирована","   ·   Imported") else ""
+			button(row(index, 32, sceneMenu), scene.Name..suffix, nil, function()
 				api.SelectScene(scene)
 				sceneMenu.Visible = false
 			end)
@@ -5544,7 +5899,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 
 	button(row(1, 38, transferCard), "Отправить сцену в Blender  →", "Send scene to Blender  →", function() api.Export() end, 0, 1, true)
 	local transferRow = row(2, 36, transferCard)
-	button(transferRow, "Забрать анимацию", "Import animation", function() api.PullAnimation() end, 0, 0.55)
+	local importButton=button(transferRow, "", nil, function() api.PullAnimation() end, 0, 0.55)
 	button(transferRow, "Точный OBJ", "Exact OBJ", function() api.ExportExactOBJ() end, 0.55, 0.45)
 	button(row(3, 34, transferCard), "Настроить запуск в игре", "Set up in-game trigger", function() api.OpenTrigger() end)
 	local playbackSettings = require(script.Parent.PlaybackSettings)(transferCard, 4, colors, locale, true, api.SavePlayback, deps.log)
@@ -5560,6 +5915,40 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		isBusy = function() return busy end,
 		getController = api.Preview, stop = api.StopPreview,
 	})
+
+	local eventMenu=list(3,false,previewCard)
+	eventMenu.Name="EventRows"
+	local page=1
+	local showing=nil
+	local function showEvents(index)
+		local events,start,fps=api.EventList()
+		for _,child in eventMenu:GetChildren() do
+			if child:IsA("GuiObject") then child:Destroy() end
+		end
+		page=math.clamp(index,1,math.max(1,math.ceil(#events/8)))
+		local hint=if #events==0 then t("В этой сцене нет событий.","This scene has no events.")
+			else t("Выберите событие для перехода. Игровой код не запускается.","Select an event to seek. Preview never runs game code.")
+		label(hint,nil,1,eventMenu)
+		for i=(page-1)*8+1,math.min(#events,page*8) do
+			local event=events[i]
+			local seconds=(event.frame-start)/fps
+			local channel=if event.channel=="SERVER" then t("Сервер","Server")
+				elseif event.channel=="VISUAL" then t("Зрители","Viewers") else t("Камера","Camera")
+			button(row(i+1,34,eventMenu),string.format("%d · %.3f %s · %s · %s",event.frame,seconds,t("с","s"),channel,event.name),nil,
+				function() previewUI.Seek(seconds) end)
+		end
+		if #events>8 then
+			local pages=row(#events+2,30,eventMenu)
+			button(pages,"‹",nil,function() showEvents(page-1) end,0,0.25)
+			button(pages,page.." / "..math.ceil(#events/8),nil,function() showEvents(1) end,0.25,0.5)
+			button(pages,"›",nil,function() showEvents(page+1) end,0.75,0.25)
+		end
+		eventMenu.Visible=true
+	end
+	local eventsButton=button(row(2,34,previewCard),"",nil,function()
+		if eventMenu.Visible then eventMenu.Visible=false else showEvents(1) end
+	end)
+	button(row(4,34,previewCard),"Выбрать для теста в игре (F5)","Select for in-game test (F5)",function() api.TestScene() end)
 
 	local help = list(13, false, toolsCard)
 	label(
@@ -5592,15 +5981,50 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 	label("В Blender выберите .obj. Оставьте .mtl и текстуры в той же папке.",
 		"In Blender, choose the .obj file. Keep the .mtl and textures in the same folder.", 3, advanced)
 	button(row(4, nil, advanced), "Режим сбора окружения", "Cycle environment scope", function() api.CycleEnvironmentMode() end)
-	button(row(5, nil, advanced), "Переименовать сцену", "Rename scene", function()
+	local actions=row(5)
+	local confirmation=list(6,false)
+	local question=label("",nil,1,confirmation,true)
+	local pendingDelete:any=nil
+	local confirmRow=row(2,34,confirmation)
+	button(confirmRow,"Да, удалить","Yes, delete",function()
+		local pending=pendingDelete
+		pendingDelete=nil
+		confirmation.Visible=false
+		if pending then api.DeleteScene(pending.scene,pending.id) end
+	end,0,0.5)
+	button(confirmRow,"Отмена","Cancel",function()
+		pendingDelete=nil
+		confirmation.Visible=false
+	end,0.5,0.5)
+	button(actions,"Переименовать","Rename",function()
 		api.RenameScene(nameInput.Text)
-		nameInput.Text = ""
-	end)
-	label("Для переименования используйте поле названия вверху.", "Use the name field above to rename the scene.", 6, advanced)
+		nameInput.Text=""
+	end,0,0.4)
+	local duplicate=button(actions,"Дублировать","Duplicate",function()
+		api.DuplicateScene(nameInput.Text)
+		nameInput.Text=""
+	end,0.4,0.35)
+	button(actions,"Удалить","Delete",function()
+		local scene=api.Info().scene
+		pendingDelete={scene=scene,id=scene:GetAttribute("RRB_SceneId")}
+		confirmation.Visible=true
+	end,0.75,0.25)
+	local actionHelp=label("Для нового имени или названия копии используйте поле выше.",
+		"Use the field above for a new name or a copy name.",7)
 
 	function api.Refresh()
 		local current = api.Info()
 		local target = current and current.duration and current.scene
+		actions.Visible,actionHelp.Visible,duplicate.Visible=current~=nil,current~=nil,target~=nil
+		if pendingDelete and (not current or current.scene~=pendingDelete.scene) then pendingDelete=nil end
+		confirmation.Visible=pendingDelete~=nil
+		if pendingDelete then
+			question.Text=string.format(t("Удалить «%s» и её анимации? Исходные модели останутся.","Delete “%s” and its animations? Source models will be kept."),pendingDelete.scene.Name)
+		end
+		importButton.Text=if target then t("Обновить сцену","Update scene") else t("Забрать анимацию","Import animation")
+		local version=current and current.data
+		if version~=showing then showing=version; eventMenu.Visible=false end
+		eventsButton.Text=t("События таймлайна","Timeline events")..(if current and current.count then "  ·  "..current.count else "").."  ▾"
 		playbackSettings(target, target and api.PlaybackSettings(target))
 		previewUI.SetDuration(current and current.duration)
 		previewCard.Visible = current ~= nil and current.duration ~= nil
@@ -6631,10 +7055,11 @@ local sessions={}
 local function finish(state,restorePosition,reason)
 	if not state or sessions[state.token]~=state then return end
 	sessions[state.token]=nil
+	state.admit=nil
 	if state.owner and active[state.owner]==state then active[state.owner]=nil end
-	if state.connection then state.connection:Disconnect() end
+	if state.connection then state.connection:Disconnect(); state.connection=nil end
 	for player in state.viewers do
-		if player.Parent then root.PlayCinematic:FireClient(player,"stop",state.token,restorePosition~=false) end
+		if player.Parent then root.PlayCinematic:FireClient(player,"stop",state.token,restorePosition~=false,reason) end
 	end
 	if state.temporary then state.temporary:Destroy() end
 	if state.options.BeforeRestore then
@@ -6656,7 +7081,9 @@ local function dropViewer(state,player,reason)
 	if not next(state.viewers) then finish(state,true,reason) end
 end
 
-local function launch(owner,result,anchor,options,context,viewers,sources,temporary)
+local function launch(owner,result,anchor,options,context,viewers,sources,temporary,data)
+	assert(options.Events==nil or type(options.Events)=="table",bridgeText("Events должна быть таблицей","Events must be a table"))
+	if data then context.SceneId,context.SceneName=data.scene_id,result:GetAttribute("RRB_SceneName") or data.name end
 	if owner then finish(active[owner],true,"Replaced") end
 	local token=game:GetService("HttpService"):GenerateGUID(false)
 	local state={token=token,owner=owner,viewers=viewers,context=context,options=options,temporary=temporary}
@@ -6667,13 +7094,44 @@ local function launch(owner,result,anchor,options,context,viewers,sources,tempor
 		if sessions[token]~=state then return end
 		local start=workspace:GetServerTimeNow()+0.15
 		state.start=start
-		for player,view in viewers do
-			if sessions[token]~=state then return end
+		context.Token,context.StartTime=token,start
+		local function send(player,view)
 			root.PlayCinematic:FireClient(player,"start",result,anchor,start,token,view.camera,{
 				Private=true,Visual=view.visual,Sources=if view.visual then sources else nil,
 				Owner=owner,Clip=context.Clip,Loop=context.Loop,Duration=context.Duration,
-				Temporary=if temporary and view.visual then temporary.Name else nil,
+				Temporary=if state.temporary and view.visual then state.temporary.Name else nil,
 			})
+		end
+		for player,view in viewers do
+			if sessions[token]~=state then return end
+			send(player,view)
+		end
+		if data then
+			-- Late admission is an explicit server decision. Never restart the clock.
+			state.admit=function(player,withCamera)
+				assert(typeof(player)=="Instance" and player:IsA("Player") and player.Parent and Players:GetPlayerByUserId(player.UserId)==player,
+					bridgeText("Укажите подключённого игрока","Expected a connected player"))
+				if viewers[player] or workspace:GetServerTimeNow()>=start+context.Duration then return false end
+				if context.Character and player~=owner and not state.temporary then
+					state.temporary=snapshot(context.Character)
+				end
+				local view={visual=true,camera=withCamera==true and #data.cameras>0}
+				viewers[player]=view
+				send(player,view)
+				return true
+			end
+		end
+		local advance=nil
+		if data and data.events and options.Events then
+			local timeline=require(root:WaitForChild("CinematicTimeline"))
+			local cursor=timeline.Events(data)
+			local function alive() return sessions[token]==state end
+			local function emit(event,seconds)
+				if event.channel~="SERVER" then return end
+				local handler=options.Events[event.name]
+				if handler then timeline.Invoke(handler,context,event,seconds) end
+			end
+			advance=function(elapsed) cursor(elapsed,emit,alive) end
 		end
 		if sessions[token]~=state then return end
 		state.connection=RunService.Heartbeat:Connect(function()
@@ -6688,13 +7146,20 @@ local function launch(owner,result,anchor,options,context,viewers,sources,tempor
 				for player in viewers do
 					if player.Parent then root.PlayCinematic:FireClient(player,"error",bridgeText("Клиент не начал воспроизведение", "The client did not start playback")) end
 				end
-			elseif not context.Loop and elapsed>=context.Duration then
-				finish(state,options.RestorePosition==true,"Completed")
+			elseif elapsed>=0 then
+				if advance then advance(math.min(elapsed,context.Duration)) end
+				if not context.Loop and elapsed>=context.Duration then
+					finish(state,options.RestorePosition==true,"Completed")
+				end
 			end
 		end)
 	end)
 	if not ok then finish(state,true,"Failed"); error(message,0) end
-	return {Stop=function() finish(state,true,"Stopped") end,Token=token,StartTime=state.start,Duration=context.Duration}
+	return {Stop=function() finish(state,true,"Stopped") end,Token=token,StartTime=state.start,Duration=context.Duration,
+		AddViewer=if data then function(player,withCamera)
+			if sessions[token]~=state or not state.admit then return false end
+			return state.admit(player,withCamera)
+		end else nil}
 end
 
 local function resolveSources(player,value,anchor)
@@ -6816,7 +7281,7 @@ local function play(player, value, anchor, options, atPlayer, configured)
 	return launch(player,result,anchor,options,{
 		Player=player,Character=bindings.PlayerCharacter,Anchor=anchor,Duration=data.duration,
 		Actors=bindings.Actors,Props=bindings.Props,Result=result,
-	},viewers,sources,temporary)
+	},viewers,sources,temporary,data)
 end
 function Service.Play(player, value, anchor, options)
 	return play(player, value, anchor, options, false)
@@ -6878,6 +7343,15 @@ function Service.PlayAnimation(player,sequence,overrides)
 end
 
 -- Client request only. The server decides if, where and for whom to play.
+-- LocalScript only. Returns an unsubscribe function. No client-to-server
+-- message accepts an event name, frame, time, or callback.
+function Service.OnClientEvent(scene, name, callback)
+	assert(RunService:IsClient() and type(scene)=="string" and scene~="" and type(name)=="string"
+		and name~="" and type(callback)=="function",
+		bridgeText("В LocalScript укажите сцену, имя события и функцию","In a LocalScript provide a scene, event name and callback"))
+	return require(root:WaitForChild("CinematicTimeline")).Listen(scene,name,callback)
+end
+
 function Service.Request(name)
 	assert(RunService:IsClient() and typeof(name)=="string",bridgeText("Вызывайте Request(sceneName) из LocalScript", "Use Request(sceneName) from a LocalScript"))
 	root:WaitForChild("PlayCinematic"):FireServer("request",name)
@@ -7341,6 +7815,7 @@ function Install.Apply(sources: any, language: string?, sceneId: string?, sceneN
 				-- Only substitute inside example comments. Never insert a newline from a scene name.
 				local quoted=string.format("%q",(sceneName:gsub("%c"," ")))
 				created.Source=template:gsub("__RRB_SCENE__",function() return quoted end)
+				created:SetAttribute("RRB_DefaultTrigger",created.Source)
 				created.Parent=folder
 				trigger=created
 			end
@@ -7517,7 +7992,10 @@ end
 remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamera,presentation)
 	if command=="error" then showError(result); return end
 	if command=="stop" then
-		if sessions[result] then stop(sessions[result]); status("Катсцена завершена","Cutscene finished") end
+		local ending=sessions[result]
+		-- A completion packet can beat the last RenderStepped on a slow client.
+		if ending and start=="Completed" and ending.advance then ending.advance(ending.data.duration) end
+		if ending then stop(ending); status("Катсцена завершена","Cutscene finished") end
 		return
 	end
 	if command~="start" or sessions[token] then return end
@@ -7539,6 +8017,21 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 			return
 		end
 		state.data=data
+		if data.events then
+			local timeline=require(root:WaitForChild("CinematicTimeline"))
+			if sessions[token]~=state then return end
+			local cursor=timeline.Events(data,workspace:GetServerTimeNow()-start)
+			local context={SceneId=data.scene_id,SceneName=result:GetAttribute("RRB_SceneName") or data.name,Token=token,StartTime=start,
+				Player=presentation.Owner,Anchor=anchor,Result=result,Duration=data.duration}
+			local function alive() return sessions[token]==state end
+			local function emit(event,seconds)
+				if (event.channel=="VISUAL" and presentation.Visual)
+					or (event.channel=="CAMERA" and state.useCamera and (cameraState==state or not state.ready)) then
+					timeline.Local(context,event,seconds,alive)
+				end
+			end
+			state.advance=function(now) cursor(now,emit,alive) end
+		end
 		if state.poses and not visibilityBound then
 			visibilityBound=true
 			RunService:BindToRenderStep("RRB_PrivateSceneVisibility",Enum.RenderPriority.Last.Value,function()
@@ -7563,8 +8056,10 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 					if state.camera then runtime.Apply(data,runtime.Sample(data,time),anchor,{Camera=state.camera.object}) end
 				end
 				if not state.started and state.poses then state.poses.StartSounds() end
+				if state.advance then state.advance(time) end
 			end)
 			if not applied then fail(problem); return end
+			if sessions[token]~=state then return end
 			if not state.started then
 				state.started=true
 				remote:FireServer("started",token)
@@ -7788,6 +8283,13 @@ require(root:WaitForChild("CinematicService")).Init()
 -- Never take a player, hit, scene coordinates or permissions from a client.
 
 return {
+	-- Events are matched by exact name. Moving a marker keeps this binding.
+	-- Укажите точное имя серверного события. Перенос маркера сохранит привязку.
+	Events = {
+		-- GrabPlayer = function(context, event)
+		--     print(context.Player, context.Token, event.frame, event.time)
+		-- end,
+	},
 	Mode = "Original",
 	-- Для «Старт у объекта» укажите свой маркер или функцию поиска при каждом вызове.
 	-- For "Start at anchor", set a marker or resolve the anchor each time.

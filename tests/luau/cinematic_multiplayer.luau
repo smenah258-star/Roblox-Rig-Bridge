@@ -129,7 +129,9 @@ local function newClient(player)
 	env.services.Players.LocalPlayer=self
 	env.script=env.instance("LocalScript","Playback",folder)
 	local localPlayback=require("../../artifacts/cinematicplayback_factory")(env)
-	for name,value in {CinematicPlayback=localPlayback,CinematicTimeline=root.CinematicTimeline.Module} do
+	local scope=setmetatable(table.clone(env),{__index=getfenv()})
+	local clientEvents=require("../../artifacts/studio_modules").CinematicTimeline(scope)
+	for name,value in {CinematicPlayback=localPlayback,CinematicTimeline=clientEvents} do
 		env.instance("ModuleScript",name,folder).Module=value
 	end
 	installClip(env,folder)
@@ -166,7 +168,7 @@ local function newClient(player)
 	env.workspace.StreamingEnabled=player==other
 	local streamed
 	local function receive(command,value,anchor,start,token,useCamera,packet)
-		if command~="start" then wire.OnClientEvent:Fire(command,value); return end
+		if command~="start" then wire.OnClientEvent:Fire(command,value,anchor,start); return end
 		local copy=table.clone(packet)
 		copy.Owner=map[packet.Owner]
 		if copy.Temporary then
@@ -209,7 +211,7 @@ local function newClient(player)
 	end
 	require("../../artifacts/cinematicclient_factory")(env)
 	return {
-		receive=receive,cam=cam,avatar=avatar,prop=prop,env=env,
+		receive=receive,cam=cam,avatar=avatar,prop=prop,env=env,events=clientEvents,
 		render=function(t)
 			env.time=t
 			runner.RenderStepped:Fire()
@@ -285,6 +287,85 @@ for i,mode in {"Original","Player","Anchor","Anchor"} do
 	clear()
 end
 
+-- Two independent client VMs. A server cue must never be multiplied by the
+-- audience, lost at low FPS, or replayed by a forged marker packet.
+do
+	local stored=result.SceneData.Module
+	local bundle=table.clone(stored)
+	bundle.scene_version,bundle.frame_end,bundle.duration=3,60,2
+	bundle.events={
+		{id=1,name="Hit",frame=0,channel="SERVER"},
+		{id=2,name="Spark",frame=0,channel="VISUAL"},
+		{id=3,name="Broken",frame=4,channel="SERVER"},
+		{id=4,name="Hit",frame=4,channel="SERVER"},
+		{id=5,name="Flash",frame=5,channel="CAMERA"},
+		{id=6,name="Spark",frame=30,channel="VISUAL"},
+		{id=7,name="Hit",frame=60,channel="SERVER"},
+		{id=8,name="Spark",frame=60,channel="VISUAL"},
+	}
+	result.SceneData.Module=bundle
+	local hits,visualA,visualB,cameraA,cameraB={},{},{},{},{}
+	local function log(target)
+		return function(ctx,e)
+			assert(ctx.SceneId==data.scene_id and ctx.Token and e.time==e.frame/data.fps)
+			table.insert(target,e.id)
+		end
+	end
+	local disconnectA=a.events.Listen(data.scene_id,"Spark",log(visualA))
+	local disconnectB=b.events.Listen(scene.Name,"Spark",log(visualB))
+	local offA=a.events.Listen(scene.Name,"Flash",log(cameraA))
+	local offB=b.events.Listen(scene.Name,"Flash",log(cameraB))
+	local callbacks={Hit=log(hits),Broken=function() error("intentional handler failure") end,
+		Spark=function() table.insert(hits,99) end}
+	for _,mode in {"Original","Player","Anchor"} do
+		table.clear(hits); table.clear(visualA); table.clear(visualB); table.clear(cameraA)
+		local shot=bridge.Trigger(viewer,result,{Mode=mode,Anchor=if mode=="Anchor" then marker else nil,
+			Audience="All",Camera=viewer,Events=callbacks})
+		local count=#world.messages
+		world.time=shot.StartTime-.01
+		run.Heartbeat:Fire()
+		assert(#hits==0)
+		remote.OnServerEvent:Fire(other,"Hit",shot.Token,60)
+		assert(#hits==0)
+		for _,elapsed in {0,.7,.7,1.88} do
+			world.time=shot.StartTime+elapsed
+			a.render(world.time); b.render(world.time)
+			run.Heartbeat:Fire()
+		end
+		assert(#world.messages==count and table.concat(hits,",")=="1,4","Duplicate, premature or lost server event")
+		world.time=shot.StartTime+2.1
+		run.Heartbeat:Fire() -- completed arrives before the final local render
+		assert(table.concat(hits,",")=="1,4,7")
+		assert(table.concat(visualA,",")=="2,6,8" and table.concat(visualB,",")=="2,6,8")
+		assert(#cameraA==1 and #cameraB==0,"Camera-only cue leaked")
+		clear()
+	end
+	table.clear(hits); table.clear(visualB)
+	local shot=bridge.Trigger(viewer,result,{Audience=viewer,Camera=false,Events=callbacks})
+	world.time=shot.StartTime+.5
+	a.render(world.time); run.Heartbeat:Fire()
+	b.env.time=world.time
+	assert(shot.AddViewer(other) and not shot.AddViewer(other))
+	world.time=shot.StartTime+1.2
+	b.render(world.time); run.Heartbeat:Fire()
+	assert(#visualB==1 and visualB[1]==6 and #hits==2,"History replayed for a late viewer")
+	shot.Stop()
+	world.time+=3; run.Heartbeat:Fire()
+	assert(not shot.AddViewer(other) and #hits==2 and #visualB==1)
+	clear()
+	disconnectA(); disconnectB(); offA(); offB()
+	local cancel
+	local ran=0
+	cancel=bridge.Trigger(viewer,result,{Audience=viewer,Camera=false,Events={Hit=function()
+		ran+=1; cancel.Stop()
+	end}})
+	world.time=cancel.StartTime+1
+	run.Heartbeat:Fire()
+	assert(ran==1,"Callbacks continued after reentrant stop")
+	clear()
+	result.SceneData.Module=stored
+end
+
 -- Private and camera-only delivery. No visual packet or signal leaks.
 local before=#world.messages
 local solo=bridge.Trigger(viewer,result,{Camera=false})
@@ -339,6 +420,29 @@ sceneOnly.player_start=nil
 sceneOnly.cameras={}
 sceneOnly.export_camera=false
 result.SceneData.Module=sceneOnly
+do
+	local payload=table.clone(sceneOnly)
+	payload.scene_version=3
+	payload.events={{name="Open",channel="SERVER",frame=4,id=1},{name="Open",channel="SERVER",frame=40,id=2}}
+	result.SceneData.Module=payload
+	local counts={}
+	local function hit(ctx)
+		counts[ctx.Token]=(counts[ctx.Token] or 0)+1
+	end
+	local one=bridge.Trigger(nil,result,{Audience=viewer,Events={Open=hit}})
+	local two=bridge.Trigger(nil,result,{Audience=other,Events={Open=hit},Mode="Anchor",Anchor=authored})
+	world.time=one.StartTime+.5
+	a.render(world.time); b.render(world.time); run.Heartbeat:Fire()
+	assert(counts[one.Token]==1 and counts[two.Token]==1)
+	players.PlayerRemoving:Fire(viewer)
+	world.time=two.StartTime+2
+	run.Heartbeat:Fire()
+	assert(counts[one.Token]==1 and counts[two.Token]==2,"Client removal affected concurrent playback")
+	-- The simulated departing viewer no longer receives packets.
+	a.receive("stop",one.Token)
+	clear()
+	result.SceneData.Module=sceneOnly
+end
 local near=bridge.Trigger(viewer,result,{Mode="Player",Audience="All",Camera="All"})
 a.render(near.StartTime+.3)
 b.render(near.StartTime+.3)

@@ -28,6 +28,12 @@
       "minLength": 1
     },
     "base": {
+      "allOf": [
+        { "$ref": "#/$defs/common" },
+        { "properties": { "scene_version": { "const": 2 } }, "not": { "required": ["events"] } }
+      ]
+    },
+    "common": {
       "type": "object",
       "required": [
         "protocol_version",
@@ -50,9 +56,6 @@
       "properties": {
         "protocol_version": {
           "const": 1
-        },
-        "scene_version": {
-          "const": 2
         },
         "coordinate_space": {
           "const": "SCENE_LOCAL"

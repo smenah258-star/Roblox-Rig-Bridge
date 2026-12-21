@@ -693,6 +693,7 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
     old_visibility = {obj: (obj.hide_get(), obj.get("rrb_switch_hidden")) for obj in scene.objects
                       if obj.name in bpy.context.view_layer.objects}
     undo_reconnect = None
+    created_markers = []
     try:
         scene_id = payload["scene_id"]
         root = _collection(scene.collection, payload["name"], scene_id, "SCENE")
@@ -776,8 +777,20 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
             sources[scene_id] = scene["rrb_last_cinematic_source"]
             scene["rrb_cinematic_sources"] = json.dumps(sources)
         activate_scene(origin, scene)
+        # Restore event metadata when opening a Studio copy in a fresh project.
+        # Existing markers (including local edits) always take precedence.
+        if payload.get("events") and not retained:
+            from . import cinematic_events
+            if not cinematic_events.rows(scene, origin):
+                channels = {value: key for key, value in cinematic_events.CHANNELS.items()}
+                for event in payload["events"]:
+                    name = cinematic_events.marker_name(origin, event["name"], channels[event["channel"]], event["id"])
+                    created_markers.append(scene.timeline_markers.new(name, frame=event["frame"]))
+                origin["rrb_event_serial"] = max(event["id"] for event in payload["events"])
         return origin
     except Exception:
+        for marker in created_markers:
+            scene.timeline_markers.remove(marker)
         if undo_reconnect:
             undo_reconnect()
         if bpy.context.object and bpy.context.object.mode != "OBJECT":
@@ -1035,6 +1048,8 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
     scene = bpy.context.scene
     scale = origin["rrb_stud_scale"]
     fps = scene.render.fps / scene.render.fps_base
+    from .cinematic_events import collect
+    events = collect(scene, origin)
     frames = sample_frames(scene.frame_start, scene.frame_end, sample_step)
     actors = actor_entries(origin)
     stand_in = player_stand_in(actors)
@@ -1065,6 +1080,8 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
         "export_camera": bool(origin.get("rrb_export_camera", True)),
         "actors": [], "animated_props": [], "cameras": [],
     }
+    if events:
+        payload.update(scene_version=3, events=events)
     prop_warnings = {}
     for participant in actors:
         actor, metadata = participant["source"], participant["rig"]

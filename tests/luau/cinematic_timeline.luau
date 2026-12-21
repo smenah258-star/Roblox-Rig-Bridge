@@ -15,6 +15,49 @@ local function copy(value)
 	for key, item in value do result[key] = copy(item) end
 	return result
 end
+-- Real Blender output with nonzero start, FPS base and off-grid events.
+do
+	local original = require("../../artifacts/cinematic_events_roundtrip")
+	local scene = Validation.Normalize(original)
+	check(#scene.events==4 and scene.events[2].frame==27 and scene.events[3].frame==27,"Event import")
+	scene.events[2].name="Moved"
+	check(original.events[2].name=="Hit","Shared mutable events")
+	for _,patch in {{frame=98},{id=2},{id=1},{frame=24},{name=" "},{channel="maybe"},{code="run"}} do
+		local bad=copy(scene)
+		for k,v in patch do bad.events[3][k]=v end
+		check(not pcall(Validation.Normalize,bad),"Invalid event accepted")
+	end
+	for _,patch in {{duration=1},{scene_version=2},{events={}}} do
+		local bad=copy(scene)
+		for k,v in patch do bad[k]=v end
+		check(not pcall(Validation.Normalize,bad),"Invalid event bundle accepted")
+	end
+	scene.frame_end+=30
+	scene.duration=110/scene.fps
+	scene.events[4].frame=scene.frame_end
+	local saved=Validation.Normalize(scene)
+	close(saved.duration,110/scene.fps)
+	close(Timeline.Duration(saved),saved.duration)
+	local seen={}
+	local function emit(e,s) close(s,(e.frame-17)/scene.fps); table.insert(seen,e.id) end
+	local function alive() return true end
+	local tick=Timeline.Events(saved)
+	tick(-0.2,emit,alive)
+	check(#seen==0,"Early event")
+	tick(0,emit,alive)
+	tick(28/scene.fps,emit,alive)
+	tick(0,emit,alive)
+	tick(28/scene.fps,emit,alive)
+	tick(saved.duration,emit,alive)
+	check(table.concat(seen,",")=="1,2,3,4","Order, catch-up or replay")
+	seen={}
+	Timeline.Events(saved,11/scene.fps)(saved.duration,emit,alive)
+	check(#seen==1 and seen[1]==4,"Late viewer replayed history")
+	local old=copy(fixture)
+	old.frame_end+=old.fps
+	close(Validation.Normalize(old).duration,2)
+	close(Timeline.Duration(old),2)
+end
 local data = copy(fixture)
 data.duration = 999 -- Imported sample times are authoritative.
 data.debug_payload = {private=true}

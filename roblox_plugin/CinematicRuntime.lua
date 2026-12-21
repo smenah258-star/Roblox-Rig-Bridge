@@ -45,7 +45,7 @@ function Runtime.PlayerDelta(data: any, actorId: string): CFrame
 end
 
 function Runtime.Sample(data: any, time: number): any
-	assert(data.kind == "cinematic_animation" and data.scene_version == 2
+	assert(data.kind == "cinematic_animation" and (data.scene_version == 2 or data.scene_version == 3)
 		and data.coordinate_space == "SCENE_LOCAL", bridgeText("Неподдерживаемые данные катсцены", "Unsupported cutscene data"))
 	time = math.clamp(time, 0, Timeline.Duration(data))
 	local result: any = { time = time, actors = {}, animated_props = {}, cameras = {} }

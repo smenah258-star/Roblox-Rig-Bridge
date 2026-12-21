@@ -83,6 +83,16 @@ local bridge=require("../../artifacts/cinematicservice_factory")(world)
 world.script.Module=bridge
 bridge.Init()
 local function latest() return world.messages[#world.messages] end
+assert(not pcall(bridge.OnClientEvent,"Intro","Blade",function() end))
+run.client=true
+local seen=0
+local unsubscribe=bridge.OnClientEvent("Intro","Blade",function(ctx,e) seen+=1; assert(e.time==1) end)
+local function notify()
+	root.CinematicTimeline.Module.Local({SceneName="Intro",SceneId=data.scene_id},{name="Blade",frame=30},1,function() return true end)
+end
+notify(); unsubscribe(); notify()
+assert(seen==1,"Public client API failed to unsubscribe")
+run.client=false
 local offset=CF.new(0,1,-4)*CF.Angles(0,.4,0)
 local first=runtime.PlayerDelta(data,actor.id)*runtime.Sample(data,0).actors[actor.id].cframe
 local shot=bridge.Trigger(viewer,scene.Name)

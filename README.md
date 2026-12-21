@@ -1,6 +1,6 @@
 # Roblox Rig Bridge
 
-[Русская версия](README.ru.md) · [Download 1.1.0](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/tag/v1.1.0) · [Release notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
+[Русская версия](README.ru.md) · [Download 1.2.0](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/tag/v1.2.0) · [Release notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
 
 **Roblox Rig Bridge** is a free, open-source bridge between Roblox Studio and Blender for character animation and realistic cutscenes. For example, you can have one character hand a key to another, follow the hand with the camera and show the exchange from the recipient’s point of view.
 
@@ -8,7 +8,11 @@
 
 The Studio plugin and Blender extension communicate locally over HTTP on the same computer. After import, Luau scripts saved in your place play the scene in game. Players need neither tool.
 
-[Install](#install-110) · [First transfer](#first-transfer) · [Game integration](#integrate-in-a-game) · [Troubleshooting](#limits-and-troubleshooting)
+[Install](#install-120) · [First transfer](#first-transfer) · [Game integration](#integrate-in-a-game) · [Troubleshooting](#limits-and-troubleshooting)
+
+## Timeline events and scene management
+
+Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an action, move the marker, choose **Send animation to Studio** in Blender, then choose **Update scene** on the same cutscene in Studio. The handler stays bound by name. The last pose holds until the end of the authored range. You can also rename, duplicate or delete a scene and select it for a game test. [Guide, Luau examples and third-party IK/FK rigs](TIMELINE.md).
 
 ## Features
 
@@ -42,21 +46,21 @@ The Studio plugin and Blender extension communicate locally over HTTP on the sam
   - Choose the animation audience and camera viewers independently. Target everyone, a single player or a group, or leave all cameras alone.
   - Let everyone see the key change hands while only the recipient gets the first-person view. Clients sample the animation locally from a shared server start time.
 
-## Install 1.1.0
+## Install 1.2.0
 
 | Component | Target | Installer |
 | --- | --- | --- |
-| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.1.0.rbxmx](dist/RobloxRigBridge-1.1.0.rbxmx) |
-| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.1.0.zip](dist/roblox_rig_bridge-1.1.0.zip) |
+| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.2.0.rbxmx](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.2.0/RobloxRigBridge-1.2.0.rbxmx) |
+| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.2.0.zip](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.2.0/roblox_rig_bridge-1.2.0.zip) |
 
 1. In Blender, open **Edit → Preferences**, open the extensions or add-ons menu and select **Install from Disk**. Choose the extension ZIP as downloaded. Enable **Roblox Rig Bridge**. In the 3D Viewport, press **N** and open **Roblox**.
 2. In Studio, open the local **Plugins Folder** from the Plugins tab. Copy the `.rbxmx` there, keeping only one local copy, then restart Studio. Open **Plugins → Rig Bridge**. Start in a disposable place.
 3. With both programs open, select **Rig / Camera → Check connection**. Allow Studio to contact `http://localhost:32191` if prompted. Allow local HTTP and script creation when needed for import. The extension starts a local listener automatically. If disconnected, choose **Connect to Studio** in Blender. Only one listener can own the port.
 4. Both panels start in English. Use **EN / RU** separately in each program. Save Blender preferences if automatic saving is disabled. Host menus and operating system dialogs follow their own language settings.
 
-[SHA-256 checksums](dist/SHA256SUMS) cover both installers. The repository source archive is a separate download.
+[SHA-256 checksums](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.2.0/SHA256SUMS) cover both installers. The repository source archive is a separate download.
 
-Upgrading from 1.0.0? Update both tools. Reimport any animation that uses size keys so the saved playback scripts can read them. Older clips without size keys retain the original dimensions.
+**Upgrading to 1.2.0** — Install both components. Existing scenes without events still work. To use events or restore a hold after the last keyframe, send the animation again from the original Blender project and update the existing scene in Studio. This preserves the scene ID, `Play` RemoteEvent and trigger module. If upgrading from 1.0.0, also reimport clips with prop size keys.
 
 If Studio shows an error, go to **Connection and activity → Select error to copy**. Press **Ctrl+C** on Windows or **Cmd+C** on macOS to copy the entire message, including all lines.
 
@@ -77,7 +81,7 @@ Use **Cutscene** on both sides for actors, moving props, camera movement and fie
 1. In Studio choose **Create** and use a unique name such as `Intro`. Choose **Actor**, **Moving prop** or **Environment**, select objects in Workspace and click **Add selection**. Select an object to animate as a moving prop. Environment is static staging geometry.
 2. Choose **Send scene to Blender**. In Blender, click **Import scene**. Keep the scene origin fixed. Animate the rig bones, prop controllers and camera. Set the scene FPS and frame range. Enable camera export if needed.
 3. To cast a live player, assign **Player rig** and click **Use player rig**. Verify the target skeleton and map or skip optional bones. Use compatible joint names and hierarchy. Leave the player role unassigned for scenes with only NPCs, props or cameras.
-4. Choose **Send animation to Studio**. Return to the same cutscene and select **Import animation**. Preview the shot, inspect **Set up in-game trigger**, then save the place. Keep the scene model, source bindings, generated scripts and imported result together.
+4. Choose **Send animation to Studio**. Return to the same cutscene and select **Import animation** or **Update scene**. Preview the shot, inspect **Set up in-game trigger**, then save the place. Keep the scene model, source bindings, generated scripts and imported result together.
 
 ### Pass a prop between characters
 
@@ -181,7 +185,7 @@ python tools/build_roblox_plugin.py
 python tools/verify_cinematic_release.py
 ```
 
-The [test guide](CONTRIBUTING.md) covers Python, background Blender, schema validation, Luau and manual Studio checks. The [protocol](protocol/) keeps bridge version 1 and cinematic scene version 2 independent of product version 1.1.0.
+The [test guide](CONTRIBUTING.md) covers Python, background Blender, schema validation, Luau and manual Studio checks. The [protocol](protocol/) uses bridge v1, cinematic v2 for scenes without events and v3 with events.
 
 ## License
 

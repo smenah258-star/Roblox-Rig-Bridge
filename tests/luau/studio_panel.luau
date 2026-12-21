@@ -37,7 +37,7 @@ function http:RequestAsync(options)
 end
 function http:JSONEncode(payload) sent=payload; return "body" end
 function http:JSONDecode(body)
-	return {protocol_version=1,capabilities={"cinematic_scene_v2","cinematic_retarget","cinematic_named_scenes","geometry_ref"}}
+	return {protocol_version=1,capabilities={"cinematic_scene_v2","cinematic_retarget","cinematic_named_scenes","geometry_ref","timeline_events_v1"}}
 end
 world.PluginManager = function()
 	return {ExportSelection=function(_,path) dialog=path end}
@@ -119,14 +119,30 @@ assert(settings.RigBridgeLanguage=="ru" and shortcuts.RRB_SendRig.Label=="Отп
 click("Создать")
 local scene=selected[1]
 assert(scene and scene:GetAttribute("RRB_CinematicScene"))
+click("Удалить")
+assert(button("Да, удалить") and scene.Parent)
+click("Отмена")
+assert(scene.Parent and not button("Да, удалить"))
 -- Configure an existing import without overwriting the developer's trigger.
 local bridge=instance("Folder","RobloxRigBridge",world.services.ReplicatedStorage)
 local result=instance("Folder","TestResult",instance("Folder","Cinematics",bridge))
 result:SetAttribute("Duration",3)
+result:SetAttribute("RRB_EventCount",4)
 result:SetAttribute("RRB_SceneId",scene:GetAttribute("RRB_SceneId"))
-instance("ModuleScript","SceneData",result)
+local eventData=instance("ModuleScript","SceneData",result)
+eventData:SetAttribute("RRB_CinematicData",true)
+eventData.Module=table.clone(require("../../artifacts/cinematic_events_roundtrip"))
+eventData.Module.scene_id=scene:GetAttribute("RRB_SceneId")
+loaded[eventData]=eventData.Module
+result:SetAttribute("RRB_EventCount",4)
 scene:SetAttribute("RRB_LastResult",result.Name)
 selection:Set({scene})
+assert(button("Дублировать") and button("Обновить сцену"))
+click("Выбрать для теста в игре (F5)")
+assert(bridge:GetAttribute("RRB_TestSceneId")==scene:GetAttribute("RRB_SceneId"))
+click("События таймлайна  ·  4  ▾")
+assert(button("17 · 0.000 с · Сервер · Grab"))
+click("События таймлайна  ·  4  ▾")
 local function control(name)
 	for _,item in widget:GetDescendants() do if item.Name==name and visible(item) then return item end end
 	error("Missing playback control "..name)
@@ -199,6 +215,7 @@ selection:Set({floor})
 click("Окружение"); click("+  Добавить выделенное")
 click("Отправить сцену в Blender  →")
 assert(sent and sent.kind=="cinematic_scene" and #sent.environment.nodes==1)
+assert(sent.scene_version==3 and sent.events[3].name=="Искры" and sent.frame_start==17 and sent.frame_end==97)
 click("EN")
 assert(button("Actor") and button("Moving prop") and button("Environment") and button("Exact OBJ"))
 assert(not button("Персонаж"))

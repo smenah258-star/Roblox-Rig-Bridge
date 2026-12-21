@@ -49,6 +49,8 @@ def main():
         "return {\n" + "\n".join(modules) + "\n}\n", encoding="utf-8")
     payload = json.loads((ROOT / "artifacts/cinematic_roundtrip.json").read_text(encoding="utf-8"))
     (ROOT / "artifacts/cinematic_roundtrip.luau").write_text("return " + literal(payload), encoding="utf-8")
+    events = json.loads((ROOT / "artifacts/cinematic_events_roundtrip.json").read_text(encoding="utf-8"))
+    (ROOT / "artifacts/cinematic_events_roundtrip.luau").write_text("return " + literal(events), encoding="utf-8")
     modes = json.loads((ROOT / "artifacts/cinematic_modes_roundtrip.json").read_text(encoding="utf-8"))
     (ROOT / "artifacts/cinematic_modes_roundtrip.luau").write_text("return " + literal(modes), encoding="utf-8")
     large_json = (ROOT / "artifacts/cinematic_large_roundtrip.json").read_text(encoding="utf-8")

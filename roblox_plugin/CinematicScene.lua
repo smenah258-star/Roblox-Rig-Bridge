@@ -23,6 +23,7 @@ return function(deps: any): any
 	local upgradeScene: any = nil
 	local preview: any = nil
 	local previewData: any = nil
+	local previewSource: Instance? = nil
 	local previewScene: Model? = nil
 	local lastVisualObjects: { [string]: Instance } = {}
 	local visualIds: any = setmetatable({}, {__mode = "k"})
@@ -209,17 +210,23 @@ return function(deps: any): any
 		Selection:Set({scene})
 		return scene
 	end
+	local function outputFor(scene)
+		local root=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
+		local results=root and root:FindFirstChild("Cinematics")
+		local name=scene:GetAttribute("RRB_LastResult")
+		local output=results and name and results:FindFirstChild(name)
+		if output and output:IsA("Folder") and output:GetAttribute("RRB_SceneId")==scene:GetAttribute("RRB_SceneId") then
+			return output
+		end
+		return nil
+	end
 	function api.Info(): any
 		local ok, scene = pcall(getScene)
 		if not ok then return nil end
-		local duration = if previewData and previewScene == scene then previewData.duration else nil
-		if not duration then
-			local root = ReplicatedStorage:FindFirstChild("RobloxRigBridge")
-			local results = root and root:FindFirstChild("Cinematics")
-			local output = results and results:FindFirstChild(scene:GetAttribute("RRB_LastResult") or "")
-			duration = output and output:GetAttribute("Duration")
-		end
-		return {scene=scene, actors=#refs(scene,"Actors"), props=#refs(scene,"AnimatedProps"),
+		local output = outputFor(scene)
+		local duration = output and output:GetAttribute("Duration")
+		return {scene=scene, data=output and output:FindFirstChild("SceneData"),
+			count=output and output:GetAttribute("RRB_EventCount"), actors=#refs(scene,"Actors"), props=#refs(scene,"AnimatedProps"),
 			environment=#refs(scene,"Environment"), duration=duration}
 	end
 	function api.Scenes(): any
@@ -232,7 +239,7 @@ return function(deps: any): any
 	end
 	function api.SelectScene(scene: Model)
 		assert(scene and scene.Parent and scene:GetAttribute("RRB_CinematicScene"),t("Выберите существующую катсцену", "Select an existing cutscene."))
-		api.StopPreview(); previewData=nil; previewScene=nil
+		api.StopPreview(); previewData=nil; previewScene=nil; previewSource=nil
 		activeScene=scene; Selection:Set({scene})
 	end
 	local function sceneName(value: string, current: any?): string
@@ -241,10 +248,131 @@ return function(deps: any): any
 		for _, scene in api.Scenes() do assert(scene==current or string.lower(scene.Name)~=string.lower(value),t("Сцена с таким именем уже существует", "A cutscene with that name already exists.")) end
 		return value
 	end
+	local function editable()
+		assert(not game:GetService("RunService"):IsRunning(),
+			t("Завершите тестовый запуск перед редактированием","Stop Play Test before editing scenes"))
+	end
+
+	local function unique(scene)
+		local id=scene:GetAttribute("RRB_SceneId")
+		assert(hasId(id),t("Нет идентификатора сцены","Missing scene ID"))
+		for _,other in api.Scenes() do
+			assert(other==scene or other:GetAttribute("RRB_SceneId")~=id,
+				t("Повторяется ID сцены. Используйте «Дублировать» в плагине.","Duplicate scene ID. Use Duplicate in the plugin."))
+		end
+	end
+
+	-- Only generated artifacts belong to the bridge. In particular, neither
+	-- the target of an ObjectValue nor a game-authored ModuleScript is ours.
+	local function owned(item)
+		if item.Parent and item.Parent:GetAttribute("RRB_EventCount")~=nil
+			and item:GetAttribute("RRB_Generated")~=true then return false end
+		if item:IsA("KeyframeSequence") then return hasId(item:GetAttribute("RRB_ActorId")) end
+		if item.Name=="SceneData" and item:IsA("ModuleScript") then return item:GetAttribute("RRB_CinematicData")==true end
+		if item.Name=="Bindings" and item:IsA("Folder") then return true end
+		if item.Name=="Play" and item:IsA("RemoteEvent") then return true end
+		if item:IsA("ModuleScript") then
+			local signatures={PlaybackAdapter="function Runtime.Sample(",CinematicValidation="function Validation.Normalize(",
+				CinematicTimeline="function Timeline.Interval("}
+			local signature=signatures[item.Name]
+			-- Recognize 1.1 generated adapters without treating arbitrary siblings as ours.
+			return signature and (item:GetAttribute("RRB_Generated")==true or item.Source:find(signature,1,true)~=nil)
+		end
+		return false
+	end
+	local function safeContents(item)
+		if item:IsA("ModuleScript") and item:GetAttribute("RRB_Generated") then
+			local source=({PlaybackAdapter=deps.runtimeSource,CinematicValidation=deps.validationSource,
+				CinematicTimeline=deps.timelineSource})[item.Name]
+			if source and item.Source~=source then return false end
+		end
+		for _,child in item:GetDescendants() do
+			if item:IsA("KeyframeSequence") and (child:IsA("Keyframe") or child:IsA("Pose") or child:IsA("NumberPose")) then continue end
+			if child.Parent==item then
+				if item.Name=="Bindings" and child:IsA("ObjectValue") then continue end
+				if item.Name=="SceneData" and child:IsA("StringValue") and child.Name:match("^Chunk_%d+$") then continue end
+			end
+			return false
+		end
+		return true
+	end
+
+	local function readScene(scene)
+		local output=outputFor(scene)
+		local data=output and output:FindFirstChild("SceneData")
+		assert(data and data:IsA("ModuleScript") and data:GetAttribute("RRB_CinematicData"),
+			t("Сначала импортируйте анимацию этой сцены.","Import this scene's animation first."))
+		if previewSource==data and previewScene==scene and previewData then return previewData end
+		api.StopPreview()
+		local payload=deps.normalizeCinematic(require(data),t)
+		assert(payload.scene_id==scene:GetAttribute("RRB_SceneId"),t("Данные от другой сцены","Scene ID mismatch"))
+		previewData,previewScene,previewSource=payload,scene,data
+		return payload
+	end
+
+	function api.EventList()
+		local data=readScene(getScene())
+		return data.events or {},data.frame_start,data.fps
+	end
+	function api.TestScene()
+		editable()
+		local scene=getScene()
+		assert(outputFor(scene),t("Сначала импортируйте анимацию","Import an animation first"))
+		local root=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
+		root:SetAttribute("RRB_TestSceneId",scene:GetAttribute("RRB_SceneId"))
+		deps.log("INFO",t("Нажмите F5, затем «Пуск» на панели катсцен в игре. Выбрана сцена ","Press F5, then Play in the in-game cutscene panel. Selected ")..scene.Name)
+	end
+
+	-- Called only after the replacement package, bindings and scripts are complete.
+	-- Keep the folder and Play remote stable for game-side object references.
+	local function replaceData(output, staged, previous, installed, attrs)
+		local managed=output:FindFirstChild("SceneData")
+		assert(managed and owned(managed),t("Не удалось проверить владельца SceneData","Cannot verify SceneData ownership"))
+		local keepPlay=false
+		for _,child in output:GetChildren() do
+			-- 1.1 created Play without RRB_Generated. Reuse that endpoint on
+			-- every update without claiming ownership of it for deletion.
+			if child.Name=="Play" and child:IsA("RemoteEvent") then
+				local generated=child:GetAttribute("RRB_Generated")
+				assert(not keepPlay and (generated==nil or generated==true),
+					t("Конфликт с пользовательским объектом: Play","Name conflict with user content: Play"))
+				keepPlay=true
+			elseif owned(child) then
+				assert(safeContents(child),t("Сначала перенесите пользовательские данные из ","Move custom content out of ")..child:GetFullName())
+				table.insert(previous,child)
+			elseif staged:FindFirstChild(child.Name) then
+				error(t("Конфликт с пользовательским объектом: ","Name conflict with user content: ")..child.Name)
+			end
+		end
+		for _,child in previous do child.Parent=nil end
+		for _,child in staged:GetChildren() do
+			if keepPlay and child.Name=="Play" and child:IsA("RemoteEvent") then continue end
+			table.insert(installed,child)
+			child.Parent=output
+		end
+		for _,key in {"FPS","Duration","RRB_Language","RRB_EventCount","RRB_SceneName"} do
+			table.insert(attrs,{key,output:GetAttribute(key)})
+			output:SetAttribute(key,staged:GetAttribute(key))
+		end
+	end
+
 	function api.RenameScene(value: string)
 		local scene=getScene()
 		value=sceneName(value,scene)
-		recording(t("Переименовать катсцену", "Rename cutscene"),function() scene.Name=value end)
+		editable()
+		unique(scene)
+		local config=api.PlaybackSettings(scene)
+		if config then
+			local taken=config.Parent:FindFirstChild(value)
+			assert(not taken or taken==config,t("Имя настроек уже занято","Trigger name is in use"))
+		end
+		recording(t("Переименовать катсцену", "Rename cutscene"),function()
+			if config then config.Name=value end
+			scene.Name=value
+			scene:SetAttribute("RRB_StudioName",value)
+			local output=outputFor(scene)
+			if output then output:SetAttribute("RRB_SceneName",value) end
+		end)
 	end
 	function api.StopPreview()
 		if preview then preview.Destroy(); preview = nil end
@@ -252,23 +380,15 @@ return function(deps: any): any
 	end
 	function api.Preview(): any
 		local scene = getScene()
-		if previewScene ~= scene then api.StopPreview(); previewData = nil end
-		if not previewData then
-			local root = ReplicatedStorage:FindFirstChild("RobloxRigBridge")
-			local results = root and root:FindFirstChild("Cinematics")
-			local output = results and results:FindFirstChild(scene:GetAttribute("RRB_LastResult") or "")
-			local data = output and output:FindFirstChild("SceneData")
-			assert(data and data:IsA("ModuleScript") and data:GetAttribute("RRB_CinematicData"), t("Сначала нажмите «Забрать анимацию» для этой сцены", "Import the animation for this cutscene from Blender first."))
-			previewData, previewScene = deps.normalizeCinematic(require(data), t), scene
-		end
+		local data=readScene(scene)
 		if not preview then
 			local models, byRig = actorModels(scene)
 			local bindings = {Actors={}, Props={}, Settings=api.PlaybackSettings(scene)}
-			for _, actor in previewData.actors do
+			for _, actor in data.actors do
 				bindings.Actors[actor.id] = models[actor.id] or byRig[actor.animation.rig_id] or nil
 			end
 			for _, entry in refs(scene,"AnimatedProps") do bindings.Props[entry.link:GetAttribute("RRB_ObjectId")] = entry.object end
-			preview = deps.createPreview(previewData, api.VirtualOrigin(false), bindings, function(message: string) deps.log("ERROR",message) end)
+			preview = deps.createPreview(data, api.VirtualOrigin(false), bindings, function(message: string) deps.log("ERROR",message) end)
 		end
 		return preview
 	end
@@ -530,6 +650,14 @@ return function(deps: any): any
 			origin = { id = scene:GetAttribute("RRB_SceneId") .. ":origin", name = "SceneOrigin", cframe = components(CFrame.identity) },
 			actors = {}, animated_props = {}, cameras = {}, export_camera = false,
 		}
+		local saved=outputFor(scene)
+		if saved and (saved:GetAttribute("RRB_EventCount") or 0)>0 then
+			local data=readScene(scene)
+			payload.events=data.events
+			payload.scene_version=3
+			payload.fps,payload.duration=data.fps,data.duration
+			payload.frame_start,payload.frame_end=data.frame_start,data.frame_end
+		end
 		local blocked = {}
 		local identityScope = {rigIds = {}, partIds = {}, meshCache = {}}
 		for _, entry in api.RigEntries(scene) do
@@ -570,6 +698,8 @@ return function(deps: any): any
 				"Blender extension version %s is out of date. Update Rig Bridge and restart Blender. If port 32191 is busy, close the older Blender instance."),
 				tostring(health.addon_version or t("неизвестна", "unknown"))))
 		local payload = api.Serialize()
+		assert(not payload.events or table.find(capabilities,"timeline_events_v1"),
+			t("Для событий обновите расширение Blender до 1.2.0","Update the Blender extension to 1.2.0 for timeline events"))
 		for _, actor in payload.actors do
 			if actor.rig_type == "SKINNED" then
 				assert(table.find(capabilities, "skinned_mesh"), t("Для мешей с костями обновите расширение Blender до 1.0.0.", "Skinned rigs require Blender extension 1.0.0 or newer."))
@@ -614,15 +744,22 @@ return function(deps: any): any
 	end
 
 
-	function api.ImportAnimation(payload: any): Instance
+	function api.ImportAnimation(payload: any, destination: Model?, copyFrom: Model?): Instance
 		api.StopPreview()
 		assert(not game:GetService("RunService"):IsRunning(),t("Завершите тестовый запуск перед импортом", "Stop Play Test before importing."))
 		payload = deps.normalizeCinematic(payload, t) -- validates before copying; do not walk every pose twice
-		assert(payload.protocol_version == 1 and payload.scene_version == 2 and payload.kind == "cinematic_animation"
+		assert(payload.protocol_version == 1 and (payload.scene_version == 2 or payload.scene_version == 3) and payload.kind == "cinematic_animation"
 			and payload.coordinate_space == "SCENE_LOCAL", t("Формат данных катсцены не поддерживается", "Unsupported cutscene metadata format."))
-		local scene = getScene()
+		local scene = destination or getScene()
+		unique(scene)
 		assert(payload.scene_id == scene:GetAttribute("RRB_SceneId"), t("Анимация относится к другой катсцене", "This animation belongs to a different cutscene."))
-		local importedName=sceneName(payload.name,scene)
+		local importedName=sceneName(scene:GetAttribute("RRB_StudioName") or payload.name,scene)
+		payload.name=importedName
+		local existing=outputFor(scene)
+		local root=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
+		local results=root and root:FindFirstChild("Cinematics")
+		assert(existing or not results or not results:FindFirstChild(scene:GetAttribute("RRB_LastResult") or ""),
+			t("Конфликт идентификаторов результата","Imported result has a different scene ID"))
 		assert(typeof(payload.origin) == "table" and #payload.origin.cframe == 12, t("Нет данных о начале координат катсцены", "The SceneOrigin metadata is missing."))
 		local originDelta = CFrame.new(table.unpack(payload.origin.cframe))
 		local _, angle = originDelta:ToAxisAngle()
@@ -666,6 +803,7 @@ return function(deps: any): any
 		return recording(t("Импортировать анимацию катсцены", "Import cutscene animation"), function()
 			local created: { Instance } = {}
 			local undoInstall=nil
+			local previous,installed,attrs={},{},{}
 			local oldName,oldResult=scene.Name,scene:GetAttribute("RRB_LastResult")
 			local existingBridge=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
 			local oldTestId=existingBridge and existingBridge:GetAttribute("RRB_TestSceneId")
@@ -730,36 +868,160 @@ return function(deps: any): any
 					local link=Instance.new("ObjectValue"); link.Name=prop.id; link.Value=propsById[prop.id]; link.Parent=links
 				end
 				local event=Instance.new("RemoteEvent"); event.Name="Play"; event.Parent=resultFolder
-				undoInstall=Install.Apply(deps.playbackSources, if locale then locale.get() else nil, payload.scene_id, importedName)
+				local config
+				undoInstall,config=Install.Apply(deps.playbackSources, if locale then locale.get() else nil, payload.scene_id, importedName)
+				if copyFrom and config then
+					local from=api.PlaybackSettings(copyFrom)
+					if from then
+						for _,attr in {"RRB_Audience","RRB_Camera","RRB_OffsetMode","RRB_OffsetPosition","RRB_OffsetRotation"} do
+							config:SetAttribute(attr,from:GetAttribute(attr))
+						end
+					end
+				end
+				for _,item in resultFolder:GetChildren() do item:SetAttribute("RRB_Generated",true) end
+				resultFolder:SetAttribute("RRB_EventCount",if payload.events then #payload.events else 0)
+				resultFolder:SetAttribute("RRB_SceneName",importedName)
 				resultFolder:SetAttribute("RRB_SceneId", payload.scene_id)
 				resultFolder:SetAttribute("FPS", payload.fps)
 				resultFolder:SetAttribute("Duration", payload.duration)
-				resultFolder.Parent = folder(folder(ReplicatedStorage, "RobloxRigBridge"), "Cinematics")
+				if destination then destination.Parent=workspace end
+				if existing then
+					replaceData(existing,resultFolder,previous,installed,attrs)
+				else
+					resultFolder.Parent = folder(folder(ReplicatedStorage, "RobloxRigBridge"), "Cinematics")
+				end
+				local committed=existing or resultFolder
 				local bridge=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
 				bridge:SetAttribute("RRB_TestSceneId",payload.scene_id)
-				Selection:Set({ resultFolder })
+				Selection:Set({ committed })
 				scene.Name=importedName
-				scene:SetAttribute("RRB_LastResult", resultFolder.Name)
-				previewData, previewScene = payload, scene
-				return resultFolder
+				scene:SetAttribute("RRB_LastResult", committed.Name)
+				previewData, previewScene, previewSource = payload, scene, data
+				return committed
 			end)
 			if not ok then
 				scene.Name=oldName
 				scene:SetAttribute("RRB_LastResult",oldResult)
 				local bridge=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
 				if bridge then bridge:SetAttribute("RRB_TestSceneId",oldTestId) end
+				if existing then
+					for _,item in installed do item:Destroy() end
+					for _,item in previous do item.Parent=existing end
+					for _,entry in attrs do existing:SetAttribute(entry[1],entry[2]) end
+				end
 				if undoInstall then undoInstall() end
 				for _, object in created do object:Destroy() end
 				error(result, 0)
 			end
+			if existing then
+				for _,item in previous do item:Destroy() end
+				created[1]:Destroy()
+			end
 			return result
 		end)
 	end
+	function api.DuplicateScene(value: string?)
+		editable()
+		local source=getScene()
+		unique(source)
+		local payload=table.clone(readScene(source))
+		if not value or value=="" then
+			local taken={}
+			for _,item in api.Scenes() do taken[string.lower(item.Name)]=true end
+			local n=1
+			repeat
+				value=source.Name..t(" копия "," copy ")..n
+				n+=1
+			until not taken[string.lower(value)]
+		end
+		payload.name=sceneName(value)
+		payload.scene_id=guid()
+		payload.origin=table.clone(payload.origin)
+		payload.origin.id=payload.scene_id..":origin"
+		local copy=Instance.new("Model")
+		local ok,result=pcall(function()
+			copy.Name=payload.name
+			copy:SetAttribute("RRB_CinematicScene",true)
+			copy:SetAttribute("RRB_SceneId",payload.scene_id)
+			copy:SetAttribute("RRB_SceneVersion",2)
+			copy.WorldPivot=source:GetPivot()
+			for _,attr in {"FPS","FrameStart","FrameEnd","EnvironmentMode","RRB_VirtualOrigin","RRB_OriginPolicy"} do
+				copy:SetAttribute(attr,source:GetAttribute(attr))
+			end
+			-- Preserve track IDs inside the new namespace. Never clone scripts or actors.
+			for _,role in {"Actors","AnimatedProps","Environment"} do
+				local group=folder(copy,role)
+				for _,entry in refs(source,role) do
+					local link=Instance.new("ObjectValue")
+					link.Name=entry.link.Name
+					link.Value=entry.object
+					link:SetAttribute("RRB_ObjectId",entry.link:GetAttribute("RRB_ObjectId"))
+					link:SetAttribute("RRB_ActorRole",entry.link:GetAttribute("RRB_ActorRole"))
+					link.Parent=group
+				end
+			end
+			return api.ImportAnimation(payload,copy,source)
+		end)
+		if not ok then copy:Destroy(); error(result,0) end
+		activeScene=copy
+		return copy
+	end
+
+	function api.DeleteScene(expected: Model, confirmedId: string)
+		editable()
+		local scene=getScene()
+		assert(scene==expected and confirmedId==scene:GetAttribute("RRB_SceneId"),
+			t("Сцена изменилась. Подтвердите удаление заново.","Scene changed. Confirm deletion again."))
+		unique(scene)
+		api.StopPreview()
+		local bridge=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
+		local results=bridge and bridge:FindFirstChild("Cinematics")
+		local settings=api.PlaybackSettings(scene)
+		recording(t("Удалить катсцену","Delete cutscene"),function()
+			if results then
+				for _,output in results:GetChildren() do
+					local data=output:FindFirstChild("SceneData")
+					if output:IsA("Folder") and output:GetAttribute("RRB_SceneId")==confirmedId and data and owned(data) then
+						for _,item in output:GetChildren() do
+							if owned(item) and safeContents(item) then item:Destroy() end
+						end
+						if #output:GetChildren()==0 then output:Destroy()
+						else output:SetAttribute("RRB_SceneId",nil) end
+					end
+				end
+			end
+			if bridge and bridge:GetAttribute("RRB_TestSceneId")==confirmedId then bridge:SetAttribute("RRB_TestSceneId",nil) end
+			-- A trigger becomes user-owned as soon as its source is edited.
+			if settings and settings:IsA("ModuleScript") and #settings:GetChildren()==0
+				and settings.Source==settings:GetAttribute("RRB_DefaultTrigger") then settings:Destroy() end
+			for _,role in {"Actors","AnimatedProps","Environment"} do
+				local group=scene:FindFirstChild(role)
+				if group and group:IsA("Folder") then
+					for _,link in group:GetChildren() do
+						if link:IsA("ObjectValue") and hasId(link:GetAttribute("RRB_ObjectId"))
+							and #link:GetChildren()==0 then link:Destroy() end
+					end
+					if #group:GetChildren()==0 then group:Destroy() end
+				end
+			end
+			-- Explorer also supports directly nested source Models. Keep their parent intact.
+			if #scene:GetChildren()==0 then scene:Destroy()
+			else
+				for _,key in {"RRB_CinematicScene","RRB_SceneId","RRB_LastResult","RRB_SceneVersion","RRB_StudioName"} do
+					scene:SetAttribute(key,nil)
+				end
+			end
+			activeScene,previewData,previewScene,previewSource=nil,nil,nil,nil
+			Selection:Set({})
+		end)
+	end
+
 	function api.PullAnimation()
 		local scene=getScene()
-		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
+		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_version=3&scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
+		assert(scene==getScene(),t("Сцена изменилась","The selection changed"))
 		local result = api.ImportAnimation(payload)
-		deps.log("INFO", t("Сохранены анимации и данные сцены · ", "Created KeyframeSequence and SceneData: ") .. result:GetFullName(), payload.correlation_id)
+		deps.log("INFO", t("Сцена сохранена · ", "Saved cutscene · ") .. result:GetFullName(), payload.correlation_id)
 	end
 
 	function api.PlaybackSettings(scene: Model)

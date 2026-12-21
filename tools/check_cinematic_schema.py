@@ -29,6 +29,16 @@ def main():
         ("https://roblox-rig-bridge.local/schema/schema-v1.json", Resource.from_contents(legacy)),
     ])
     validator = Draft202012Validator(schema, registry=registry)
+    v3 = json.loads((ROOT / "protocol/schema-cinematic-v3.json").read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(v3)
+    events = Draft202012Validator(v3, registry=registry)
+    sample = json.loads((ROOT / "artifacts/cinematic_events_roundtrip.json").read_text(encoding="utf-8"))
+    events.validate(sample)
+    scene_with_events = valid_scene()
+    scene_with_events.update({k: sample[k] for k in ("scene_version","events","fps","duration","frame_start","frame_end")})
+    events.validate(scene_with_events)
+    assert not validator.is_valid(sample)
+    assert not events.is_valid({**sample, "events": []})
     character = valid_scene()
     character["actors"][1].update(rig_type="SKINNED", rig=shared_skeleton())
     character["actors"][1]["rig"]["coordinate_space"] = "SCENE_LOCAL"

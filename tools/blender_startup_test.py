@@ -43,7 +43,7 @@ try:
     old_class, old_timer, old_listener = addon.RRB_Settings, addon._process_import_queue, addon._LISTENER
     addon.ADDON_VERSION = "stale"
     enable_restricted()
-    assert addon.ADDON_VERSION == "1.1.0" and addon.RRB_Settings is not old_class
+    assert addon.ADDON_VERSION == "1.2.0" and addon.RRB_Settings is not old_class
     assert not bpy.app.timers.is_registered(old_timer)
     if old_listener:
         assert not old_listener.thread.is_alive()

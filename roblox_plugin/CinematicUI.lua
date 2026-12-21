@@ -69,7 +69,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 			api.Refresh()
 		end)
 		-- Dynamic scene entries disconnect when their rows are removed.
-		if container.Parent ~= sceneMenu then table.insert(connections, connection) end
+		if container.Parent ~= sceneMenu and container.Parent.Name~="EventRows" then table.insert(connections, connection) end
 		return item
 	end
 
@@ -94,7 +94,8 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		local scenes = api.Scenes()
 		if #scenes == 0 then label(t("Сохранённых катсцен пока нет.", "No saved cutscenes yet."), nil, 1, sceneMenu) end
 		for index, scene in scenes do
-			button(row(index, 32, sceneMenu), scene.Name, nil, function()
+			local suffix=if scene:GetAttribute("RRB_LastResult") then t("   ·   Импортирована","   ·   Imported") else ""
+			button(row(index, 32, sceneMenu), scene.Name..suffix, nil, function()
 				api.SelectScene(scene)
 				sceneMenu.Visible = false
 			end)
@@ -148,7 +149,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 
 	button(row(1, 38, transferCard), "Отправить сцену в Blender  →", "Send scene to Blender  →", function() api.Export() end, 0, 1, true)
 	local transferRow = row(2, 36, transferCard)
-	button(transferRow, "Забрать анимацию", "Import animation", function() api.PullAnimation() end, 0, 0.55)
+	local importButton=button(transferRow, "", nil, function() api.PullAnimation() end, 0, 0.55)
 	button(transferRow, "Точный OBJ", "Exact OBJ", function() api.ExportExactOBJ() end, 0.55, 0.45)
 	button(row(3, 34, transferCard), "Настроить запуск в игре", "Set up in-game trigger", function() api.OpenTrigger() end)
 	local playbackSettings = require(script.Parent.PlaybackSettings)(transferCard, 4, colors, locale, true, api.SavePlayback, deps.log)
@@ -164,6 +165,40 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		isBusy = function() return busy end,
 		getController = api.Preview, stop = api.StopPreview,
 	})
+
+	local eventMenu=list(3,false,previewCard)
+	eventMenu.Name="EventRows"
+	local page=1
+	local showing=nil
+	local function showEvents(index)
+		local events,start,fps=api.EventList()
+		for _,child in eventMenu:GetChildren() do
+			if child:IsA("GuiObject") then child:Destroy() end
+		end
+		page=math.clamp(index,1,math.max(1,math.ceil(#events/8)))
+		local hint=if #events==0 then t("В этой сцене нет событий.","This scene has no events.")
+			else t("Выберите событие для перехода. Игровой код не запускается.","Select an event to seek. Preview never runs game code.")
+		label(hint,nil,1,eventMenu)
+		for i=(page-1)*8+1,math.min(#events,page*8) do
+			local event=events[i]
+			local seconds=(event.frame-start)/fps
+			local channel=if event.channel=="SERVER" then t("Сервер","Server")
+				elseif event.channel=="VISUAL" then t("Зрители","Viewers") else t("Камера","Camera")
+			button(row(i+1,34,eventMenu),string.format("%d · %.3f %s · %s · %s",event.frame,seconds,t("с","s"),channel,event.name),nil,
+				function() previewUI.Seek(seconds) end)
+		end
+		if #events>8 then
+			local pages=row(#events+2,30,eventMenu)
+			button(pages,"‹",nil,function() showEvents(page-1) end,0,0.25)
+			button(pages,page.." / "..math.ceil(#events/8),nil,function() showEvents(1) end,0.25,0.5)
+			button(pages,"›",nil,function() showEvents(page+1) end,0.75,0.25)
+		end
+		eventMenu.Visible=true
+	end
+	local eventsButton=button(row(2,34,previewCard),"",nil,function()
+		if eventMenu.Visible then eventMenu.Visible=false else showEvents(1) end
+	end)
+	button(row(4,34,previewCard),"Выбрать для теста в игре (F5)","Select for in-game test (F5)",function() api.TestScene() end)
 
 	local help = list(13, false, toolsCard)
 	label(
@@ -196,15 +231,50 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 	label("В Blender выберите .obj. Оставьте .mtl и текстуры в той же папке.",
 		"In Blender, choose the .obj file. Keep the .mtl and textures in the same folder.", 3, advanced)
 	button(row(4, nil, advanced), "Режим сбора окружения", "Cycle environment scope", function() api.CycleEnvironmentMode() end)
-	button(row(5, nil, advanced), "Переименовать сцену", "Rename scene", function()
+	local actions=row(5)
+	local confirmation=list(6,false)
+	local question=label("",nil,1,confirmation,true)
+	local pendingDelete:any=nil
+	local confirmRow=row(2,34,confirmation)
+	button(confirmRow,"Да, удалить","Yes, delete",function()
+		local pending=pendingDelete
+		pendingDelete=nil
+		confirmation.Visible=false
+		if pending then api.DeleteScene(pending.scene,pending.id) end
+	end,0,0.5)
+	button(confirmRow,"Отмена","Cancel",function()
+		pendingDelete=nil
+		confirmation.Visible=false
+	end,0.5,0.5)
+	button(actions,"Переименовать","Rename",function()
 		api.RenameScene(nameInput.Text)
-		nameInput.Text = ""
-	end)
-	label("Для переименования используйте поле названия вверху.", "Use the name field above to rename the scene.", 6, advanced)
+		nameInput.Text=""
+	end,0,0.4)
+	local duplicate=button(actions,"Дублировать","Duplicate",function()
+		api.DuplicateScene(nameInput.Text)
+		nameInput.Text=""
+	end,0.4,0.35)
+	button(actions,"Удалить","Delete",function()
+		local scene=api.Info().scene
+		pendingDelete={scene=scene,id=scene:GetAttribute("RRB_SceneId")}
+		confirmation.Visible=true
+	end,0.75,0.25)
+	local actionHelp=label("Для нового имени или названия копии используйте поле выше.",
+		"Use the field above for a new name or a copy name.",7)
 
 	function api.Refresh()
 		local current = api.Info()
 		local target = current and current.duration and current.scene
+		actions.Visible,actionHelp.Visible,duplicate.Visible=current~=nil,current~=nil,target~=nil
+		if pendingDelete and (not current or current.scene~=pendingDelete.scene) then pendingDelete=nil end
+		confirmation.Visible=pendingDelete~=nil
+		if pendingDelete then
+			question.Text=string.format(t("Удалить «%s» и её анимации? Исходные модели останутся.","Delete “%s” and its animations? Source models will be kept."),pendingDelete.scene.Name)
+		end
+		importButton.Text=if target then t("Обновить сцену","Update scene") else t("Забрать анимацию","Import animation")
+		local version=current and current.data
+		if version~=showing then showing=version; eventMenu.Visible=false end
+		eventsButton.Text=t("События таймлайна","Timeline events")..(if current and current.count then "  ·  "..current.count else "").."  ▾"
 		playbackSettings(target, target and api.PlaybackSettings(target))
 		previewUI.SetDuration(current and current.duration)
 		previewCard.Visible = current ~= nil and current.duration ~= nil

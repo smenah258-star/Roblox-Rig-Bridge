@@ -42,7 +42,7 @@ function Validation.Animation(data: any, translate: Translator?)
 	end
 
 	assert(typeof(data) == "table" and data.kind == "cinematic_animation"
-		and data.protocol_version == 1 and data.scene_version == 2
+		and data.protocol_version == 1 and (data.scene_version == 2 or data.scene_version == 3)
 		and data.coordinate_space == "SCENE_LOCAL", t("Неподдерживаемый формат катсцены или система координат", "Unsupported cutscene metadata format or coordinate space."))
 	stringValue(data.scene_id, "scene_id")
 	stringValue(data.name, "name")
@@ -52,6 +52,36 @@ function Validation.Animation(data: any, translate: Translator?)
 		and data.frame_start % 1 == 0 and data.frame_end % 1 == 0 and data.frame_end >= data.frame_start,
 		t("Некорректный общий диапазон кадров", "Invalid frame range."))
 	assert(finite(data.duration) and data.duration >= 0, t("Неверная длительность катсцены", "Invalid duration."))
+	if data.scene_version==3 then
+		local duration=(data.frame_end-data.frame_start)/data.fps
+		assert(math.abs(data.duration-duration)<1e-6, t("Длительность не совпадает с диапазоном кадров","Duration does not match the frame range"))
+		local events=array(data.events,t("События","Events"),4096)
+		assert(#events>0,t("Нет событий в пакете v3","Missing events in v3 data"))
+		local seen,previous={},nil
+		for i,event in events do
+			local label=t("Событие ","Event ")..i
+			assert(type(event)=="table",label)
+			for key in event do
+				assert(key=="id" or key=="name" or key=="frame" or key=="channel",
+					label..t(" · неизвестное поле"," · unexpected field"))
+			end
+			local id,name,frame=event.id,event.name,event.frame
+			assert(finite(id) and id%1==0 and id>0 and id<=2147483647 and not seen[id],
+				label..t(" · неверный или повторный ID"," · invalid or duplicate ID"))
+			assert(type(name)=="string" and #name>0 and #name<=32 and utf8.len(name)
+				and not name:find("%c") and not name:find("^ ") and not name:find(" $")
+				and not name:find("[RB:",1,true),label..t(" · неверное имя"," · invalid name"))
+			assert(event.channel=="SERVER" or event.channel=="VISUAL" or event.channel=="CAMERA",
+				label.." "..name..t(" · неверный канал"," · invalid channel"))
+			assert(finite(frame) and frame%1==0 and frame>=data.frame_start and frame<=data.frame_end,
+				label.." "..name..t(" · кадр вне сцены"," · frame outside the scene"))
+			assert(not previous or frame>previous.frame or (frame==previous.frame and id>previous.id),
+				label..t(" · нарушен порядок кадров или ID"," · expected frame and ID order"))
+			seen[id],previous=true,event
+		end
+	else
+		assert(data.events==nil,t("События требуют формат v3","Events require scene format v3"))
+	end
 	assert(typeof(data.origin) == "table", t("Отсутствует начало координат катсцены", "The SceneOrigin metadata is missing."))
 	stringValue(data.origin.id, "origin.id")
 	cf(data.origin.cframe, "SceneOrigin")
@@ -73,7 +103,7 @@ function Validation.Animation(data: any, translate: Translator?)
 			assert(typeof(key) == "table" and finite(key.time) and finite(key.frame)
 				and key.frame % 1 == 0 and key.time >= 0 and key.time > previous, label .. t(": кадры должны идти по порядку", ": samples must be strictly ordered"))
 			previous = key.time
-			assert(math.abs(key.time-(key.frame-data.frame_start)/data.fps) < 1e-6, label .. t(": кадр или время отличаются от общей сцены", ": frame and timestamp differ from the cutscene timeline"))
+			assert((data.scene_version==2 or key.frame<=data.frame_end) and math.abs(key.time-(key.frame-data.frame_start)/data.fps) < 1e-6, label .. t(": кадр или время отличаются от общей сцены", ": frame and timestamp differ from the cutscene timeline"))
 			cf(key.cframe, label .. ".cframe")
 			if key.scale ~= nil then
 				local where = label .. " [" .. tostring(key.frame) .. "]"
@@ -147,7 +177,7 @@ function Validation.Animation(data: any, translate: Translator?)
 				for index, poseKey in poses do
 					assert(typeof(poseKey) == "table", item.name .. t(": требуется ключевой кадр позы", ": expected a pose keyframe"))
 					assert(finite(poseKey.frame) and finite(poseKey.time) and poseKey.time >= 0
-						and math.abs(poseKey.time-(poseKey.frame-data.frame_start)/data.fps) < 1e-6, t("Кадр или время участника отличаются от общей сцены", "The actor frame and timestamp differ from the cutscene timeline."))
+						and (data.scene_version==2 or poseKey.frame<=data.frame_end) and math.abs(poseKey.time-(poseKey.frame-data.frame_start)/data.fps) < 1e-6, t("Кадр или время участника отличаются от общей сцены", "The actor frame and timestamp differ from the cutscene timeline."))
 					assert(poseKey.frame % 1 == 0 and poseKey.time > previousPoseTime, t("Время поз участника должно возрастать", "Actor pose timestamps must increase."))
 					previousPoseTime = poseKey.time
 					local poseIds = {}
@@ -194,14 +224,16 @@ function Validation.Normalize(data: any, translate: Translator?): any
 	local result = {}
 	for _, key in {"protocol_version","scene_version","kind","coordinate_space","correlation_id",
 		"scene_id","name","fps","frame_start","frame_end","duration","origin","export_camera",
-		"actors","animated_props","cameras","player_start"} do result[key] = copy(data[key]) end
-	local duration = 0
+		"actors","animated_props","cameras","player_start","events"} do result[key] = copy(data[key]) end
+	local duration = (data.frame_end-data.frame_start)/data.fps
 	local function include(track: any) duration = math.max(duration, track.keyframes[#track.keyframes].time) end
 	for _, actor in result.actors do include(actor.animation); include(actor.root_motion) end
 	for _, prop in result.animated_props do include(prop) end
 	for _, camera in result.cameras do include(camera) end
-	result.duration = duration
-	result.frame_end = result.frame_start + math.ceil(duration*result.fps-1e-7)
+	-- Keep the authored hold even if all motion has already stopped.
+	local span = math.max(data.frame_end-data.frame_start, math.ceil(duration*data.fps-1e-6))
+	result.frame_end = result.frame_start + span
+	result.duration = span/data.fps
 	return result
 end
 

@@ -15,6 +15,7 @@ TESTS = (
     "blender_skinned_rig_test.py",
     "blender_shared_skin_test.py",
     "blender_cinematic_smoke_test.py",
+    "blender_cinematic_events_test.py",
     "blender_cinematic_modes_test.py",
     "blender_cinematic_alignment_test.py",
     "blender_cinematic_camera_test.py",

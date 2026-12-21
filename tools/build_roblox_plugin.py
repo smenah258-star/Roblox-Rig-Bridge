@@ -8,7 +8,7 @@ import argparse
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_PATH = PROJECT_ROOT / "roblox_plugin" / "RobloxRigBridge.server.lua"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 OUTPUT_PATH = PROJECT_ROOT / "dist" / f"RobloxRigBridge-{VERSION}.rbxmx"
 
 

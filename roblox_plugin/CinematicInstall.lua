@@ -80,6 +80,7 @@ function Install.Apply(sources: any, language: string?, sceneId: string?, sceneN
 				-- Only substitute inside example comments. Never insert a newline from a scene name.
 				local quoted=string.format("%q",(sceneName:gsub("%c"," ")))
 				created.Source=template:gsub("__RRB_SCENE__",function() return quoted end)
+				created:SetAttribute("RRB_DefaultTrigger",created.Source)
 				created.Parent=folder
 				trigger=created
 			end

@@ -10,7 +10,7 @@ local Timeline = {}
 local KEY_TIME_EPSILON = 1e-9
 
 function Timeline.Duration(data: any): number
-	local duration = 0
+	local duration = if data.frame_end and data.frame_start and data.fps then (data.frame_end-data.frame_start)/data.fps else 0
 	local function include(track: any)
 		if track and track.keyframes and #track.keyframes > 0 then
 			duration = math.max(duration, track.keyframes[#track.keyframes].time)
@@ -20,6 +20,65 @@ function Timeline.Duration(data: any): number
 	for _, prop in data.animated_props do include(prop) end
 	for _, camera in data.cameras do include(camera) end
 	return duration
+end
+
+-- One forward-only cursor per playback. A seek in the editor never creates one.
+-- Binary search skips history when a viewer joins a running show.
+function Timeline.Events(data: any, skipThrough: number?): (number, (any, number) -> (), () -> boolean) -> ()
+	local events, fps, first = data.events, data.fps, data.frame_start
+	local nextIndex = 1
+	if skipThrough and skipThrough > 0 then
+		local hi = #events + 1
+		while nextIndex < hi do
+			local mid = math.floor((nextIndex + hi)/2)
+			if (events[mid].frame-first)/fps <= skipThrough + KEY_TIME_EPSILON then nextIndex=mid+1 else hi=mid end
+		end
+	end
+	return function(now, emit, alive)
+		while nextIndex <= #events and alive() do
+			local event = events[nextIndex]
+			local seconds = (event.frame-first)/fps
+			if now + KEY_TIME_EPSILON < seconds then break end
+			nextIndex += 1 -- consume before user code can stop or replace this playback
+			emit(event, seconds)
+		end
+	end
+end
+
+-- Module state belongs to one client VM. Subscriptions are owned by the
+-- caller, never attached to a RemoteEvent or to each individual marker.
+local listeners: any = {}
+function Timeline.Listen(scene: string, name: string, callback: any)
+	local item = {scene=scene, callback=callback}
+	local group = listeners[name] or {}
+	listeners[name] = group
+	table.insert(group,item)
+	return function()
+		local index = table.find(group,item)
+		if index then table.remove(group,index) end
+		if #group==0 and listeners[name]==group then listeners[name]=nil end
+	end
+end
+
+function Timeline.Invoke(callback: any, context: any, event: any, seconds: number)
+	local copy = table.clone(event)
+	copy.time = seconds
+	local ok, problem = pcall(callback, context, copy)
+	if not ok then
+		local report = warn or print
+		report(("[Rig Bridge] %s · %s @ %d · %s"):format(context.SceneName,event.name,event.frame,tostring(problem)))
+	end
+end
+
+function Timeline.Local(context: any, event: any, seconds: number, alive: () -> boolean)
+	local group = listeners[event.name]
+	if not group then return end
+	for _,item in table.clone(group) do
+		if not alive() then break end
+		if item.scene==context.SceneId or item.scene==context.SceneName then
+			Timeline.Invoke(item.callback,context,event,seconds)
+		end
+	end
 end
 
 function Timeline.Interval(keys: any, time: number): (any, any, number)
