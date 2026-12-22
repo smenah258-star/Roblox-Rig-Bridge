@@ -1,5 +1,5 @@
 --!strict
--- Roblox Rig Bridge 1.2.0
+-- Roblox Rig Bridge 1.3.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -1166,6 +1166,7 @@ end
 -- OBJ vertices must use the same rest frames as the last accepted packet,
 -- even when a user moves the source model before opening the file picker.
 local rigOBJFrames = setmetatable({}, {__mode = "k"}) :: {[Instance]: {[string]: CFrame}}
+local lastSentRig: Instance? = nil
 local function sendSelectedRig()
 	local correlationId = HttpService:GenerateGUID(false)
 	log("INFO", t("Проверка выбранного рига", "Checking the selected rig"), correlationId)
@@ -1214,6 +1215,7 @@ local function sendSelectedRig()
 		if part.class_name ~= "Bone" then frames[part.id] = CFrame.new(table.unpack(part.cframe)) end
 	end
 	rigOBJFrames[model] = frames
+	lastSentRig = model
 	log("INFO", t("Риг получен в Blender", "Blender received the rig") .. "\n" .. summary, response.correlation_id or correlationId)
 end
 
@@ -1623,18 +1625,39 @@ local function startOBJ(entries: {any}, filename: string)
 end
 
 local function exportExactOBJ()
-	local model = selectedModel()
+	-- Switching to Blender or closing the picker can leave Studio with no
+	-- selection. An explicit selection always takes precedence.
+	local previous = lastSentRig
+	local model = if #Selection:Get() == 0 and previous and previous:IsDescendantOf(workspace)
+		then previous else selectedModel()
 	local graph = inspectRig(model)
 	local frames = rigOBJFrames[model]
-	local recording = beginRecording(t("Назначить идентификаторы OBJ", "Assign OBJ IDs"))
-	local ok, ids = pcall(ensureUniqueAttributeIds, graph.parts, ATTR_PART_ID)
-	finishRecording(recording, ok)
-	if not ok then error(ids, 0) end
+	local ids = {}
+	if frames then
+		-- Sending the rig already assigned IDs. Do not start an unnecessary
+		-- undo recording, or silently pair changed geometry with an old rig.
+		local seen = {}
+		local changed = t("Состав рига изменился. Отправьте риг в Blender заново.",
+			"The rig has changed. Send the rig to Blender again.")
+		for _, part in graph.parts do
+			local id = part:GetAttribute(ATTR_PART_ID)
+			assert(typeof(id) == "string" and frames[id] and not seen[id], changed)
+			ids[part], seen[id] = id, true
+		end
+		for id in frames do assert(seen[id], changed) end
+	else
+		local recording = beginRecording(t("Назначить идентификаторы OBJ", "Assign OBJ IDs"))
+		local ok, result = pcall(ensureUniqueAttributeIds, graph.parts, ATTR_PART_ID)
+		finishRecording(recording, ok)
+		if not ok then error(result, 0) end
+		ids = result
+	end
 	local entries = {}
 	for _, part in graph.parts do
 		local id = ids[part]
 		table.insert(entries, {source = part, id = id, frame = if frames then frames[id] else part.CFrame})
 	end
+	log("INFO", t("Экспорт OBJ для рига · ", "Exporting rig OBJ · ") .. model.Name)
 	startOBJ(entries, "RobloxRigBridgeExact.obj")
 end
 
@@ -1836,7 +1859,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.2.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.3.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd
@@ -1881,20 +1904,22 @@ actionGrid.Parent = actionsCard
 local actionButtons = {
 	makeButton(actionGrid, "Отправить риг в Blender  →", "Send rig to Blender  →", COLORS.accent),
 	makeButton(actionGrid, "Забрать анимацию", "Import animation"),
-	makeButton(actionGrid, "Точный OBJ", "Exact OBJ"),
 	makeButton(actionGrid, "Забрать камеру", "Import camera"),
 	makeButton(actionGrid, "Проверить риг", "Check rig"),
 	makeButton(actionGrid, "Проверить связь", "Check connection"),
 }
 actionButtons[1].Size = UDim2.new(1, 0, 0, 38)
-for index, slot in {2, 4, 3, 5} do
-	local right = index % 2 == 0
+for slot = 2, 4 do
+	local right = slot == 3
 	local button = actionButtons[slot]
-	button.Size = UDim2.new(0.5, -3, 0, 34)
-	button.Position = UDim2.new(if right then 0.5 else 0, if right then 3 else 0, 0, if index <= 2 then 45 else 86)
+	button.Size = if slot == 4 then UDim2.new(1, 0, 0, 34) else UDim2.new(0.5, -3, 0, 34)
+	button.Position = UDim2.new(if right then 0.5 else 0, if right then 3 else 0, 0, if slot == 4 then 86 else 45)
 end
+local rigOBJButton = makeButton(actionsCard, "Точный OBJ", "Exact OBJ", COLORS.selected)
+rigOBJButton.Name, rigOBJButton.LayoutOrder = "RigExactOBJ", 2
+rigOBJButton.TextColor3, rigOBJButton.Active, rigOBJButton.Interactable = COLORS.accentText, true, true
 local operationStatus = makeLabel(actionsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
-operationStatus.LayoutOrder, operationStatus.Visible = 2, false
+operationStatus.LayoutOrder, operationStatus.Visible = 3, false
 
 
 local statisticsCard = makeCard(scroll, "Состав рига", 40, "Rig details")
@@ -2111,10 +2136,10 @@ if previewModule and controlsModule then
 end
 
 local logCard = makeCard(scroll, "Связь и журнал", 60, "Connection and activity")
-actionButtons[6].Parent = logCard
-actionButtons[6].Size = UDim2.new(1, 0, 0, 32)
-actionButtons[6].Position = UDim2.fromOffset(0, 0)
-actionButtons[6].LayoutOrder = 5
+actionButtons[5].Parent = logCard
+actionButtons[5].Size = UDim2.new(1, 0, 0, 32)
+actionButtons[5].Position = UDim2.fromOffset(0, 0)
+actionButtons[5].LayoutOrder = 5
 local logSummary = makeLabel(logCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
 logSummary.LayoutOrder = 1
 local selectError = makeButton(logCard, "Выделить ошибку для копирования", "Select error to copy")
@@ -2355,12 +2380,12 @@ local function runOperation(ru: string, en: string, callback: () -> ())
 		return
 	end
 	busy = true
-	destroyPreview()
-	if rigTransport then rigTransport.Reset() end
-	for _, button in actionButtons do button.Active = false end
-	local ok, result = xpcall(callback, debug.traceback)
+	local ok, result = xpcall(function()
+		destroyPreview()
+		if rigTransport then rigTransport.Reset() end
+		callback()
+	end, debug.traceback)
 	busy = false
-	for _, button in actionButtons do button.Active = true end
 	if not ok then log("ERROR", t(ru, en) .. " · " .. tostring(result)) end
 	refreshPanel()
 end
@@ -2386,6 +2411,7 @@ refreshToolbar = function()
 	panelButton = toolbarAction("RRB_Panel", "Rig Bridge", t("Открыть панель Rig Bridge", "Open the Rig Bridge panel"))
 	local sendButton = toolbarAction("RRB_SendRig", t("Отправить риг", "Send Rig"), t("Отправить выбранный риг в Blender", "Send the selected rig to Blender"))
 	local exactObjButton = toolbarAction("RRB_ExactOBJ", t("Точный OBJ", "Exact OBJ"), t("Экспортировать точную геометрию через OBJ", "Export exact geometry as OBJ"))
+	exactObjButton.Enabled = true
 	local pullButton = toolbarAction("RRB_PullAnimation", t("Забрать анимацию", "Import Animation"), t("Импортировать анимацию из Blender", "Import animation from Blender"))
 	local cameraButton = toolbarAction("RRB_PullCamera", t("Забрать камеру", "Import Camera"), t("Импортировать камеру из Blender", "Import camera motion from Blender"))
 	local pingButton = toolbarAction("RRB_Ping", t("Проверить связь", "Check Connection"), t("Проверить связь с Blender", "Check the local Blender connection"))
@@ -2398,7 +2424,10 @@ refreshToolbar = function()
 	panelButton:SetActive(widget.Enabled)
 end
 refreshToolbar()
-for index, callback in {send, pull, exact, camera, refreshPanel, ping} do
+rigOBJButton.Activated:Connect(function()
+	runOperation("Точный OBJ", "Exact OBJ", exportExactOBJ)
+end)
+for index, callback in {send, pull, camera, refreshPanel, ping} do
 	actionButtons[index].Activated:Connect(callback)
 end
 

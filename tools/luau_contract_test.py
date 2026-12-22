@@ -118,13 +118,14 @@ def main():
         mixed_fixture.with_suffix(".luau").write_text("return " + literal(mixed), encoding="utf-8")
         tests.append("cinematic_mixed_sources.luau")
     tests.append("skinned_rig.luau")
+    tests.append("shared_skin_playback.luau")
     tests.append("studio_obj.luau")
     tests.append("studio_panel.luau")
     if args.playback_only:
         tests = [name for name in tests if name in {
             "cinematic_timeline.luau", "cinematic_player_placement.luau", "cinematic_playback.luau",
             "cinematic_scene.luau", "cinematic_trigger.luau", "rig_preview.luau", "studio_panel.luau",
-            "cinematic_multiplayer.luau", "cinematic_size.luau",
+            "cinematic_multiplayer.luau", "cinematic_size.luau", "shared_skin_playback.luau",
         }]
     for filename in tests:
         subprocess.run([executable("luau"), str(ROOT / "tests/luau" / filename)],

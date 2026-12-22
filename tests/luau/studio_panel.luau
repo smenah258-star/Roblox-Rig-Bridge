@@ -250,9 +250,29 @@ assert(sequence:GetAttribute("RRB_Audience")=="101" and not sequence:GetAttribut
 click("Отправить риг в Blender  →")
 assert(sent.kind=="rig")
 a.CFrame,b.CFrame=Host.CFrame.new(320,5,2),Host.CFrame.new(324,5,2)
-shortcuts.RRB_ExactOBJ.Click:Fire()
+local obj=button("Точный OBJ")
+assert(obj and obj.Active and obj.Interactable and obj.Name=="RigExactOBJ")
+local oldUndo=world.services.ChangeHistoryService.TryBeginRecording
+world.services.ChangeHistoryService.TryBeginRecording=function() error("Already assigned IDs") end
+click("Точный OBJ")
 assert(dialog=="RobloxRigBridgeExact.obj" and #selected[1]:GetChildren()==2)
 for _,item in selected[1]:GetChildren() do assert(item.CFrame.Position.X<30,"Lost the sent rest position") end
+click("Завершить OBJ")
+selection:Set({})
+click("EN")
+dialog=nil
+click("Exact OBJ")
+assert(dialog=="RobloxRigBridgeExact.obj" and #selected[1]:GetChildren()==2)
+click("Finish OBJ")
+assert(#selected==0)
+selection:Set({floor})
+dialog=nil
+click("Exact OBJ")
+assert(not dialog and selected[1]==floor,"Explicit selection must not export a stale rig")
+world.services.ChangeHistoryService.TryBeginRecording=oldUndo
+selection:Set({rig})
+shortcuts.RRB_ExactOBJ.Click:Fire()
+assert(dialog=="RobloxRigBridgeExact.obj" and selected[1].Name=="RRB_OBJ_Preview")
 widget.Enabled=false; enabled:Fire()
 assert(selected[1]==rig and not world.workspace:FindFirstChild("RRB_OBJ_Preview"))
 shortcuts.RRB_ExactOBJ.Click:Fire()

@@ -15,6 +15,8 @@ from .matrix_codec import (
     matrix_to_cframe,
     roblox_to_blender_matrix,
 )
+from .cinematic_protocol import sample_frames
+from .cinematic_sampling import MAX_SCENE_SAMPLES, TrackWriter
 from .protocol import PROTOCOL_VERSION, validate_camera_animation_payload
 from .rig_import import decode_metadata
 
@@ -173,13 +175,13 @@ def export_camera_animation(
     frame_end = int(scene.frame_end)
     if frame_end < frame_start:
         raise ValueError("Scene frame range is invalid")
-    frames = list(range(frame_start, frame_end + 1, int(sample_step)))
-    if not frames or frames[-1] != frame_end:
-        frames.append(frame_end)
+    frames = sample_frames(frame_start, frame_end, int(sample_step), max_samples=MAX_SCENE_SAMPLES)
 
     fps = float(scene.render.fps) / float(scene.render.fps_base)
     previous_frame = scene.frame_current
+    previous_subframe = scene.frame_subframe
     keyframes: list[dict[str, Any]] = []
+    writer = TrackWriter(keyframes)
     try:
         for frame in frames:
             scene.frame_set(frame)
@@ -203,7 +205,7 @@ def export_camera_animation(
                 1.0,
                 min(120.0, math.degrees(float(camera_object.data.angle_y))),
             )
-            keyframes.append(
+            writer.append(
                 {
                     "time": round((frame - frame_start) / fps, 9),
                     "frame": frame,
@@ -212,7 +214,7 @@ def export_camera_animation(
                 }
             )
     finally:
-        scene.frame_set(previous_frame)
+        scene.frame_set(previous_frame, subframe=previous_subframe)
 
     action = (
         camera_object.animation_data.action

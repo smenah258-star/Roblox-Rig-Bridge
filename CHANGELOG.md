@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0 · Performance & Optimization
+
+- Keep both ends of identical holds while sampling cutscenes. Preserve the shared grid at sparse camera cuts, attachment changes and scale keys. Moving samples retain their precision.
+- Blender can evaluate up to 36,001 scene samples if each resulting track fits 10,000 keys and the package fits 30 MiB. These limits still apply to dense motion.
+- Reuse bind matrices during export and share the sampled tracks between the client animation and camera passes.
+- Keep shared skeletons connected across MeshParts in edit previews, standalone clips and client playback. Update the in-game scripts for a saved cutscene with **Set up in-game trigger**.
+- Give **Exact OBJ** its own single-rig button and reuse the sent rest pose. Standalone rigs and cameras now compact identical holds. Imported rigs can use animated external controls or NLA without a local Action.
+- Reduce scene updates during free camera navigation. Keep equivalent Euler and quaternion rotations continuous when recording a new pose. Standalone camera export restores the original subframe.
+- В Blender сокращены повторы внутри пауз. Сохранены границы движения, переключения камеры, привязки и события. Если после сокращения каждая дорожка укладывается в 10 000 ключей, доступен расчёт до 36 001 отсчёта на сцену. Лимит пакета остаётся 30 МиБ.
+- Проигрыватель использует один расчёт дорожек для персонажей и камеры. [Измерения и ограничения](PERFORMANCE.ru.md).
+- Общий скелет нескольких MeshPart остаётся связанным в предпросмотре и игре. Для сохранённой кат-сцены обновите игровые скрипты кнопкой **Настроить запуск в игре**.
+- В режиме одного рига у **Точного OBJ** появилась отдельная кнопка. Сохраняется поза на момент отправки. Можно экспортировать движение с внешнего контроллера или из NLA без активного Action на риге. При экспорте рига и камеры убираются повторы внутри пауз.
+- Сокращено число пересчётов при управлении свободной камерой. При записи новой позы учитываются эквивалентные углы и знаки кватернионов. Экспорт отдельной камеры восстанавливает исходный подкадр.
+
 ## 1.2.0 · Timeline Events
 
 ### Added

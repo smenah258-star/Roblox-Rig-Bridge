@@ -11,6 +11,7 @@ from mathutils import Matrix, Vector
 
 from .animation_export import TARGET_PART_PROPERTY, _components
 from .cinematic_protocol import local_cframe, placed_cframe, sample_frames
+from .cinematic_sampling import TrackWriter
 from .matrix_codec import roblox_to_blender_matrix
 from .player_placeholder import player_placeholder_payload
 from .rig_import import decode_metadata
@@ -476,7 +477,7 @@ def source_parts_at_frame(actor, rig, scale):
     return result
 
 
-def export_action(actor, rig, *, sample_step, loop, priority, frame_range, scale=None):
+def export_action(actor, rig, *, sample_step, loop, priority, frame_range, scale=None, cinematic_frames=None):
     scene = bpy.context.scene
     fps = scene.render.fps / scene.render.fps_base
     start, end = frame_range
@@ -484,17 +485,20 @@ def export_action(actor, rig, *, sample_step, loop, priority, frame_range, scale
     result = {"protocol_version": 1, "kind": "animation", "correlation_id": str(uuid.uuid4()),
               "rig_id": rig["rig_id"], "name": actor.name, "root_part_id": rig["root_part_id"],
               "fps": fps, "loop": loop, "priority": priority, "keyframes": []}
+    writer = TrackWriter(result["keyframes"]) if cinematic_frames is not None else result["keyframes"]
+    frames = cinematic_frames if cinematic_frames is not None else sample_frames(start, end, sample_step)
+    joints = [(motor, Matrix(roblox_to_blender_matrix(motor["c0"], scale)).inverted(),
+               Matrix(roblox_to_blender_matrix(motor["c1"], scale))) for motor in rig["motors"]]
     previous = scene.frame_current, scene.frame_subframe
     try:
-        for frame in sample_frames(start, end, sample_step):
+        for frame in frames:
             scene.frame_set(frame)
             parts = source_parts_at_frame(actor, rig, scale)
             poses = []
-            for motor in rig["motors"]:
-                c0, c1 = (Matrix(roblox_to_blender_matrix(motor[k], scale)) for k in ("c0", "c1"))
-                transform = c0.inverted() @ parts[motor["part0_id"]].inverted() @ parts[motor["part1_id"]] @ c1
+            for motor, c0_inverse, c1 in joints:
+                transform = c0_inverse @ parts[motor["part0_id"]].inverted() @ parts[motor["part1_id"]] @ c1
                 poses.append({"part_id": motor["part1_id"], "transform": _components(transform, scale)})
-            result["keyframes"].append({"frame": frame, "time": round((frame-start)/fps, 9), "poses": poses})
+            writer.append({"frame": frame, "time": round((frame-start)/fps, 9), "poses": poses})
     finally:
         scene.frame_set(previous[0], subframe=previous[1])
     return result

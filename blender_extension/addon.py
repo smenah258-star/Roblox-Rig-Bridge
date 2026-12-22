@@ -79,6 +79,21 @@ def _selected_armature(context: bpy.types.Context) -> bpy.types.Object | None:
     return next(iter(rigs)) if len(rigs) == 1 else None
 
 
+def _reference_rig(context: bpy.types.Context) -> bpy.types.Object | None:
+    rig = _selected_armature(context)
+    if rig and rig.get("rrb_rig_id"):
+        return rig
+    # The camera can be active after a switch from posing to framing.
+    # Never guess between several imports.
+    match = None
+    for obj in context.scene.objects:
+        if obj.type == "ARMATURE" and obj.get("rrb_rig_id"):
+            if match is not None:
+                return None
+            match = obj
+    return match
+
+
 def _material_preview(context: bpy.types.Context, *, only_solid: bool = False) -> int:
     if context.screen is None:
         return 0
@@ -454,13 +469,12 @@ class RRB_OT_AttachStudioOBJ(bpy.types.Operator, ImportHelper):
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        rig = _selected_armature(context)
-        return bool(rig and rig.get("rrb_rig_id"))
+        return _reference_rig(context) is not None
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         try:
             count = replace_proxies_from_studio_obj(
-                _selected_armature(context),
+                _reference_rig(context),
                 self.filepath,
                 log=_log,
             )
@@ -566,27 +580,10 @@ class RRB_OT_PrepareCamera(bpy.types.Operator):
         settings = context.scene.rrb_settings
         reference = None
         if settings.camera_mode != "WORLD":
-            active = context.active_object
-            if (
-                active is not None
-                and active.type == "ARMATURE"
-                and active.get("rrb_rig_id")
-            ):
-                reference = active
-            else:
-                imported = [
-                    obj
-                    for obj in context.scene.objects
-                    if obj.type == "ARMATURE" and obj.get("rrb_rig_id")
-                ]
-                if len(imported) == 1:
-                    reference = imported[0]
-                else:
-                    self.report(
-                        {"ERROR"},
-                        tr("Сначала выберите опорный Roblox-риг"),
-                    )
-                    return {"CANCELLED"}
+            reference = _reference_rig(context)
+            if reference is None:
+                self.report({"ERROR"}, tr("Сначала выберите опорный Roblox-риг"))
+                return {"CANCELLED"}
         try:
             payload = export_camera_animation(
                 context.scene.camera,

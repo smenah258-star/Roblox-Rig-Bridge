@@ -39,7 +39,7 @@ def validate_bones(actor, metadata, frame, result, *, rigid_prop=False, warnings
             warnings.setdefault((actor.name, name), tr('{}: передано движение части без масштаба / скоса. Размеры и форма в Roblox берутся из исходной модели Studio.', label))
 
 
-def export_action(actor, metadata, *, sample_step, loop, priority, frame_range, warnings):
+def export_action(actor, metadata, *, sample_step, loop, priority, frame_range, warnings, cinematic_frames=None):
     """Sample part centers first, then reconstruct Motor6D.Transform.
 
     Dropping scale on the joint before applying C1 moves the part center.
@@ -57,9 +57,12 @@ def export_action(actor, metadata, *, sample_step, loop, priority, frame_range, 
               "priority": priority, "keyframes": []}
     joints = [(motor, Matrix(roblox_to_blender_matrix(motor["c0"], scale)).inverted(),
                Matrix(roblox_to_blender_matrix(motor["c1"], scale))) for motor in metadata["motors"]]
+    from .cinematic_sampling import TrackWriter
+    writer = TrackWriter(result["keyframes"]) if cinematic_frames is not None else result["keyframes"]
+    frames = cinematic_frames if cinematic_frames is not None else sample_frames(start, end, sample_step)
     previous = scene.frame_current, scene.frame_subframe
     try:
-        for frame in sample_frames(start, end, sample_step):
+        for frame in frames:
             scene.frame_set(frame)
             evaluated = actor.evaluated_get(bpy.context.evaluated_depsgraph_get())
             checks = ValidationResult()
@@ -70,9 +73,11 @@ def export_action(actor, metadata, *, sample_step, loop, priority, frame_range, 
             poses = []
             for motor, c0_inverse, c1 in joints:
                 transform = c0_inverse @ parts[motor["part0_id"]].inverted() @ parts[motor["part1_id"]] @ c1
-                poses.append({"part_id": motor["part1_id"], "transform": _components(transform, scale),
-                              "easing_style": "Linear", "easing_direction": "InOut"})
-            result["keyframes"].append({"frame": frame, "time": round((frame-start)/fps, 9), "poses": poses})
+                pose = {"part_id": motor["part1_id"], "transform": _components(transform, scale)}
+                if cinematic_frames is None:
+                    pose.update(easing_style="Linear", easing_direction="InOut")
+                poses.append(pose)
+            writer.append({"frame": frame, "time": round((frame-start)/fps, 9), "poses": poses})
     finally:
         scene.frame_set(previous[0], subframe=previous[1])
     return result

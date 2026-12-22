@@ -1,23 +1,33 @@
-# Roblox Rig Bridge 1.2.0 · Timeline Events
+# Roblox Rig Bridge 1.3.0 · Performance & Optimization
 
-Place a marker at the frame where a character pulls a lever. Bind it to a server function that opens a door. If the timing changes, move the marker and send the animation again. The same handler now runs at the new frame.
+Rig Bridge now keeps the first and last keys of an unchanged pose. A character can stay still while another moves, and the static track takes up less space. The same optimization applies to standalone rigs and cameras.
 
-- **Timeline events** run once per server marker per playback. Local cues can target animation viewers or players using the shot camera. Stopping the scene cancels pending events.
-- **Studio preview** lets you jump to a marker without running game code. Playback keeps the hold after the last animation key.
-- **Scene management** supports updates, renaming, duplication and deletion with confirmation. Updates preserve the scene ID, settings, trigger code and `Play` RemoteEvent. This release fixes a `Play` conflict on repeated updates of 1.1.0 scenes.
+In our reference cutscene, the animation package shrank from **841,335 to 472,348 bytes (43.9%)**. With 16 rigs in continuous motion, the reduction was **13.9%**. Results depend on the scene.
 
-Install both assets below. Use `RobloxRigBridge-1.2.0.rbxmx` in Studio and `roblox_rig_bridge-1.2.0.zip` in Blender. Existing scenes without events still work. To add or retime events, choose **Send animation to Studio** in Blender, then **Update scene** in Studio.
+- **Longer timelines.** Blender can evaluate up to 36,001 samples. Each track must still fit 10,000 keys after removing duplicates, and the package must fit 30 MiB. We tested a three-minute scene at 60 FPS with a long hold.
+- **Camera.** Free navigation in Blender needs fewer scene updates. Recording a pose handles equivalent rotations to avoid unintended spins. Existing keys stay unchanged.
+- **Rig transfer.** The Studio panel has a dedicated **Exact OBJ** button. An imported output rig can use animated external controls or NLA without its own active Action.
+- **Playback.** MeshParts sharing a skeleton stay connected in previews and client playback. Camera and animation now reuse the same sampled frame.
 
-[Installation](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.2.0/README.md) · [API and examples](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.2.0/TIMELINE.md) · [Changelog](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.2.0/CHANGELOG.md)
+### Upgrade
+
+Install both `RobloxRigBridge-1.3.0.rbxmx` and `roblox_rig_bridge-1.3.0.zip`. In Studio, select a saved cutscene and choose **Set up in-game trigger** to refresh the generated gameplay scripts. To shrink its saved animation data, send the animation again from Blender and choose **Update scene** in Studio.
+
+[Installation](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/README.md#install-130) · [API and examples](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/TIMELINE.md) · [Changelog](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/CHANGELOG.md)
 
 ## Русский
 
-Поставьте маркер на кадре, где персонаж тянет рычаг, и привяжите к нему серверную функцию открытия двери. Если момент изменится, передвиньте маркер и отправьте анимацию заново. Та же функция сработает на новом кадре.
+Если поза не меняется, Rig Bridge оставляет ключи в начале и конце паузы. Пока один персонаж движется, дорожка неподвижного персонажа занимает меньше места. Оптимизация также работает для отдельного рига и камеры.
 
-- Каждый **серверный маркер** срабатывает один раз за показ. Локальные эффекты можно включать у зрителей анимации или у игроков с активной камерой сцены. Остановка отменяет оставшиеся события.
-- В **предпросмотре Studio** можно перейти к кадру маркера без запуска игрового кода. Пауза после последнего ключа сохраняется.
-- Сцены можно переименовывать, дублировать и удалять с подтверждением. **Обновление сцены** сохраняет ID, настройки, код запуска и RemoteEvent `Play`. Исправлен конфликт с `Play` при повторном обновлении сцен из 1.1.0.
+В контрольной кат-сцене размер пакета анимации сократился **с 841 335 до 472 348 байт (на 43,9%)**. В сцене с 16 непрерывно движущимися ригами экономия составила **13,9%**.
 
-Установите оба компонента из файлов ниже. Для Studio нужен `RobloxRigBridge-1.2.0.rbxmx`, для Blender — `roblox_rig_bridge-1.2.0.zip`. Старые сцены без событий продолжают работать. После добавления или переноса маркера нажмите **Отправить анимацию в Studio** в Blender, затем **Обновить сцену** в Studio.
+- **Длинные сцены.** Blender может рассчитать до 36 001 отсчёта. После удаления повторов на каждой дорожке должно остаться до 10 000 ключей, размер пакета ограничен 30 МиБ. Проверили трёхминутную сцену с длинной паузой при 60 FPS.
+- **Камера.** Свободная навигация в Blender требует меньше пересчётов сцены. При записи новой позы учитываются эквивалентные углы поворота, чтобы избежать лишних оборотов. Уже поставленные ключи сохраняются.
+- **Перенос ригов.** В Studio появилась отдельная кнопка **Точный OBJ**. Импортированный риг можно экспортировать с анимацией от внешнего контроллера или из NLA без собственного активного Action.
+- **Воспроизведение.** Несколько MeshPart с общим скелетом сохраняют связь в предпросмотре и в игре. Камера и анимация используют общий расчёт кадра.
 
-[Установка](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.2.0/README.ru.md) · [API и примеры](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.2.0/TIMELINE.ru.md) · [Список изменений](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.2.0/CHANGELOG.md)
+### Как обновить
+
+Установите оба файла из релиза. Чтобы обновить игровые скрипты для сохранённой кат-сцены, выберите её в Studio и нажмите **Настроить запуск в игре**. Если хотите уменьшить объём сохранённых данных, заново отправьте анимацию из Blender и нажмите **Обновить сцену** в Studio.
+
+[Установка](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/README.ru.md#установка-130) · [API и примеры](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/TIMELINE.ru.md) · [Замеры и ограничения](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/PERFORMANCE.ru.md)

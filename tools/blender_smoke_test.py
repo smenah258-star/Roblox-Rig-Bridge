@@ -17,6 +17,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "tests"))
 from sample_payloads import valid_rig  # noqa: E402
 import blender_extension  # noqa: E402
 from blender_extension import addon  # noqa: E402
+from blender_extension.animation_export import export_active_action  # noqa: E402
 from blender_extension.camera_export import export_camera_animation  # noqa: E402
 from blender_extension.ik_setup import setup_automatic_ik  # noqa: E402
 from blender_extension.rig_import import import_rig  # noqa: E402
@@ -220,6 +221,16 @@ try:
     camera = bpy.data.objects.new("RuntimeSmokeCamera", camera_data)
     bpy.context.scene.collection.objects.link(camera)
     bpy.context.scene.camera = camera
+    from blender_extension.addon import _reference_rig, RRB_OT_AttachStudioOBJ
+    bpy.context.view_layer.objects.active = camera
+    assert _reference_rig(bpy.context) == armature and RRB_OT_AttachStudioOBJ.poll(bpy.context)
+    second = armature.copy()
+    bpy.context.scene.collection.objects.link(second)
+    assert _reference_rig(bpy.context) is None
+    bpy.context.view_layer.objects.active = head
+    assert _reference_rig(bpy.context) == armature
+    bpy.data.objects.remove(second, do_unlink=True)
+    bpy.context.view_layer.objects.active = armature
     bpy.context.scene.frame_start = 1
     bpy.context.scene.frame_end = 2
     camera.matrix_world = Matrix(ROBLOX_TO_BLENDER_BASIS)
@@ -279,6 +290,46 @@ try:
             expected_camera_rotation,
         )
     )
+
+    # The output rig may have no Action when all keys are on external controls.
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 90
+    scene.frame_set(2, subframe=.25)
+    hold = export_camera_animation(camera, mode="WORLD", armature_object=None, stud_scale=1.0)
+    external = bpy.data.objects.new("LookControl", None)
+    scene.collection.objects.link(external)
+    control_link = armature.pose.bones["Head"].constraints.new("COPY_ROTATION")
+    control_link.target = external
+    control_link.owner_space = control_link.target_space = "WORLD"
+    for frame, angle in ((12, 0), (18, .48)):
+        external.rotation_euler.z = angle
+        external.keyframe_insert("rotation_euler", frame=frame)
+    animation = export_active_action(armature)
+    assert [k["frame"] for k in hold["keyframes"]] == [1, 90]
+    assert scene.frame_current == 2 and scene.frame_subframe == .25
+    assert [k["frame"] for k in animation["keyframes"]] == [1, *range(12, 19), 90]
+    assert animation["keyframes"][-1]["time"] == hold["keyframes"][-1]["time"]
+    head_keys = [next(p["transform"] for p in k["poses"] if p["part_id"] == "head")
+                 for k in animation["keyframes"]]
+    assert head_keys[0] == head_keys[1] and head_keys[-1] == head_keys[-2]
+    assert max(abs(a-b) for a,b in zip(head_keys[0], head_keys[-1])) > .4
+    control_animation = external.animation_data
+    action = control_animation.action
+    control_animation.action = None
+    track = control_animation.nla_tracks.new()
+    strip = track.strips.new("NLA Look", 12, action)
+    strip.extrapolation = "HOLD"
+    assert export_active_action(armature)["keyframes"] == animation["keyframes"]
+    track.mute = True
+    try:
+        export_active_action(armature)
+    except ValueError as exc:
+        assert "no active Action" in str(exc)
+    else:
+        raise AssertionError("A muted control track was mistaken for a live animation")
+    armature.pose.bones["Head"].constraints.remove(control_link)
+    bpy.data.objects.remove(external, do_unlink=True)
+    scene.frame_end = 2
 
     # Exercise the normal export operator on a rig without Roblox metadata.
     del armature["rrb_metadata_zlib_b64"]

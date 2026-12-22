@@ -1,4 +1,4 @@
-# Rig Bridge 1.2.0 · События и библиотека сцен
+# Rig Bridge 1.3.0 · События и библиотека сцен
 
 [English](TIMELINE.md) · [Установка](README.ru.md)
 

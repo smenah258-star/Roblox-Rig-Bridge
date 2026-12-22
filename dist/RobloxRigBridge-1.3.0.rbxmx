@@ -4,7 +4,7 @@
 	<Item class="Script" referent="RBX_ROBLOX_RIG_BRIDGE">
 		<Properties>
 			<ProtectedString name="Source"><![CDATA[--!strict
--- Roblox Rig Bridge 1.2.0
+-- Roblox Rig Bridge 1.3.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -1171,6 +1171,7 @@ end
 -- OBJ vertices must use the same rest frames as the last accepted packet,
 -- even when a user moves the source model before opening the file picker.
 local rigOBJFrames = setmetatable({}, {__mode = "k"}) :: {[Instance]: {[string]: CFrame}}
+local lastSentRig: Instance? = nil
 local function sendSelectedRig()
 	local correlationId = HttpService:GenerateGUID(false)
 	log("INFO", t("Проверка выбранного рига", "Checking the selected rig"), correlationId)
@@ -1219,6 +1220,7 @@ local function sendSelectedRig()
 		if part.class_name ~= "Bone" then frames[part.id] = CFrame.new(table.unpack(part.cframe)) end
 	end
 	rigOBJFrames[model] = frames
+	lastSentRig = model
 	log("INFO", t("Риг получен в Blender", "Blender received the rig") .. "\n" .. summary, response.correlation_id or correlationId)
 end
 
@@ -1628,18 +1630,39 @@ local function startOBJ(entries: {any}, filename: string)
 end
 
 local function exportExactOBJ()
-	local model = selectedModel()
+	-- Switching to Blender or closing the picker can leave Studio with no
+	-- selection. An explicit selection always takes precedence.
+	local previous = lastSentRig
+	local model = if #Selection:Get() == 0 and previous and previous:IsDescendantOf(workspace)
+		then previous else selectedModel()
 	local graph = inspectRig(model)
 	local frames = rigOBJFrames[model]
-	local recording = beginRecording(t("Назначить идентификаторы OBJ", "Assign OBJ IDs"))
-	local ok, ids = pcall(ensureUniqueAttributeIds, graph.parts, ATTR_PART_ID)
-	finishRecording(recording, ok)
-	if not ok then error(ids, 0) end
+	local ids = {}
+	if frames then
+		-- Sending the rig already assigned IDs. Do not start an unnecessary
+		-- undo recording, or silently pair changed geometry with an old rig.
+		local seen = {}
+		local changed = t("Состав рига изменился. Отправьте риг в Blender заново.",
+			"The rig has changed. Send the rig to Blender again.")
+		for _, part in graph.parts do
+			local id = part:GetAttribute(ATTR_PART_ID)
+			assert(typeof(id) == "string" and frames[id] and not seen[id], changed)
+			ids[part], seen[id] = id, true
+		end
+		for id in frames do assert(seen[id], changed) end
+	else
+		local recording = beginRecording(t("Назначить идентификаторы OBJ", "Assign OBJ IDs"))
+		local ok, result = pcall(ensureUniqueAttributeIds, graph.parts, ATTR_PART_ID)
+		finishRecording(recording, ok)
+		if not ok then error(result, 0) end
+		ids = result
+	end
 	local entries = {}
 	for _, part in graph.parts do
 		local id = ids[part]
 		table.insert(entries, {source = part, id = id, frame = if frames then frames[id] else part.CFrame})
 	end
+	log("INFO", t("Экспорт OBJ для рига · ", "Exporting rig OBJ · ") .. model.Name)
 	startOBJ(entries, "RobloxRigBridgeExact.obj")
 end
 
@@ -1841,7 +1864,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.2.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.3.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd
@@ -1886,20 +1909,22 @@ actionGrid.Parent = actionsCard
 local actionButtons = {
 	makeButton(actionGrid, "Отправить риг в Blender  →", "Send rig to Blender  →", COLORS.accent),
 	makeButton(actionGrid, "Забрать анимацию", "Import animation"),
-	makeButton(actionGrid, "Точный OBJ", "Exact OBJ"),
 	makeButton(actionGrid, "Забрать камеру", "Import camera"),
 	makeButton(actionGrid, "Проверить риг", "Check rig"),
 	makeButton(actionGrid, "Проверить связь", "Check connection"),
 }
 actionButtons[1].Size = UDim2.new(1, 0, 0, 38)
-for index, slot in {2, 4, 3, 5} do
-	local right = index % 2 == 0
+for slot = 2, 4 do
+	local right = slot == 3
 	local button = actionButtons[slot]
-	button.Size = UDim2.new(0.5, -3, 0, 34)
-	button.Position = UDim2.new(if right then 0.5 else 0, if right then 3 else 0, 0, if index <= 2 then 45 else 86)
+	button.Size = if slot == 4 then UDim2.new(1, 0, 0, 34) else UDim2.new(0.5, -3, 0, 34)
+	button.Position = UDim2.new(if right then 0.5 else 0, if right then 3 else 0, 0, if slot == 4 then 86 else 45)
 end
+local rigOBJButton = makeButton(actionsCard, "Точный OBJ", "Exact OBJ", COLORS.selected)
+rigOBJButton.Name, rigOBJButton.LayoutOrder = "RigExactOBJ", 2
+rigOBJButton.TextColor3, rigOBJButton.Active, rigOBJButton.Interactable = COLORS.accentText, true, true
 local operationStatus = makeLabel(actionsCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
-operationStatus.LayoutOrder, operationStatus.Visible = 2, false
+operationStatus.LayoutOrder, operationStatus.Visible = 3, false
 
 
 local statisticsCard = makeCard(scroll, "Состав рига", 40, "Rig details")
@@ -2116,10 +2141,10 @@ if previewModule and controlsModule then
 end
 
 local logCard = makeCard(scroll, "Связь и журнал", 60, "Connection and activity")
-actionButtons[6].Parent = logCard
-actionButtons[6].Size = UDim2.new(1, 0, 0, 32)
-actionButtons[6].Position = UDim2.fromOffset(0, 0)
-actionButtons[6].LayoutOrder = 5
+actionButtons[5].Parent = logCard
+actionButtons[5].Size = UDim2.new(1, 0, 0, 32)
+actionButtons[5].Position = UDim2.fromOffset(0, 0)
+actionButtons[5].LayoutOrder = 5
 local logSummary = makeLabel(logCard, "", Enum.Font.BuilderSans, 13, COLORS.muted, nil, true)
 logSummary.LayoutOrder = 1
 local selectError = makeButton(logCard, "Выделить ошибку для копирования", "Select error to copy")
@@ -2360,12 +2385,12 @@ local function runOperation(ru: string, en: string, callback: () -> ())
 		return
 	end
 	busy = true
-	destroyPreview()
-	if rigTransport then rigTransport.Reset() end
-	for _, button in actionButtons do button.Active = false end
-	local ok, result = xpcall(callback, debug.traceback)
+	local ok, result = xpcall(function()
+		destroyPreview()
+		if rigTransport then rigTransport.Reset() end
+		callback()
+	end, debug.traceback)
 	busy = false
-	for _, button in actionButtons do button.Active = true end
 	if not ok then log("ERROR", t(ru, en) .. " · " .. tostring(result)) end
 	refreshPanel()
 end
@@ -2391,6 +2416,7 @@ refreshToolbar = function()
 	panelButton = toolbarAction("RRB_Panel", "Rig Bridge", t("Открыть панель Rig Bridge", "Open the Rig Bridge panel"))
 	local sendButton = toolbarAction("RRB_SendRig", t("Отправить риг", "Send Rig"), t("Отправить выбранный риг в Blender", "Send the selected rig to Blender"))
 	local exactObjButton = toolbarAction("RRB_ExactOBJ", t("Точный OBJ", "Exact OBJ"), t("Экспортировать точную геометрию через OBJ", "Export exact geometry as OBJ"))
+	exactObjButton.Enabled = true
 	local pullButton = toolbarAction("RRB_PullAnimation", t("Забрать анимацию", "Import Animation"), t("Импортировать анимацию из Blender", "Import animation from Blender"))
 	local cameraButton = toolbarAction("RRB_PullCamera", t("Забрать камеру", "Import Camera"), t("Импортировать камеру из Blender", "Import camera motion from Blender"))
 	local pingButton = toolbarAction("RRB_Ping", t("Проверить связь", "Check Connection"), t("Проверить связь с Blender", "Check the local Blender connection"))
@@ -2403,7 +2429,10 @@ refreshToolbar = function()
 	panelButton:SetActive(widget.Enabled)
 end
 refreshToolbar()
-for index, callback in {send, pull, exact, camera, refreshPanel, ping} do
+rigOBJButton.Activated:Connect(function()
+	runOperation("Точный OBJ", "Exact OBJ", exportExactOBJ)
+end)
+for index, callback in {send, pull, camera, refreshPanel, ping} do
 	actionButtons[index].Activated:Connect(callback)
 end
 
@@ -5590,7 +5619,7 @@ return function(deps: any): any
 			local objects = model:GetDescendants()
 			if model:IsA("BasePart") then table.insert(objects, model) end
 			for _, object in objects do
-				if object:IsA("LuaSourceContainer") or object:IsA("Animator") or object:IsA("AnimationController")
+				if object:IsA("LuaSourceContainer") or object:IsA("Animator")
 					or object:IsA("ProximityPrompt") or object:IsA("ClickDetector") then object:Destroy()
 				elseif object:IsA("BasePart") then
 					object.Anchored, object.CanCollide, object.CanTouch, object.CanQuery = true, false, false, false
@@ -5614,12 +5643,14 @@ return function(deps: any): any
 				sanitize(clone)
 				clone.Parent = self.folder
 				local skeleton = deps.bindRig(clone, actor, t)
+				skeleton:PrepareVisual()
 				local root = skeleton.root
 				local rest = {}
 				for _, part in skeleton.parts do
 					if not skeleton.reached[part] then rest[part] = root.CFrame:ToObjectSpace(part.CFrame) end
 				end
-				table.insert(self.actors, {data=actor, root=root, edges=skeleton.edges, rest=rest, delta=Runtime.PlayerDelta(data,actor.id)})
+				skeleton.data, skeleton.rest, skeleton.delta = actor, rest, Runtime.PlayerDelta(data,actor.id)
+				table.insert(self.actors, skeleton)
 				if source then sources[source] = true end
 			end
 			for _, prop in data.animated_props do
@@ -5664,12 +5695,7 @@ return function(deps: any): any
 			local samples = Runtime.Sample(data, time)
 			for _, actor in self.actors do
 				local poses = Runtime.SamplePoses(actor.data.animation, time)
-				actor.root.CFrame = anchor*actor.delta*samples.actors[actor.data.id].cframe
-				for _, edge in actor.edges do
-					local pose = poses[edge.id] or CFrame.identity
-					if edge.bone then edge.b.Transform = pose
-					else edge.b.CFrame = edge.a.CFrame*edge.c0*pose*edge.c1 end
-				end
+				actor:Apply(anchor*actor.delta*samples.actors[actor.data.id].cframe, poses)
 				for part, offset in actor.rest do part.CFrame = actor.root.CFrame*offset end
 			end
 			for _, prop in self.props do
@@ -6216,6 +6242,62 @@ local function partsOf(object: any): any
 	return parts
 end
 
+-- Only called on disposable visual copies, after the ordinary joint solver
+-- has been disabled. The server uses BindRig for read-only validation too.
+local function prepareVisual(rig: any)
+	local hosts, roots = {}, {}
+	for _, edge in rig.edges do
+		if edge.bone and edge.a:IsA("BasePart") then
+			hosts[edge.a] = true
+			table.insert(roots, edge)
+		end
+	end
+	if #roots == 0 then return end
+
+	-- Some importers put the whole Bone tree under an invisible Part and
+	-- attach separate skinned MeshParts by Motor6D. Anchoring every mesh
+	-- splits the assembly. Keep these links live, driven by C0 on the clone.
+	local sections = 0
+	for _, edge in rig.edges do
+		if not edge.bone and hosts[edge.a] and not hosts[edge.b] and edge.b:IsA("MeshPart")
+			and edge.b:GetAttribute("RRB_UseSkin") ~= false then
+			edge.shared = true
+			edge.motor.Transform = CFrame.identity
+			edge.b.Anchored = false
+			edge.motor.Enabled = true
+			sections += 1
+		end
+	end
+	-- When every section shares one skeleton, factor the common root motion
+	-- into the invisible carrier. This keeps large displacements inside the
+	-- moving mesh bounds. The root Bone must not apply that motion twice.
+	if sections > 0 and sections == #rig.parts - 1 and #roots == 1 and roots[1].a == rig.root
+		and not rig.root:IsA("MeshPart") and rig.root.Transparency == 1 and roots[1].id then
+		rig.carrierBone = roots[1]
+	end
+end
+
+local function applyRig(rig: any, frame: CFrame, poses: any)
+	local carrier = rig.carrierBone
+	if carrier then
+		frame = frame * carrier.c0 * (poses[carrier.id] or CFrame.identity) * carrier.c1
+	end
+	rig.root.CFrame = frame
+	for _, edge in rig.edges do
+		local pose = poses[edge.id] or CFrame.identity
+		if edge.shared then
+			-- Motor6D.Transform is deferred by the engine. C0 updates the
+			-- connected section in both edit mode and client playback.
+			edge.motor.C0 = edge.c0 * pose
+		elseif edge.bone then
+			edge.motor.Transform = if edge == carrier then CFrame.identity else pose
+		else
+			edge.motor.Transform = pose
+			edge.b.CFrame = edge.a.CFrame * edge.c0 * pose * edge.c1
+		end
+	end
+end
+
 function Playback.BindRig(model: any, actor: any, translate: any?): any
 	local t = translate or bridgeText
 	local function problem(ru, en)
@@ -6299,7 +6381,9 @@ function Playback.BindRig(model: any, actor: any, translate: any?): any
 				table.insert(childrenById[parentId], id)
 			end
 			if motor:IsA("Bone") then
-				table.insert(edges, {a=parent, b=child, motor=motor, bone=true, id=id})
+				local rest = if parent:IsA("BasePart") then Playback.BoneLink(motor, model).C0 else nil
+				table.insert(edges, {a=parent, b=child, motor=motor, bone=true, id=id,
+					c0=rest, c1=if rest then rest:Inverse() else nil})
 			else
 				table.insert(edges, {a=parent, b=child, motor=motor, c0=motor.C0, c1=motor.C1:Inverse(), id=id})
 			end
@@ -6316,7 +6400,8 @@ function Playback.BindRig(model: any, actor: any, translate: any?): any
 			assert(byId[pose.part_id] and motors[byId[pose.part_id]], problem("поза не соответствует скелету", "a pose does not match the skeleton"))
 		end
 	end
-	return {parts=parts, root=root, edges=edges, reached=reached, partsById=byId, childrenByPartId=childrenById}
+	return {parts=parts, root=root, edges=edges, reached=reached, partsById=byId, childrenByPartId=childrenById,
+		PrepareVisual=prepareVisual, Apply=applyRig}
 end
 
 function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): any
@@ -6365,7 +6450,8 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		if actor.role == "PLAYER_PLACEHOLDER" and data.player_start and data.player_start.actor_id == actor.id then
 			delta=runtime.PlayerDelta(data,actor.id)
 		end
-		return {data=actor,model=model,parts=all,root=root,edges=ordered,extra=extra,delta=delta,joints=controlledJoints}
+		return {data=actor,model=model,parts=all,root=root,edges=ordered,extra=extra,delta=delta,joints=controlledJoints,
+			PrepareVisual=prepareVisual,Apply=applyRig}
 	end
 	for _, actor in data.actors do table.insert(self.actors,rig(actor,bindings.Actors[actor.id])) end
 	for _, prop in data.animated_props do
@@ -6499,18 +6585,14 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		for _, actor in self.actors do
 			assert(actor.root.Parent, bridgeText("Персонаж удалён во время катсцены", "An actor was removed during playback"))
 			local poses=runtime.SamplePoses(actor.data.animation,time)
-			actor.root.CFrame=self.Anchor*actor.delta*samples.actors[actor.data.id].cframe
-			for _, edge in actor.edges do
-				local pose=poses[edge.id] or CFrame.identity
-				edge.motor.Transform=pose
-				if not edge.bone then edge.b.CFrame=edge.a.CFrame*edge.c0*pose*edge.c1 end
-			end
+			actor:Apply(self.Anchor*actor.delta*samples.actors[actor.data.id].cframe, poses)
 			for _, edge in actor.extra do edge.b.CFrame=edge.a.CFrame*edge.offset end
 		end
 		for _, prop in self.props do
 			local sample=samples.animated_props[prop.data.id]
 			prop.move(self.Anchor*sample.cframe,sample.scale)
 		end
+		return samples
 	end
 	function self.Restore(positions: boolean?)
 		if self.restored then return end
@@ -6755,6 +6837,7 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 			if object:IsA("Weld") or object:IsA("WeldConstraint") or object:IsA("ManualWeld") then object.Enabled=false end
 		end
 		self.poses.Begin()
+		for _, actor in self.poses.actors do actor:PrepareVisual() end
 		self.poses.Apply(0)
 		-- A scheduled shot can prepare its copies without revealing them early.
 		function self.Show()
@@ -6769,7 +6852,7 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 	if not ok then self.Restore(); error(problem,0) end
 	function self.Apply(time: number)
 		assert(not self.restored,bridgeText("Локальная катсцена уже завершена", "Local playback has ended"))
-		self.poses.Apply(time)
+		return self.poses.Apply(time)
 	end
 	function self.StartSounds()
 		if self.soundStarted or self.restored then return end
@@ -8045,7 +8128,9 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 			if elapsed<0 then return end
 			local time=if presentation.Loop then elapsed%data.duration else math.min(elapsed,data.duration)
 			local applied,problem=pcall(function()
-				if state.poses then state.poses.Apply(time) end
+				-- The pose pass already sampled every track, including the camera.
+				-- Camera-only viewers still need a sample of their own.
+				local samples = if state.poses then state.poses.Apply(time) else nil
 				if not state.ready then
 					if state.poses then state.poses.Show() end
 					state.ready=true
@@ -8053,7 +8138,7 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 				end
 				if cameraState==state then
 					setCamera(state,true)
-					if state.camera then runtime.Apply(data,runtime.Sample(data,time),anchor,{Camera=state.camera.object}) end
+					if state.camera then runtime.Apply(data,samples or runtime.Sample(data,time),anchor,{Camera=state.camera.object}) end
 				end
 				if not state.started and state.poses then state.poses.StartSounds() end
 				if state.advance then state.advance(time) end

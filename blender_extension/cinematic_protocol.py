@@ -86,14 +86,15 @@ def apply_player_start(payload: dict[str, Any], *, following_actors=(), followin
                 key["cframe"] = placed_cframe(target, local_cframe(initial, key["cframe"]))
 
 
-def sample_frames(start: int, end: int, step: int = 1) -> list[int]:
+def sample_frames(start: int, end: int, step: int = 1, *, max_samples=MAX_KEYFRAMES) -> list[int]:
     if any(not isinstance(v, int) or isinstance(v, bool) for v in (start, end, step)):
         raise ValueError("Timeline frames and sample step must be integers")
     if end < start or step < 1:
         raise ValueError("Timeline end must follow start; sample step must be positive")
     count = (end - start) // step + 1 + int((end - start) % step != 0)
-    if count > MAX_KEYFRAMES:
-        raise ValueError(f"Timeline exceeds {MAX_KEYFRAMES} samples; shorten it or increase sample step")
+    if count > max_samples:
+        from .ui_language import tr
+        raise ValueError(tr("На таймлайне больше {} отсчётов. Уменьшите диапазон или увеличьте шаг экспорта.", max_samples))
     frames = list(range(start, end + 1, step))
     if frames[-1] != end:
         frames.append(end)

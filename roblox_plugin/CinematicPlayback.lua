@@ -37,6 +37,62 @@ local function partsOf(object: any): any
 	return parts
 end
 
+-- Only called on disposable visual copies, after the ordinary joint solver
+-- has been disabled. The server uses BindRig for read-only validation too.
+local function prepareVisual(rig: any)
+	local hosts, roots = {}, {}
+	for _, edge in rig.edges do
+		if edge.bone and edge.a:IsA("BasePart") then
+			hosts[edge.a] = true
+			table.insert(roots, edge)
+		end
+	end
+	if #roots == 0 then return end
+
+	-- Some importers put the whole Bone tree under an invisible Part and
+	-- attach separate skinned MeshParts by Motor6D. Anchoring every mesh
+	-- splits the assembly. Keep these links live, driven by C0 on the clone.
+	local sections = 0
+	for _, edge in rig.edges do
+		if not edge.bone and hosts[edge.a] and not hosts[edge.b] and edge.b:IsA("MeshPart")
+			and edge.b:GetAttribute("RRB_UseSkin") ~= false then
+			edge.shared = true
+			edge.motor.Transform = CFrame.identity
+			edge.b.Anchored = false
+			edge.motor.Enabled = true
+			sections += 1
+		end
+	end
+	-- When every section shares one skeleton, factor the common root motion
+	-- into the invisible carrier. This keeps large displacements inside the
+	-- moving mesh bounds. The root Bone must not apply that motion twice.
+	if sections > 0 and sections == #rig.parts - 1 and #roots == 1 and roots[1].a == rig.root
+		and not rig.root:IsA("MeshPart") and rig.root.Transparency == 1 and roots[1].id then
+		rig.carrierBone = roots[1]
+	end
+end
+
+local function applyRig(rig: any, frame: CFrame, poses: any)
+	local carrier = rig.carrierBone
+	if carrier then
+		frame = frame * carrier.c0 * (poses[carrier.id] or CFrame.identity) * carrier.c1
+	end
+	rig.root.CFrame = frame
+	for _, edge in rig.edges do
+		local pose = poses[edge.id] or CFrame.identity
+		if edge.shared then
+			-- Motor6D.Transform is deferred by the engine. C0 updates the
+			-- connected section in both edit mode and client playback.
+			edge.motor.C0 = edge.c0 * pose
+		elseif edge.bone then
+			edge.motor.Transform = if edge == carrier then CFrame.identity else pose
+		else
+			edge.motor.Transform = pose
+			edge.b.CFrame = edge.a.CFrame * edge.c0 * pose * edge.c1
+		end
+	end
+end
+
 function Playback.BindRig(model: any, actor: any, translate: any?): any
 	local t = translate or bridgeText
 	local function problem(ru, en)
@@ -120,7 +176,9 @@ function Playback.BindRig(model: any, actor: any, translate: any?): any
 				table.insert(childrenById[parentId], id)
 			end
 			if motor:IsA("Bone") then
-				table.insert(edges, {a=parent, b=child, motor=motor, bone=true, id=id})
+				local rest = if parent:IsA("BasePart") then Playback.BoneLink(motor, model).C0 else nil
+				table.insert(edges, {a=parent, b=child, motor=motor, bone=true, id=id,
+					c0=rest, c1=if rest then rest:Inverse() else nil})
 			else
 				table.insert(edges, {a=parent, b=child, motor=motor, c0=motor.C0, c1=motor.C1:Inverse(), id=id})
 			end
@@ -137,7 +195,8 @@ function Playback.BindRig(model: any, actor: any, translate: any?): any
 			assert(byId[pose.part_id] and motors[byId[pose.part_id]], problem("поза не соответствует скелету", "a pose does not match the skeleton"))
 		end
 	end
-	return {parts=parts, root=root, edges=edges, reached=reached, partsById=byId, childrenByPartId=childrenById}
+	return {parts=parts, root=root, edges=edges, reached=reached, partsById=byId, childrenByPartId=childrenById,
+		PrepareVisual=prepareVisual, Apply=applyRig}
 end
 
 function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): any
@@ -186,7 +245,8 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		if actor.role == "PLAYER_PLACEHOLDER" and data.player_start and data.player_start.actor_id == actor.id then
 			delta=runtime.PlayerDelta(data,actor.id)
 		end
-		return {data=actor,model=model,parts=all,root=root,edges=ordered,extra=extra,delta=delta,joints=controlledJoints}
+		return {data=actor,model=model,parts=all,root=root,edges=ordered,extra=extra,delta=delta,joints=controlledJoints,
+			PrepareVisual=prepareVisual,Apply=applyRig}
 	end
 	for _, actor in data.actors do table.insert(self.actors,rig(actor,bindings.Actors[actor.id])) end
 	for _, prop in data.animated_props do
@@ -320,18 +380,14 @@ function Playback.New(data: any, anchor: CFrame, bindings: any, runtime: any): a
 		for _, actor in self.actors do
 			assert(actor.root.Parent, bridgeText("Персонаж удалён во время катсцены", "An actor was removed during playback"))
 			local poses=runtime.SamplePoses(actor.data.animation,time)
-			actor.root.CFrame=self.Anchor*actor.delta*samples.actors[actor.data.id].cframe
-			for _, edge in actor.edges do
-				local pose=poses[edge.id] or CFrame.identity
-				edge.motor.Transform=pose
-				if not edge.bone then edge.b.CFrame=edge.a.CFrame*edge.c0*pose*edge.c1 end
-			end
+			actor:Apply(self.Anchor*actor.delta*samples.actors[actor.data.id].cframe, poses)
 			for _, edge in actor.extra do edge.b.CFrame=edge.a.CFrame*edge.offset end
 		end
 		for _, prop in self.props do
 			local sample=samples.animated_props[prop.data.id]
 			prop.move(self.Anchor*sample.cframe,sample.scale)
 		end
+		return samples
 	end
 	function self.Restore(positions: boolean?)
 		if self.restored then return end
@@ -576,6 +632,7 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 			if object:IsA("Weld") or object:IsA("WeldConstraint") or object:IsA("ManualWeld") then object.Enabled=false end
 		end
 		self.poses.Begin()
+		for _, actor in self.poses.actors do actor:PrepareVisual() end
 		self.poses.Apply(0)
 		-- A scheduled shot can prepare its copies without revealing them early.
 		function self.Show()
@@ -590,7 +647,7 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 	if not ok then self.Restore(); error(problem,0) end
 	function self.Apply(time: number)
 		assert(not self.restored,bridgeText("Локальная катсцена уже завершена", "Local playback has ended"))
-		self.poses.Apply(time)
+		return self.poses.Apply(time)
 	end
 	function self.StartSounds()
 		if self.soundStarted or self.restored then return end

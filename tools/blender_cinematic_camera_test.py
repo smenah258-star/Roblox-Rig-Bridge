@@ -18,6 +18,7 @@ from blender_extension.cinematic_scene import (
     member_records, missing_camera_ids, remember_member_names, role_objects, validate_blender_scene, _vertical_fov,
 )
 from blender_extension.camera_export import _part_pose_builder
+from blender_extension.cinematic_navigation import LookSession
 from blender_extension.rig_import import import_rig, decode_metadata
 from blender_extension.player_placeholder import player_placeholder_payload
 from blender_extension.matrix_codec import roblox_camera_to_blender_matrix
@@ -38,6 +39,54 @@ def curves(owner):
     action = owner.animation_data.action
     return [curve for layer in action.layers for strip in layer.strips for bag in strip.channelbags
             if bag.slot_handle == owner.animation_data.action_slot.handle for curve in bag.fcurves]
+
+
+def check_free_look():
+    scene = bpy.context.scene
+    origin = bpy.data.objects.new("Test parent", None)
+    scene.collection.objects.link(origin)
+    camera = bpy.data.objects.new("Test free camera", bpy.data.cameras.new("Test free camera"))
+    scene.collection.objects.link(camera)
+    origin.rotation_euler, origin.scale = (.23, -.32, .41), (2, 2, 2)
+    camera.parent = origin
+    camera.matrix_parent_inverse = Matrix.Rotation(.45, 4, 'Z')
+    for mode in ("XYZ", "ZYX", "QUATERNION"):
+        camera.animation_data_clear()
+        camera.rotation_mode = mode
+        for frame, degrees in ((0, 179), (20, -179)):
+            scene.frame_set(frame)
+            z = math.radians(degrees)
+            if mode == "QUATERNION":
+                camera.rotation_quaternion = (math.cos(z/2), 0, 0, math.sin(z/2))
+            else:
+                camera.rotation_euler = (0, 0, z)
+            camera_tools.key_pose(camera)
+        scene.frame_set(10)
+        # The midpoint is a half turn, not a spin through zero.
+        assert camera.matrix_basis[0][0] < -.9999
+        start = world(camera)
+        session = LookSession(origin, camera)
+        assert session.direct
+        session.rotate(.15, -.07)
+        expected = session.orientation()
+        session.move((0, 0, -1), 2)
+        current = world(camera)
+        close(current.translation, start.translation + expected @ Vector((0, 0, -2)))
+        assert LookSession._angular_delta(expected, current.to_quaternion()).length < 1e-5
+        session.cancel()
+        close(world(camera), start)
+    camera.animation_data_clear()
+    camera.rotation_mode = "XYZ"
+    scene.frame_set(0)
+    camera.rotation_euler = (0, 0, 0)
+    camera_tools.key_pose(camera)
+    scene.frame_set(20)
+    camera.rotation_euler.z = 4 * math.pi
+    camera_tools.key_pose(camera)
+    scene.frame_set(20)
+    assert abs(camera.rotation_euler.z - 4 * math.pi) < 1e-5
+    bpy.data.objects.remove(camera, do_unlink=True)
+    bpy.data.objects.remove(origin, do_unlink=True)
 
 
 def check_channels(origin):
@@ -423,6 +472,7 @@ try:
         bpy.context.scene.frame_set(48)
         close(world(camera), before)
     check_camera_replacement()
+    check_free_look()
     print("RRB_CINEMATIC_CAMERA_OK: camera keys, native lens, far rotated origin, reload and managed replacement records")
 finally:
     blender_extension.unregister()

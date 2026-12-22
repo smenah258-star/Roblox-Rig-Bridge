@@ -67,6 +67,8 @@ def register_class(cls):
 
 
 EN = {
+    "Дорожка содержит больше {} ключей после удаления повторов. Уменьшите диапазон или увеличьте шаг экспорта.": "A track exceeds {} keys after removing repeats. Shorten the range or increase the export step.",
+    "На таймлайне больше {} отсчётов. Уменьшите диапазон или увеличьте шаг экспорта.": "Timeline exceeds {} samples. Shorten the range or increase the export step.",
     "Введите имя события до 32 байт без управляющих знаков и [RB:": "Enter an event name up to 32 bytes without controls or [RB:",
     "Неверный канал или номер события": "Invalid event channel or number",
     "Повреждён маркер {}. Удалите его на таймлайне и добавьте заново.": "Damaged marker {}. Delete it on the timeline and add it again.",

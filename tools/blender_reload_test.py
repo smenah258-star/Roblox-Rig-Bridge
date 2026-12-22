@@ -24,7 +24,7 @@ addon.ADDON_VERSION = "stale"
 try:
     blender_extension.register()
     from blender_extension import addon as fresh
-    assert fresh.ADDON_VERSION == "1.2.0" and fresh.RRB_Settings != old_class
+    assert fresh.ADDON_VERSION == "1.3.0" and fresh.RRB_Settings != old_class
     old_listener, old_timer = fresh._LISTENER, fresh._process_import_queue
     fresh = importlib.reload(fresh)
     blender_extension.register()
@@ -94,7 +94,7 @@ try:
     try:
         with urlopen(f"http://127.0.0.1:{listener.port}/v1/health",timeout=2) as response:
             health = json.load(response)
-        assert health["addon_version"] == "1.2.0" and "geometry_ref" in health["capabilities"] and "cinematic_retarget" in health["capabilities"]
+        assert health["addon_version"] == "1.3.0" and "geometry_ref" in health["capabilities"] and "cinematic_retarget" in health["capabilities"]
     finally:
         listener.stop()
     print("RRB_HOT_RELOAD_OK: repeated enable/disable, partial failure/retry, lost owner, module reload, duplicate package, blend reload, UI and health")

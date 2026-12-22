@@ -3,7 +3,7 @@ import json
 import math
 
 import bpy
-from mathutils import Matrix
+from mathutils import Euler, Matrix, Quaternion
 from bpy.props import EnumProperty, FloatVectorProperty
 
 from .matrix_codec import ROBLOX_TO_BLENDER_BASIS, roblox_to_blender_matrix
@@ -225,6 +225,33 @@ def set_style(origin, camera, style, actor=None, head_bone="", root_bone="", *, 
         camera[PENDING_FREE] = json.dumps(pending)
 
 
+def _continuous_rotation(camera, path, frame):
+    """Choose an equivalent rotation close to the current animation, only for the new key."""
+    if path == "rotation_axis_angle":
+        return
+    from .cinematic_props import _curves
+    values = tuple(getattr(camera, path))
+    previous = list(values)
+    keyed = False
+    for curve in _curves(camera):
+        if curve.data_path == path and curve.keyframe_points and curve.array_index < len(values):
+            previous[curve.array_index] = curve.evaluate(frame)
+            keyed = True
+    if not keyed:
+        return
+    if path == "rotation_quaternion":
+        rotation = Quaternion(values)
+        if rotation.dot(Quaternion(previous)) < 0:
+            rotation.negate()
+            setattr(camera, path, rotation)
+    elif (max(abs(v) for v in values) <= math.pi + 1e-5
+          and max(abs(a - b) for a, b in zip(values, previous)) > math.pi - 1e-5):
+        # Keep explicit multiple turns and all previous curve points untouched.
+        order = camera.rotation_mode if path == "rotation_euler" else "XYZ"
+        rotation = Euler(values, order).to_quaternion()
+        setattr(camera, path, rotation.to_euler(order, Euler(previous, order)))
+
+
 def key_pose(camera):
     frame = bpy.context.scene.frame_current
     style = getattr(camera, STYLE_PROPERTY)
@@ -246,6 +273,7 @@ def key_pose(camera):
                 for path in paths:
                     camera.keyframe_insert(path, frame=bpy.context.scene.frame_start, group=tr(_CHANNELS[path]))
                 camera.matrix_basis = basis
+    _continuous_rotation(camera, paths[1], frame)
     for path in paths:
         camera.keyframe_insert(path, frame=frame, group=tr(_CHANNELS[path]))
     organize_channels(camera)

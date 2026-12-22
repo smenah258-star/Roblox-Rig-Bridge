@@ -22,7 +22,8 @@ class LookSession:
         self.frame = bpy.context.scene.frame_current
         self.style = camera.rrb_cinematic_camera_style
         self.owner, self.path, self.jacobian = None, None, None
-        self.original_camera = camera.matrix_basis.copy()
+        self.direct = False
+        self.saved_location = camera.location.copy()
         if self.style == "FIRST_PERSON":
             if actor is None or not head_bone or head_bone not in actor.pose.bones:
                 raise ValueError(tr('Для управления взглядом выберите участника и существующую кость'))
@@ -63,9 +64,35 @@ class LookSession:
         else:
             self.owner, self.path = camera, _rotation_path(camera)
             self.saved = tuple(getattr(camera, self.path))
+            if self._direct_free_camera():
+                self.direct = True
+                return
             self.jacobian = self._probe()
         if not self._usable(self.jacobian):
             raise ValueError(tr('Камера не реагирует на поворот: проверьте её constraints и контроллер взгляда'))
+
+    def _direct_free_camera(self):
+        # With a plain object parent, world = parent @ parent_inverse @ basis.
+        # Keep the evaluated solver for constraints, drivers and unusual spaces.
+        camera = self.camera
+        if (self.style != "FREE" or camera.constraints or camera.parent_type != "OBJECT"
+                or any(camera.lock_rotation) or camera.lock_rotation_w
+                or self.path == "rotation_axis_angle" or any(camera.delta_rotation_euler)
+                or tuple(camera.delta_rotation_quaternion) != (1, 0, 0, 0)
+                or min(camera.scale) <= 0 or min(camera.delta_scale) <= 0
+                or (camera.animation_data and (camera.animation_data.drivers or camera.animation_data.nla_tracks))):
+            return False
+        parent = (camera.parent.matrix_world @ camera.matrix_parent_inverse
+                  if camera.parent else Matrix.Identity(4))
+        axes = parent.to_3x3()
+        lengths = [axis.length for axis in axes.col]
+        if (axes.determinant() <= 0 or min(lengths) <= 1e-7
+                or max(lengths) - min(lengths) > min(lengths) * 1e-5
+                or not axes.is_orthogonal_axis_vectors):
+            return False
+        self.parent_rotation = axes.to_quaternion()
+        self.to_parent = axes.inverted()
+        return True
 
     @staticmethod
     def _controllers(actor, bone):
@@ -96,6 +123,8 @@ class LookSession:
         bpy.context.view_layer.update()
 
     def orientation(self):
+        if self.direct:
+            return self.parent_rotation @ self._quaternion()
         return self.camera.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.to_quaternion()
 
     def _quaternion(self):
@@ -108,6 +137,8 @@ class LookSession:
 
     def _write(self, value):
         if self.path == "rotation_quaternion":
+            if value.dot(self._quaternion()) < 0:
+                value.negate()
             setattr(self.owner, self.path, value)
         elif self.path == "rotation_axis_angle":
             axis, angle = value.to_axis_angle()
@@ -121,7 +152,8 @@ class LookSession:
                     if locked:
                         result[index] = previous[index]
             setattr(self.owner, self.path, result)
-        self._update()
+        if not self.direct:
+            self._update()
 
     @staticmethod
     def _angular_delta(before, after):
@@ -157,6 +189,9 @@ class LookSession:
         up = self.origin.matrix_world.to_quaternion() @ Vector((0, 0, 1))
         right = view @ Vector((1, 0, 0))
         goal = Quaternion(up, yaw) @ Quaternion(right, pitch) @ view
+        if self.direct:
+            self._write((self.parent_rotation.inverted() @ goal).normalized())
+            return
         for attempt in range(3):
             error = self._angular_delta(self.orientation(), goal)
             if error.length < 2e-5:
@@ -179,6 +214,11 @@ class LookSession:
         if self.style == "FIRST_PERSON":
             return
         shift = self.orientation() @ Vector(direction) * distance
+        if self.direct:
+            # Assigning matrix_world decomposes rotation even on a pure move.
+            # Moving must not switch Euler branches or the quaternion sign.
+            self.camera.location += self.to_parent @ shift
+            return
         if self.style == "FOLLOW":
             eye = self.camera.constraints[camera_tools.PREFIX + "FOLLOWTransform"].target
             axes = eye.parent.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.to_quaternion()
@@ -187,7 +227,9 @@ class LookSession:
         else:
             world = self.camera.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.copy()
             world.translation += shift
+            rotation = tuple(getattr(self.owner, self.path))
             self.camera.matrix_world = world
+            setattr(self.owner, self.path, rotation)
         self._update()
 
     def confirm(self):
@@ -208,11 +250,11 @@ class LookSession:
 
     def cancel(self):
         try:
-            setattr(self.owner, self.path, self.saved)
             if self.style == "FREE":
-                self.camera.matrix_basis = self.original_camera
+                self.camera.location = self.saved_location
             elif self.style == "FOLLOW":
                 setattr(self.camera, camera_tools.OFFSETS["FOLLOW"][0], self.saved_position)
+            setattr(self.owner, self.path, self.saved)
             self._update()
         except (ReferenceError, AttributeError):
             pass
@@ -264,7 +306,7 @@ class RRB_OT_CinematicLook(bpy.types.Operator):
             view = self.view = getattr(context, "region_data", None) or self.space.region_3d
             self.old_view = view.view_perspective, view.view_rotation.copy(), view.view_location.copy(), view.view_distance
             self.space.lock_camera = False
-            region = next(r for r in self.area.regions if r.type == "WINDOW")
+            self.region = region = next(r for r in self.area.regions if r.type == "WINDOW")
             self.center = (region.x + region.width // 2, region.y + region.height // 2)
             self.window.cursor_modal_set("NONE")
             self.window.cursor_warp(*self.center)
@@ -327,9 +369,9 @@ class RRB_OT_CinematicLook(bpy.types.Operator):
                     self.keys.discard(event.type)
             elif event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"}:
                 self.speed = max(.1, min(20, self.speed * (1.25 if event.type == "WHEELUPMOUSE" else .8)))
-            elif event.type == "TIMER":
+            elif event.type == "TIMER" and (self.keys or self.mouse.length):
                 self.apply_motion()
-            self.area.tag_redraw()
+                self.region.tag_redraw()
         except Exception as exc:
             self.finish(context, cancel=True)
             self.report({"ERROR"}, tr('Управление взглядом отменено: {}', ui_message(exc)))

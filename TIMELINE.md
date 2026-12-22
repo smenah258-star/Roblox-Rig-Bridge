@@ -1,4 +1,4 @@
-# Rig Bridge 1.2.0 · Timeline events and cutscene management
+# Rig Bridge 1.3.0 · Timeline events and cutscene management
 
 [Русский](TIMELINE.ru.md) · [Setup](README.md)
 

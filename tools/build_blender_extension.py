@@ -11,7 +11,7 @@ import zipfile
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = PROJECT_ROOT / "blender_extension"
 DIST_DIR = PROJECT_ROOT / "dist"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 ARCHIVE_PATH = DIST_DIR / f"roblox_rig_bridge-{VERSION}.zip"
 REQUIRED_FILES = {
     "__init__.py",
@@ -23,6 +23,7 @@ REQUIRED_FILES = {
     "camera_export.py",
     "cinematic_protocol.py",
     "cinematic_events.py",
+    "cinematic_sampling.py",
     "cinematic_obj.py",
     "cinematic_archive.py",
     "cinematic_scene.py",

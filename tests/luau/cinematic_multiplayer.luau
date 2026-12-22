@@ -230,6 +230,9 @@ local function clear()
 		assert(not client.view() and client.avatar.HumanoidRootPart.LocalTransparencyModifier==0)
 		assert(client.prop.LocalTransparencyModifier==0 and client.cam.CameraType=="CUSTOM" and client.cam.FieldOfView==72)
 		assert(not next(client.env.services.RunService.renderBindings))
+		for _,connection in client.env.services.RunService.RenderStepped.listeners do
+			assert(not connection.connected,"Client renderer still connected after playback")
+		end
 	end
 	for _,child in root:GetChildren() do assert(not string.match(child.Name,"^RRB_View_")) end
 end
@@ -258,7 +261,11 @@ for i,mode in {"Original","Player","Anchor","Anchor"} do
 	local ack=replies
 	for _,t in {0,.33,.77,1.41} do
 		world.time=shot.StartTime+t
+		local calls,original=0,runtime.Sample
+		runtime.Sample=function(...) calls+=1; return original(...) end
 		a.render(world.time)
+		runtime.Sample=original
+		assert(calls==1,"Camera and animation sampled the tracks more than once")
 		if t>0 then b.render(world.time) end -- deliberately late first frame
 		run.Heartbeat:Fire()
 		local sample=runtime.Sample(data,t)

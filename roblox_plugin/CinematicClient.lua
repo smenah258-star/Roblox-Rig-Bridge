@@ -209,7 +209,9 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 			if elapsed<0 then return end
 			local time=if presentation.Loop then elapsed%data.duration else math.min(elapsed,data.duration)
 			local applied,problem=pcall(function()
-				if state.poses then state.poses.Apply(time) end
+				-- The pose pass already sampled every track, including the camera.
+				-- Camera-only viewers still need a sample of their own.
+				local samples = if state.poses then state.poses.Apply(time) else nil
 				if not state.ready then
 					if state.poses then state.poses.Show() end
 					state.ready=true
@@ -217,7 +219,7 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 				end
 				if cameraState==state then
 					setCamera(state,true)
-					if state.camera then runtime.Apply(data,runtime.Sample(data,time),anchor,{Camera=state.camera.object}) end
+					if state.camera then runtime.Apply(data,samples or runtime.Sample(data,time),anchor,{Camera=state.camera.object}) end
 				end
 				if not state.started and state.poses then state.poses.StartSounds() end
 				if state.advance then state.advance(time) end

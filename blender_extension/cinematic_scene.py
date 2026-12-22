@@ -21,6 +21,7 @@ CINEMATIC_SENSOR_HEIGHT = 24.0
 MEMBER_ROLES = ("ACTOR", "PROP", "CAMERA")
 
 from .animation_export import export_active_action, _components
+from .cinematic_sampling import MAX_SCENE_SAMPLES, TrackWriter, sync_transitions
 from .camera_export import _part_pose_builder, _components as camera_components
 from .cinematic_protocol import (
     ACTOR_ROLES, IDENTITY_CFRAME, SCENE_VERSION, sample_frames, apply_player_start,
@@ -1050,7 +1051,7 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
     fps = scene.render.fps / scene.render.fps_base
     from .cinematic_events import collect
     events = collect(scene, origin)
-    frames = sample_frames(scene.frame_start, scene.frame_end, sample_step)
+    frames = sample_frames(scene.frame_start, scene.frame_end, sample_step, max_samples=MAX_SCENE_SAMPLES)
     actors = actor_entries(origin)
     stand_in = player_stand_in(actors)
     if stand_in:
@@ -1062,13 +1063,17 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
         raise ValueError(tr('Нет анимации для экспорта: добавьте персонажа, подвижный предмет или камеру. Окружение обратно не экспортируется.'))
     if scene.camera in cameras:
         cameras = [scene.camera] + [camera for camera in cameras if camera != scene.camera]
+    transitions = set()
     if sample_step > 1:
         bound_props = props + [entry["original"] for entry in actors
                               if entry["role"] == "ANIMATED_PROP" and entry["original"] is not None]
-        frames = sorted(set(frames) | cinematic_camera.transition_frames(
+        transitions = (cinematic_camera.transition_frames(
             cameras, scene.frame_start, scene.frame_end) | cinematic_props.transition_frames(
             bound_props, scene.frame_start, scene.frame_end) | cinematic_props.scale_frames(
             props, scene.frame_start, scene.frame_end))
+        frames = sorted(set(frames) | transitions)
+        if len(frames) > MAX_SCENE_SAMPLES:
+            raise ValueError(tr("На таймлайне больше {} отсчётов. Уменьшите диапазон или увеличьте шаг экспорта.", MAX_SCENE_SAMPLES))
     payload: dict[str, Any] = {
         "protocol_version": 1, "scene_version": SCENE_VERSION,
         "kind": "cinematic_animation", "coordinate_space": "SCENE_LOCAL",
@@ -1085,27 +1090,16 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
     prop_warnings = {}
     for participant in actors:
         actor, metadata = participant["source"], participant["rig"]
-        def export_actor(frame_range, actor_log=None):
-            if participant["foreign"]:
-                return retarget.export_action(actor, metadata, sample_step=sample_step, loop=loop,
-                    priority=priority, frame_range=frame_range, scale=scale)
-            if participant["role"] == "ANIMATED_PROP":
-                return cinematic_rigid_props.export_action(actor, metadata, sample_step=sample_step,
-                    loop=loop, priority=priority, frame_range=frame_range, warnings=prop_warnings)
-            return export_active_action(actor, sample_step=sample_step, loop=loop,
-                priority=priority, frame_range=frame_range, log=actor_log, metadata=metadata)
-
-        animation = export_actor((scene.frame_start, scene.frame_end), log)
-        # A camera cut adds exact boundary samples to the master timeline.
-        # Its attached eye must see that same skeletal pose, even with sparse
-        # export. Use the existing exporter for extra samples without changing
-        # the legacy rig pipeline or the authored Action.
-        present = {key["frame"] for key in animation["keyframes"]}
-        for frame in sorted(set(frames)-present):
-            key = export_actor((frame, frame))["keyframes"][0]
-            key["time"] = round((frame-scene.frame_start)/fps, 9)
-            animation["keyframes"].append(key)
-        animation["keyframes"].sort(key=lambda key: key["frame"])
+        # Include exact cut and hand-off samples before reducing holds. Missing
+        # output keys are now deliberate, not a reason to evaluate the rig again.
+        options = dict(sample_step=sample_step, loop=loop, priority=priority,
+                       frame_range=(scene.frame_start, scene.frame_end), cinematic_frames=frames)
+        if participant["foreign"]:
+            animation = retarget.export_action(actor, metadata, scale=scale, **options)
+        elif participant["role"] == "ANIMATED_PROP":
+            animation = cinematic_rigid_props.export_action(actor, metadata, warnings=prop_warnings, **options)
+        else:
+            animation = export_active_action(actor, log=log, metadata=metadata, **options)
         payload["actors"].append({"id": participant["id"], "name": participant["name"],
             "role": participant["role"],
             "rig_type": "SKINNED" if any(p["class_name"] == "Bone" for p in metadata["parts"]) else "MOTOR6D", "animation": animation,
@@ -1119,6 +1113,9 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
     player_id = next((entry["id"] for entry in actors if entry["role"] == "PLAYER_PLACEHOLDER"), None)
     player_ids = set(stand_in) if stand_in else {player_id}
     following_actors, following_props = {}, {}
+    writers = {entry["id"]: TrackWriter(entry["root_motion"]["keyframes"]) for entry in payload["actors"]}
+    for group in ("animated_props", "cameras"):
+        writers.update({entry["id"]: TrackWriter(entry["keyframes"]) for entry in payload[group]})
     camera_styles = {}
     try:
         for frame in frames:
@@ -1142,23 +1139,27 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
                 root_world = (retarget.source_parts_at_frame(actor, metadata, scale)[metadata["root_part_id"]]
                               if participant["foreign"] else
                               _part_pose_builder(evaluated, metadata, scale)(metadata["root_part_id"]))
-                entry["root_motion"]["keyframes"].append({"time": time, "frame": frame,
-                    "cframe": _components(inverse @ root_world, scale)})
                 reference = participant["original"]
+                follows = False
                 if player_id and participant["role"] == "ANIMATED_PROP" and reference is not None:
                     if cinematic_props.placement_actor_id(reference.evaluated_get(graph)) in player_ids:
+                        follows = True
                         following_actors.setdefault(entry["id"], set()).add(frame)
+                writers[entry["id"]].append({"time": time, "frame": frame,
+                    "cframe": _components(inverse @ root_world, scale)}, follows)
             for role, objects in (("animated_props", props), ("cameras", cameras)):
                 for obj, entry in zip(objects, payload[role]):
                     evaluated = obj.evaluated_get(graph)
                     local = inverse @ evaluated.matrix_world
                     key = {"time": time, "frame": frame}
+                    follows = False
                     if role == "animated_props":
                         rigid, factors = _prop_transform(local, obj.name, frame)
                         key["cframe"] = _components(rigid, scale)
                         if any(value != 1 for value in factors):
                             key["scale"] = factors
                         if player_id and cinematic_props.placement_actor_id(evaluated) in player_ids:
+                            follows = True
                             following_props.setdefault(entry["id"], set()).add(frame)
                     else:
                         checks = ValidationResult()
@@ -1176,7 +1177,7 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
                         if obj in camera_styles and camera_styles[obj] != style:
                             key["cut"] = True
                         camera_styles[obj] = style
-                    entry["keyframes"].append(key)
+                    writers[entry["id"]].append(key, follows)
     finally:
         scene.frame_set(previous_frame, subframe=previous_subframe)
     players = [entry for entry in payload["actors"] if entry["role"] == "PLAYER_PLACEHOLDER"]
@@ -1210,6 +1211,10 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
         payload["player_start"] = {"actor_id": players[0]["id"], "cframe": start}
         apply_player_start(payload,
             following_actors=following_actors, following_props=following_props)
+    if transitions:
+        all_tracks = [writer.keys for writer in writers.values()]
+        all_tracks.extend(a["animation"]["keyframes"] for a in payload["actors"])
+        sync_transitions(all_tracks, transitions, scene.frame_start, fps)
     validate_cinematic_animation(payload).require_valid()
     if log:
         for warning in prop_warnings.values():

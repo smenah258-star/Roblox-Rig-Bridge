@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from .ui_language import tr
+from .cinematic_protocol import sample_frames
+from .cinematic_sampling import MAX_SCENE_SAMPLES, TrackWriter
 import math
 from typing import Any, Callable
 import uuid
@@ -16,7 +18,7 @@ from .matrix_codec import (
     roblox_to_blender_matrix,
 )
 from .protocol import (
-    MAX_KEYFRAMES, MAX_RETARGET_BONES, PROTOCOL_VERSION,
+    MAX_RETARGET_BONES, PROTOCOL_VERSION,
     validate_animation_payload, validate_retarget_animation_payload,
 )
 from .rig_import import decode_metadata
@@ -50,13 +52,17 @@ def _components(matrix: Matrix, stud_scale: float) -> list[float]:
     ]
 
 
-def _sample_frames(start: int, end: int, step: int) -> list[int]:
-    if end < start:
-        raise ValueError("Active Action has an invalid frame range")
-    frames = list(range(start, end + 1, step))
-    if frames[-1] != end:
-        frames.append(end)
-    return frames
+def _has_control_animation(armature):
+    from .cinematic_retarget import rig_dependencies
+    for control in rig_dependencies(armature, for_placement=True):
+        if control.type not in {"ARMATURE", "EMPTY"}:
+            continue
+        animation = control.animation_data
+        if animation and (animation.action or (animation.use_nla and any(
+                not track.mute and any(not strip.mute for strip in track.strips)
+                for track in animation.nla_tracks))):
+            return True
+    return False
 
 
 def export_retarget_action(
@@ -75,7 +81,7 @@ def export_retarget_action(
     start, end = (
         tuple(map(float, action.frame_range)) if action else (scene.frame_start, scene.frame_end)
     )
-    frames = _sample_frames(math.floor(start), math.ceil(end), sample_step)
+    frames = sample_frames(math.floor(start), math.ceil(end), sample_step, max_samples=MAX_SCENE_SAMPLES)
     bones = []
     for bone in armature.data.bones:
         target_part = str(bone.get(TARGET_PART_PROPERTY, "")).strip()
@@ -90,17 +96,16 @@ def export_retarget_action(
         bones.append(record)
     if not 1 <= len(bones) <= MAX_RETARGET_BONES:
         raise ValueError(tr('Для экспорта требуется от 1 до {} выходных костей', MAX_RETARGET_BONES))
-    if len(frames) > MAX_KEYFRAMES:
-        raise ValueError(tr('Слишком много кадров. Увеличьте шаг экспорта (лимит {})', MAX_KEYFRAMES))
 
     fps = scene.render.fps / scene.render.fps_base
     previous = scene.frame_current, scene.frame_subframe
     keyframes = []
+    writer = TrackWriter(keyframes)
     try:
         for frame in frames:
             scene.frame_set(frame)
             evaluated = armature.evaluated_get(bpy.context.evaluated_depsgraph_get())
-            keyframes.append({
+            writer.append({
                 "frame": frame, "time": round((frame - frames[0]) / fps, 9),
                 "poses": [{"part_id": bone["name"], "transform": _components(
                     evaluated.pose.bones[bone["name"]].matrix, 1.0)} for bone in bones],
@@ -127,6 +132,7 @@ def export_active_action(
     frame_range: tuple[int, int] | None = None,
     log: LogFunction | None = None,
     metadata: dict[str, Any] | None = None,
+    cinematic_frames: list[int] | None = None,
 ) -> dict[str, Any]:
     if armature_object is None or armature_object.type != "ARMATURE":
         raise ValueError("Select an Armature imported by Roblox Rig Bridge")
@@ -134,8 +140,13 @@ def export_active_action(
         metadata = decode_metadata(armature_object)
     animation_data = armature_object.animation_data
     action = animation_data.action if animation_data else None
-    if action is None and frame_range is None:
-        raise ValueError("The selected Armature has no active Action")
+    scene = bpy.context.scene
+    controlled = action is None and frame_range is None
+    if controlled:
+        if not _has_control_animation(armature_object):
+            raise ValueError("The selected Armature has no active Action")
+        # Controls and NLA strips are evaluated in scene time, like the camera.
+        frame_range = (scene.frame_start, scene.frame_end)
     if sample_step < 1:
         raise ValueError("Sample step must be at least 1 frame")
 
@@ -178,13 +189,19 @@ def export_active_action(
 
     frame_start = frame_range[0] if frame_range else int(math.floor(float(action.frame_range[0])))
     frame_end = frame_range[1] if frame_range else int(math.ceil(float(action.frame_range[1])))
-    frames = _sample_frames(frame_start, frame_end, int(sample_step))
+    frames = cinematic_frames if cinematic_frames is not None else sample_frames(
+        frame_start, frame_end, int(sample_step), max_samples=MAX_SCENE_SAMPLES)
 
-    scene = bpy.context.scene
     fps = float(scene.render.fps) / float(scene.render.fps_base)
     previous_frame = scene.frame_current
     previous_subframe = scene.frame_subframe
     keyframes: list[dict[str, Any]] = []
+    writer = TrackWriter(keyframes)
+    # Bind offsets do not change when the dependency graph advances.
+    joints = [(m["part0_id"], m["part1_id"], _cframe_blender(m["c0"], stud_scale).inverted_safe())
+              for m in motors]
+    parent_offsets = {parent: joint_rest[parent].inverted_safe() @ part_rest[parent]
+                      for parent in {item[0] for item in joints}}
 
     def joint_pose(part_id: str) -> Matrix:
         bone_name = bone_name_by_part[part_id]
@@ -196,31 +213,15 @@ def export_active_action(
             scene.frame_set(frame)
             bpy.context.view_layer.update()
             poses: list[dict[str, Any]] = []
-            for motor in motors:
-                parent_id = motor["part0_id"]
-                child_id = motor["part1_id"]
-                parent_joint_pose = joint_pose(parent_id)
-                parent_offset = (
-                    joint_rest[parent_id].inverted_safe()
-                    @ part_rest[parent_id]
-                )
-                parent_part_pose = parent_joint_pose @ parent_offset
-                child_joint_pose = joint_pose(child_id)
-                c0 = _cframe_blender(motor["c0"], stud_scale)
-                transform = (
-                    c0.inverted_safe()
-                    @ parent_part_pose.inverted_safe()
-                    @ child_joint_pose
-                )
-                poses.append(
-                    {
-                        "part_id": child_id,
-                        "transform": _components(transform, stud_scale),
-                        "easing_style": "Linear",
-                        "easing_direction": "InOut",
-                    }
-                )
-            keyframes.append(
+            evaluated = {part_id: joint_pose(part_id) for part_id in joint_rest}
+            for parent_id, child_id, c0_inverse in joints:
+                parent_part_pose = evaluated[parent_id] @ parent_offsets[parent_id]
+                transform = c0_inverse @ parent_part_pose.inverted_safe() @ evaluated[child_id]
+                pose = {"part_id": child_id, "transform": _components(transform, stud_scale)}
+                if cinematic_frames is None:
+                    pose.update(easing_style="Linear", easing_direction="InOut")
+                poses.append(pose)
+            writer.append(
                 {
                     "time": round((frame - frame_start) / fps, 9),
                     "frame": frame,
@@ -235,7 +236,7 @@ def export_active_action(
         "kind": "animation",
         "correlation_id": correlation_id,
         "rig_id": metadata["rig_id"],
-        "name": action.name if action else f"{armature_object.name}_StaticPose",
+        "name": action.name if action else armature_object.name + ("_Timeline" if controlled else "_StaticPose"),
         "fps": fps,
         "loop": bool(loop),
         "priority": priority,

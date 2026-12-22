@@ -35,6 +35,22 @@ def close(a, b, epsilon=3e-5):
     assert delta < epsilon, (delta, a, b)
 
 
+def on_grid(keys, frames):
+    """Only a strictly identical hold may omit a sample from the test grid."""
+    retained = [k["frame"] for k in keys]
+    assert retained == sorted(set(retained)) and set(retained) <= set(frames)
+    assert retained[0] == frames[0] and retained[-1] == frames[-1]
+    def state(key):
+        return {k: v for k, v in key.items() if k not in {"time", "frame"}}
+    result = []
+    for frame in frames:
+        left = max(i for i, f in enumerate(retained) if f <= frame)
+        if retained[left] != frame:
+            assert state(keys[left]) == state(keys[left+1]), (frame, retained)
+        result.append(dict(keys[left], frame=frame, time=frame/30))
+    return result
+
+
 blender_extension.register()
 try:
     scene = bpy.context.scene
@@ -133,7 +149,8 @@ try:
     assert "environment" not in bundle
     expected_frames = [0, 7, 14, 21, 28, 30]
     for actor in bundle["actors"]:
-        assert [key["frame"] for key in actor["animation"]["keyframes"]] == expected_frames
+        for key in actor["animation"]["keyframes"]:
+            assert abs(key["time"] - key["frame"]/30) < 1e-8
         assert actor["animation"]["keyframes"][0]["time"] == 0
         assert actor["animation"]["keyframes"][-1]["time"] == 1
     assert "events" not in bundle
@@ -149,7 +166,9 @@ try:
     for actor, entry in zip(actors, bundle["actors"]):
         metadata = decode_metadata(actor)
         motor = metadata["motors"][0]
-        for pose_key, root_key in zip(entry["animation"]["keyframes"], entry["root_motion"]["keyframes"]):
+        pose_keys = on_grid(entry["animation"]["keyframes"], expected_frames)
+        root_keys = on_grid(entry["root_motion"]["keyframes"], expected_frames)
+        for pose_key, root_key in zip(pose_keys, root_keys):
             scene.frame_set(root_key["frame"])
             graph = bpy.context.evaluated_depsgraph_get()
             evaluated = actor.evaluated_get(graph)
@@ -168,7 +187,7 @@ try:
         for a, b in zip(before[group], after[group]):
             ka = a["root_motion"]["keyframes"] if group == "actors" else a["keyframes"]
             kb = b["root_motion"]["keyframes"] if group == "actors" else b["keyframes"]
-            for x, y in zip(ka, kb):
+            for x, y in zip(on_grid(ka, expected_frames), on_grid(kb, expected_frames)):
                 close(x["cframe"], y["cframe"])
     assert tuple(origin.location) == (0, 0, 0)
     # A different procedural anchor changes only runtime placement.

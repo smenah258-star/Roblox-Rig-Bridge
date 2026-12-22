@@ -238,7 +238,9 @@ dependencies.createKeyframeSequence=function(model,payload,destination,skeleton)
 	local sequence=instance("KeyframeSequence",payload.name,destination)
 	assert(not failSequence,"injected sequence failure")
 	check(skeleton.partsById[payload.root_part_id]==bindings[model][1][payload.root_part_id],"Wrong actor sequence binding")
-	check(#payload.keyframes==921,"Skeletal frames were dropped")
+	local keys=payload.keyframes
+	check(keys[1].frame==large.frame_start and keys[#keys].frame==large.frame_end,"Skeletal track lost its endpoints")
+	check(#keys==921 or (#keys==2 and keys[1].poses[1].part_id=="child"),"Moving skeletal frames were dropped")
 	return sequence
 end
 local imported=api.ImportAnimation(large)

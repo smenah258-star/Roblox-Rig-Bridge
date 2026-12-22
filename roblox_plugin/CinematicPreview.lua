@@ -22,7 +22,7 @@ return function(deps: any): any
 			local objects = model:GetDescendants()
 			if model:IsA("BasePart") then table.insert(objects, model) end
 			for _, object in objects do
-				if object:IsA("LuaSourceContainer") or object:IsA("Animator") or object:IsA("AnimationController")
+				if object:IsA("LuaSourceContainer") or object:IsA("Animator")
 					or object:IsA("ProximityPrompt") or object:IsA("ClickDetector") then object:Destroy()
 				elseif object:IsA("BasePart") then
 					object.Anchored, object.CanCollide, object.CanTouch, object.CanQuery = true, false, false, false
@@ -46,12 +46,14 @@ return function(deps: any): any
 				sanitize(clone)
 				clone.Parent = self.folder
 				local skeleton = deps.bindRig(clone, actor, t)
+				skeleton:PrepareVisual()
 				local root = skeleton.root
 				local rest = {}
 				for _, part in skeleton.parts do
 					if not skeleton.reached[part] then rest[part] = root.CFrame:ToObjectSpace(part.CFrame) end
 				end
-				table.insert(self.actors, {data=actor, root=root, edges=skeleton.edges, rest=rest, delta=Runtime.PlayerDelta(data,actor.id)})
+				skeleton.data, skeleton.rest, skeleton.delta = actor, rest, Runtime.PlayerDelta(data,actor.id)
+				table.insert(self.actors, skeleton)
 				if source then sources[source] = true end
 			end
 			for _, prop in data.animated_props do
@@ -96,12 +98,7 @@ return function(deps: any): any
 			local samples = Runtime.Sample(data, time)
 			for _, actor in self.actors do
 				local poses = Runtime.SamplePoses(actor.data.animation, time)
-				actor.root.CFrame = anchor*actor.delta*samples.actors[actor.data.id].cframe
-				for _, edge in actor.edges do
-					local pose = poses[edge.id] or CFrame.identity
-					if edge.bone then edge.b.Transform = pose
-					else edge.b.CFrame = edge.a.CFrame*edge.c0*pose*edge.c1 end
-				end
+				actor:Apply(anchor*actor.delta*samples.actors[actor.data.id].cframe, poses)
 				for part, offset in actor.rest do part.CFrame = actor.root.CFrame*offset end
 			end
 			for _, prop in self.props do
