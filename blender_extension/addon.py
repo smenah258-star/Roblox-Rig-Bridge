@@ -26,7 +26,7 @@ from .camera_export import export_camera_animation
 from .geometry import geometry_source
 from .rig_import import decode_metadata, import_rig, repair_legacy_mesh_parents
 from .studio_obj_import import replace_proxies_from_studio_obj
-from . import cinematic_ui
+from . import cinematic_ui, control_rig, control_rig_r15
 from .cinematic_scene import repair_prop_parents
 from . import registration
 from .release_info import ADDON_VERSION
@@ -677,10 +677,11 @@ class RRB_PT_MainPanel(bpy.types.Panel):
         else:
             status.label(text=tr('Порт {}   ·   v{}', _LISTENER.port, ADDON_VERSION), translate=False)
             status.operator("rrb.stop_server", text=tr("Отключить"), translate=False)
+        armature = _selected_armature(context)
+        control_rig.draw(layout, armature)
         if settings.workflow == "CINEMATIC":
             return
 
-        armature = _selected_armature(context)
         if _PENDING_RIG is not None:
             pending = layout.box()
             pending.label(text=tr('Из Studio   ·   {}', _PENDING_RIG.get('name') or tr('Без имени')), translate=False)
@@ -771,6 +772,8 @@ _CLASSES = (
     RRB_OT_BoneTarget,
     RRB_OT_PrepareCamera,
     RRB_OT_ValidateActiveRig,
+    *control_rig.CLASSES,
+    *control_rig_r15.CLASSES,
     RRB_PT_MainPanel,
 )
 

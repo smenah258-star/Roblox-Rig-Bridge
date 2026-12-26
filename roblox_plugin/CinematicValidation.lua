@@ -82,6 +82,30 @@ function Validation.Animation(data: any, translate: Translator?)
 	else
 		assert(data.events==nil,t("События требуют формат v3","Events require scene format v3"))
 	end
+	if data.sounds ~= nil then
+		local sounds=array(data.sounds,t("Звуки","Sounds"),256)
+		assert(#sounds>0,t("Пустой список звуков","Empty sound list"))
+		local previous=data.frame_start
+		local fields={name=true,asset_id=true,channel=true,frame=true,end_frame=true,volume=true,offset=true}
+		for index,cue in sounds do
+			local label=t("Звук ","Sound ")..index
+			assert(type(cue)=="table",label)
+			for key in cue do assert(fields[key],label..t(" · неизвестное поле"," · unexpected field")) end
+			local id,name=cue.asset_id,cue.name
+			assert(type(id)=="string" and ((#id<=32 and id:match("^rbxassetid://[1-9]%d*$"))
+				or id=="rbxasset://sounds/action_jump.mp3" or id=="rbxasset://sounds/action_jump_land.mp3"),
+				label..t(" · неверный ID аудио"," · invalid audio ID"))
+			assert(type(name)=="string" and #name<=36 and utf8.len(name) and name:find("%S")
+				and not name:find("%c") and not name:find("[RS:",1,true),label..t(" · неверное имя"," · invalid name"))
+			assert(cue.channel=="VISUAL" or cue.channel=="CAMERA",label..t(" · неверный канал"," · invalid channel"))
+			assert(finite(cue.frame) and finite(cue.end_frame) and cue.frame%1==0 and cue.end_frame%1==0
+				and previous<=cue.frame and cue.frame<cue.end_frame and cue.end_frame<=data.frame_end,
+				label..t(" · неверное время звука"," · invalid sound range"))
+			assert(finite(cue.volume) and cue.volume>=0 and cue.volume<=10 and finite(cue.offset)
+				and cue.offset>=0 and cue.offset<=86400,label..t(" · неверная громкость или смещение"," · invalid volume or offset"))
+			previous=cue.frame
+		end
+	end
 	assert(typeof(data.origin) == "table", t("Отсутствует начало координат катсцены", "The SceneOrigin metadata is missing."))
 	stringValue(data.origin.id, "origin.id")
 	cf(data.origin.cframe, "SceneOrigin")
@@ -224,7 +248,7 @@ function Validation.Normalize(data: any, translate: Translator?): any
 	local result = {}
 	for _, key in {"protocol_version","scene_version","kind","coordinate_space","correlation_id",
 		"scene_id","name","fps","frame_start","frame_end","duration","origin","export_camera",
-		"actors","animated_props","cameras","player_start","events"} do result[key] = copy(data[key]) end
+		"actors","animated_props","cameras","player_start","events","sounds"} do result[key] = copy(data[key]) end
 	local duration = (data.frame_end-data.frame_start)/data.fps
 	local function include(track: any) duration = math.max(duration, track.keyframes[#track.keyframes].time) end
 	for _, actor in result.actors do include(actor.animation); include(actor.root_motion) end

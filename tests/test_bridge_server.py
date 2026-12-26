@@ -251,6 +251,27 @@ class BridgeServerTests(unittest.TestCase):
         self.assertEqual([], received["actors"])
         self.assertEqual("TestProp", received["animated_props"][0]["name"])
 
+    def test_sound_transport_and_older_receivers(self):
+        payload = valid_cinematic_animation()
+        first = payload["frame_start"]
+        payload.update(frame_end=first+60, duration=60/payload["fps"], sounds=[
+            dict(name="Step", frame=first+4, end_frame=first+22, asset_id="rbxassetid://123",
+                 volume=.7, offset=.05, channel="VISUAL")])
+        self.assertIn("sound_tracks_v1", self.request("/v1/health")[1]["capabilities"])
+        url = "/v1/cinematics/latest?scene_id=" + payload["scene_id"]
+        self.state.publish_cinematic(payload)
+        self.assertEqual(self.request(url)[0], 409)
+        self.assertEqual(self.request(url+"&sound_tracks=1"), (200, payload))
+        for patch in (dict(channel="SERVER"), dict(asset_id="https://example.com/file.wav"),
+                      dict(asset_id=""), dict(asset_id="rbxassetid://0"), dict(volume=11),
+                      dict(offset=-1), dict(name=""), dict(frame=False), dict(local_file="private"),
+                      dict(end_frame=first+4), dict(end_frame=first+61)):
+            bad = deepcopy(payload)
+            bad["sounds"][0].update(patch)
+            with self.assertRaises(ValueError):
+                self.state.publish_cinematic(bad)
+        self.assertEqual(self.state.latest_cinematic(), payload)
+
     def test_event_transport_and_reimport(self):
         payload = valid_cinematic_animation()
         first, last = payload["frame_start"], payload["frame_end"] + 30

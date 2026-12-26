@@ -1,8 +1,8 @@
 # Roblox Rig Bridge
 
-> **New in 1.3.0** · Smaller animation packages during holds, faster free camera navigation and fixes for rigs with a shared skeleton. [Performance measurements in Russian](PERFORMANCE.ru.md).
+> **New in 1.5.0** · [Pose R6 and R15 with Automatic Control Rig](CONTROLS.md), [time sounds to a shot](TIMELINE.md#timeline-sounds) and adjust a prop directly in the viewport.
 
-[Русская версия](README.ru.md) · [Download 1.3.0](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/tag/v1.3.0) · [Release notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
+[Русская версия](README.ru.md) · [Download 1.5.0](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/tag/v1.5.0) · [Release notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
 
 **Roblox Rig Bridge** is a free, open-source bridge between Roblox Studio and Blender for character animation and realistic cutscenes. For example, you can have one character hand a key to another, follow the hand with the camera and show the exchange from the recipient’s point of view.
 
@@ -10,7 +10,7 @@
 
 The Studio plugin and Blender extension communicate locally over HTTP on the same computer. After import, Luau scripts saved in your place play the scene in game. Players need neither tool.
 
-[Install](#install-130) · [First transfer](#first-transfer) · [Game integration](#integrate-in-a-game) · [Troubleshooting](#limits-and-troubleshooting)
+[Install](#install-150) · [First transfer](#first-transfer) · [Game integration](#integrate-in-a-game) · [Troubleshooting](#limits-and-troubleshooting)
 
 ## Timeline events and scene management
 
@@ -23,6 +23,7 @@ Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an ac
 - **Rigs and geometry**
   - Send R6, R15 and custom Motor6D rigs to Blender. Transfer bones and skin weights for supported skinned meshes when Studio can read them.
   - Use **Exact OBJ** for missing geometry. OBJ carries no skin weights.
+  - Transfer available SurfaceAppearance maps, decals and classic clothing on blocky R6 characters. Keep the MTL and image files next to the OBJ so Blender can pack the textures.
 - **Scene setup and preview**
   - Organize actors, moving props and static scenery in named cutscenes. A single rig or camera can also travel separately.
   - Import a rig animation as a `KeyframeSequence` or preview a whole cutscene. Scrub, pause, loop, change speed and check the camera.
@@ -30,6 +31,7 @@ Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an ac
 ### Blender
 
 - **Characters**
+  - Generate [IK and FK controls](CONTROLS.md) on a fresh standard R6 or R15. Pin a hand in place or let it follow the R15 chest. [Connect a custom rig](CONTROLS.md#use-a-different-rig) if you already have one.
   - Animate several rigs and their root motion on one timeline. Map a compatible Blender armature to a Roblox rig and skip optional bones.
   - Assign one player role to use a live avatar in game. NPC, prop and camera shots work without a player rig.
 - **Props and handoffs**
@@ -38,6 +40,8 @@ Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an ac
 - **Camera and timing**
   - Switch between **Free**, **Follow** and **First person** on specific frames. Follow a selected body part or use mouse look through the camera.
   - Edit pose, offsets and field of view in Blender’s camera channels. Set the frame range, frame rate and export sample step.
+- **Timeline sounds**
+  - Add a Roblox audio ID at a frame or link an existing Blender sound strip. Play it for animation viewers or only for the camera audience. [Sound setup and limits](TIMELINE.md#timeline-sounds).
 
 ### In your game
 
@@ -48,21 +52,21 @@ Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an ac
   - Choose the animation audience and camera viewers independently. Target everyone, a single player or a group, or leave all cameras alone.
   - Let everyone see the key change hands while only the recipient gets the first-person view. Clients sample the animation locally from a shared server start time.
 
-## Install 1.3.0
+## Install 1.5.0
 
 | Component | Target | Installer |
 | --- | --- | --- |
-| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.3.0.rbxmx](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.3.0/RobloxRigBridge-1.3.0.rbxmx) |
-| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.3.0.zip](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.3.0/roblox_rig_bridge-1.3.0.zip) |
+| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.5.0.rbxmx](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.5.0/RobloxRigBridge-1.5.0.rbxmx) |
+| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.5.0.zip](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.5.0/roblox_rig_bridge-1.5.0.zip) |
 
 1. In Blender, open **Edit → Preferences**, open the extensions or add-ons menu and select **Install from Disk**. Choose the extension ZIP as downloaded. Enable **Roblox Rig Bridge**. In the 3D Viewport, press **N** and open **Roblox**.
 2. In Studio, open the local **Plugins Folder** from the Plugins tab. Copy the `.rbxmx` there, keeping only one local copy, then restart Studio. Open **Plugins → Rig Bridge**. Start in a disposable place.
 3. With both programs open, select **Rig / Camera → Check connection**. Allow Studio to contact `http://localhost:32191` if prompted. Allow local HTTP and script creation when needed for import. The extension starts a local listener automatically. If disconnected, choose **Connect to Studio** in Blender. Only one listener can own the port.
 4. Both panels start in English. Use **EN / RU** separately in each program. Save Blender preferences if automatic saving is disabled. Host menus and operating system dialogs follow their own language settings.
 
-[SHA-256 checksums](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.3.0/SHA256SUMS) cover both installers. The repository source archive is a separate download.
+[SHA-256 checksums](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.5.0/SHA256SUMS) cover both installers. The repository source archive is a separate download.
 
-**Upgrading to 1.3.0** — Install both components. To refresh playback scripts for an existing cutscene, select it in Studio and choose **Set up in-game trigger**. To reduce stored animation data, send the animation again from Blender and choose **Update scene**. This preserves the scene ID, `Play` RemoteEvent and trigger module.
+**Upgrading from 1.3.0** — Install both 1.5.0 files. To add sounds to a saved cutscene, send the animation again and choose **Update scene**, then **Set up in-game trigger** in Studio to refresh the playback scripts. The scene ID, `Play` RemoteEvent and trigger module stay in place. Existing Blender rigs keep their setup. Generate automatic controls on a fresh import before animating.
 
 If Studio shows an error, go to **Connection and activity → Select error to copy**. Press **Ctrl+C** on Windows or **Cmd+C** on macOS to copy the entire message, including all lines.
 
@@ -91,7 +95,7 @@ Use **Cutscene** on both sides for actors, moving props, camera movement and fie
 ### Pass a prop between characters
 
 1. In **Moving props**, click **Animate** beside the key. Place it in the first character’s hand on the pickup frame.
-2. In **Target participant**, choose that character. Pick the hand under **Bone / body part**, leave **Whole scene** off and click **Attach / change**. The attachment keeps the key’s current pose.
+2. In **Target participant**, choose that character. Pick the hand under **Bone / body part**, leave **Whole scene** off and click **Attach / change**. The attachment keeps the key’s current pose. If the attachment fields are hidden, click the bone icon beside **Animate**. Use **G** and **R** to adjust the grip, then click **Key pose**.
 3. On the handoff frame, bring both hands together. Choose the second character and their hand bone, then click **Attach / change** again. The earlier grip stays on the timeline.
 4. Click **Release** on the frame when the key should move independently. Animate the rest of its path in Blender.
 
@@ -175,7 +179,7 @@ Client requests via `Bridge.Request(sceneName)` are denied by default. Enable on
 ## Limits and troubleshooting
 
 - Use a single machine and a trusted local session. A failed connection usually means the extension is disabled, Studio denied the request or another Blender instance has the port. Transfers held in memory are temporary. Save your Blender file and import the result into Studio before closing.
-- Studio asset permissions can limit mesh, texture and skin data. **Exact OBJ** is a geometry fallback. Keep associated materials and textures together. OBJ contains no skin weights. Estimated deformation can differ from Studio.
+- Studio asset permissions can limit mesh, texture and skin data. **Exact OBJ** is a geometry fallback. Keep associated materials and textures together. OBJ contains no skin weights. Estimated deformation can differ from Studio. Use **Z → Material Preview** to inspect available maps. [Performance measurements from 1.3.0](PERFORMANCE.ru.md) are available in Russian.
 - One player role per shot. Use compatible NPC rigs for other actors. Environment animation, animated character scaling and lens shift are unsupported. Roblox camera export expects perspective projection.
 - A cinematic animation packet is limited to 30 MiB. Shorten the range or increase the sample step, then check fast movement and cuts. Input HTTP bodies are limited to 32 MiB. Split very large selections.
 - Verify final placement, avatar proportions, streaming, client visibility and camera restoration in Play mode with two clients. Offline simulations cannot reproduce all Studio behavior.

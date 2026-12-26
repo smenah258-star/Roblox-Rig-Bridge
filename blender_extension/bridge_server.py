@@ -54,7 +54,7 @@ class BridgeState:
         self._log_callback = log_callback
         self._scene_queue: Queue[dict[str, Any]] = Queue(MAX_PENDING_RIGS)
         self._cinematic_lock = threading.Lock()
-        self._latest_cinematic: tuple[bytes, int] | None = None
+        self._latest_cinematic: tuple[bytes, int, bool] | None = None
         self._cinematics = OrderedDict()
 
     def queue_scene(self, payload: dict[str, Any], *, _owned: bool = False) -> None:
@@ -88,14 +88,14 @@ class BridgeState:
         if len(encoded) > 30 * 1024 * 1024:
             raise ValueError("Cinematic animation exceeds 30 MiB; increase sample step or shorten the timeline")
         with self._cinematic_lock:
-            snapshot = (encoded, payload["scene_version"])
+            snapshot = (encoded, payload["scene_version"], bool(payload.get("sounds")))
             self._cinematics[payload["scene_id"]] = snapshot
             self._cinematics.move_to_end(payload["scene_id"])
-            while len(self._cinematics) > 8 or sum(len(raw) for raw, _ in self._cinematics.values()) > 96*1024*1024:
+            while len(self._cinematics) > 8 or sum(len(item[0]) for item in self._cinematics.values()) > 96*1024*1024:
                 self._cinematics.popitem(last=False)
             self._latest_cinematic = snapshot
 
-    def cinematic_snapshot(self, scene_id: str | None = None) -> tuple[bytes, int] | None:
+    def cinematic_snapshot(self, scene_id: str | None = None) -> tuple[bytes, int, bool] | None:
         # Immutable snapshots can outlive eviction while a request is in flight.
         with self._cinematic_lock:
             return self._latest_cinematic if scene_id is None else self._cinematics.get(scene_id)
@@ -315,9 +315,9 @@ class _Handler(BaseHTTPRequestHandler):
                     "addon_version": ADDON_VERSION,
                     "scene_version": SCENE_VERSION,
                     "process_id": os.getpid(),
-                    "capabilities": ["rig", "skinned_mesh", "shared_skin", "geometry_gzip", "geometry_ref", "retarget_animation", "camera_animation", "cinematic_scene_v2",
+                    "capabilities": ["rig", "skinned_mesh", "shared_skin", "geometry_gzip", "geometry_ref", "surface_maps", "retarget_animation", "camera_animation", "cinematic_scene_v2",
                                      "cinematic_retarget", "cinematic_camera_modes",
-                                     "cinematic_named_scenes", "cinematic_player_start", "prop_scale", "timeline_events_v1"],
+                                     "cinematic_named_scenes", "cinematic_player_start", "prop_scale", "timeline_events_v1", "sound_tracks_v1"],
                 },
             )
             return
@@ -327,7 +327,14 @@ class _Handler(BaseHTTPRequestHandler):
             scene_id = query.get("scene_id", [None])[0]
             snapshot = self.server.bridge_state.cinematic_snapshot(scene_id)
             if snapshot is not None:
-                encoded, version = snapshot
+                encoded, version, audio = snapshot
+                if audio and "1" not in query.get("sound_tracks", ()):
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": (
+                        "Для звуков обновите плагин Studio до версии 1.5.0 или новее."
+                        if self.headers.get("Accept-Language", "").lower().startswith("ru")
+                        else "Update the Studio plugin to 1.5.0 or later to import sound tracks."
+                    )})
+                    return
                 if version == 3 and "3" not in query.get("scene_version", ()):
                     self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": (
                         "Для событий обновите плагин Studio до версии 1.2.0 или новее."

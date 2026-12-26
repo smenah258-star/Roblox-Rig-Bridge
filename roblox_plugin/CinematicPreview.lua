@@ -135,12 +135,19 @@ return function(deps: any): any
 	function Preview.New(data: any, anchor: any, bindings: any, onError: any): any
 		data = deps.validation.Normalize(data, t)
 		local active: any = nil
+		local sounds = if data.sounds then Timeline.Sounds(data) else nil
 		local controller = Timeline.New(Timeline.Duration(data), {
 			begin = function()
 				active = if deps.session then deps.session(data,anchor,bindings) else session(data,anchor,bindings)
 				active.Begin()
 			end,
 			apply = function(time: number, camera: boolean) active.Apply(time,camera) end,
+			changed = function(state)
+				if sounds then
+					if state.state=="PLAYING" then sounds.Update(state.time,state.speed,true,true)
+					else sounds.Clear() end
+				end
+			end,
 			restore = function() if active then active.Restore(); active = nil end end,
 			error = onError,
 		})

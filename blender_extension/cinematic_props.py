@@ -465,6 +465,8 @@ def attach(origin, prop, actor, bone, *, whole_scene=False):
     if prop == source or source in prop.children_recursive:
         raise ValueError(tr('Предмет нельзя прикрепить к самому себе или своему потомку'))
     mapping = rig["bone_name_by_part"]
+    from .control_rig import output_bone
+    bone = output_bone(source, bone)
     candidates = retarget.parts_for_source_bone(rig, bone)
     if not candidates:
         candidates = [p for p in rig["parts"] if p["id"] in mapping and bone in {p["id"], p["name"]}]

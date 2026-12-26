@@ -227,6 +227,7 @@ return function(deps: any): any
 		local duration = output and output:GetAttribute("Duration")
 		return {scene=scene, data=output and output:FindFirstChild("SceneData"),
 			count=output and output:GetAttribute("RRB_EventCount"), actors=#refs(scene,"Actors"), props=#refs(scene,"AnimatedProps"),
+			soundCount=output and output:GetAttribute("RRB_SoundCount"),
 			environment=#refs(scene,"Environment"), duration=duration}
 	end
 	function api.Scenes(): any
@@ -312,7 +313,7 @@ return function(deps: any): any
 
 	function api.EventList()
 		local data=readScene(getScene())
-		return data.events or {},data.frame_start,data.fps
+		return data.events or {},data.frame_start,data.fps,data.sounds
 	end
 	function api.TestScene()
 		editable()
@@ -350,7 +351,7 @@ return function(deps: any): any
 			table.insert(installed,child)
 			child.Parent=output
 		end
-		for _,key in {"FPS","Duration","RRB_Language","RRB_EventCount","RRB_SceneName"} do
+		for _,key in {"FPS","Duration","RRB_Language","RRB_EventCount","RRB_SoundCount","RRB_SceneName"} do
 			table.insert(attrs,{key,output:GetAttribute(key)})
 			output:SetAttribute(key,staged:GetAttribute(key))
 		end
@@ -651,10 +652,11 @@ return function(deps: any): any
 			actors = {}, animated_props = {}, cameras = {}, export_camera = false,
 		}
 		local saved=outputFor(scene)
-		if saved and (saved:GetAttribute("RRB_EventCount") or 0)>0 then
+		if saved and ((saved:GetAttribute("RRB_EventCount") or 0)>0 or (saved:GetAttribute("RRB_SoundCount") or 0)>0) then
 			local data=readScene(scene)
 			payload.events=data.events
-			payload.scene_version=3
+			payload.sounds=data.sounds
+			payload.scene_version=data.scene_version
 			payload.fps,payload.duration=data.fps,data.duration
 			payload.frame_start,payload.frame_end=data.frame_start,data.frame_end
 		end
@@ -700,6 +702,8 @@ return function(deps: any): any
 		local payload = api.Serialize()
 		assert(not payload.events or table.find(capabilities,"timeline_events_v1"),
 			t("Для событий обновите расширение Blender до 1.2.0","Update the Blender extension to 1.2.0 for timeline events"))
+		assert(not payload.sounds or table.find(capabilities,"sound_tracks_v1"),
+			t("Для звуков обновите расширение Blender до 1.5.0","Update the Blender extension to 1.5.0 for sounds"))
 		for _, actor in payload.actors do
 			if actor.rig_type == "SKINNED" then
 				assert(table.find(capabilities, "skinned_mesh"), t("Для мешей с костями обновите расширение Blender до 1.0.0.", "Skinned rigs require Blender extension 1.0.0 or newer."))
@@ -880,6 +884,7 @@ return function(deps: any): any
 				end
 				for _,item in resultFolder:GetChildren() do item:SetAttribute("RRB_Generated",true) end
 				resultFolder:SetAttribute("RRB_EventCount",if payload.events then #payload.events else 0)
+				resultFolder:SetAttribute("RRB_SoundCount",if payload.sounds then #payload.sounds else 0)
 				resultFolder:SetAttribute("RRB_SceneName",importedName)
 				resultFolder:SetAttribute("RRB_SceneId", payload.scene_id)
 				resultFolder:SetAttribute("FPS", payload.fps)
@@ -1018,7 +1023,7 @@ return function(deps: any): any
 
 	function api.PullAnimation()
 		local scene=getScene()
-		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_version=3&scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
+		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_version=3&sound_tracks=1&scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
 		assert(scene==getScene(),t("Сцена изменилась","The selection changed"))
 		local result = api.ImportAnimation(payload)
 		deps.log("INFO", t("Сцена сохранена · ", "Saved cutscene · ") .. result:GetFullName(), payload.correlation_id)

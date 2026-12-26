@@ -70,8 +70,8 @@ def main():
         + "return (function()\n" + authoring + "\nend)()\nend\n", encoding="utf-8")
     core = (ROOT / "roblox_plugin/RobloxRigBridge.server.lua").read_text(encoding="utf-8").split("-- Optional child modules", 1)[0]
     (ROOT / "artifacts/skinned_rig_factory.luau").write_text(
-        "return function(env)\nlocal game,workspace,Instance,CFrame,Vector3,typeof,Enum,script,require,plugin,Content = "
-        "env.game,env.workspace,env.Instance,env.CFrame,env.Vector3,env.typeof,env.Enum,env.script,env.require,env.plugin,env.Content\n"
+        "return function(env)\nlocal game,workspace,Instance,CFrame,Vector3,typeof,Enum,script,require,plugin,Content,Vector2 = "
+        "env.game,env.workspace,env.Instance,env.CFrame,env.Vector3,env.typeof,env.Enum,env.script,env.require,env.plugin,env.Content,env.Vector2\n"
         + core + "\nreturn {inspect=inspectRig,serialize=serializeRig,sequence=createKeyframeSequence,"
         "batch=newVisualBatch,prepare=prepareGeometry}\nend\n", encoding="utf-8")
     storage = (ROOT / "roblox_plugin/CinematicStorage.lua").read_text(encoding="utf-8")
@@ -112,6 +112,11 @@ def main():
     tests.append("cinematic_size.luau")
     tests.append("cinematic_trigger.luau")
     tests.append("cinematic_multiplayer.luau")
+    audio_fixture = ROOT / "artifacts/cinematic_sounds_roundtrip.json"
+    if audio_fixture.exists():
+        sounds = json.loads(audio_fixture.read_text(encoding="utf-8"))
+        audio_fixture.with_suffix(".luau").write_text("return " + literal(sounds), encoding="utf-8")
+        tests.append("cinematic_sounds.luau")
     mixed_fixture = ROOT / "artifacts/cinematic_mixed_sources_roundtrip.json"
     if mixed_fixture.exists():
         mixed = json.loads(mixed_fixture.read_text(encoding="utf-8"))
@@ -125,7 +130,7 @@ def main():
         tests = [name for name in tests if name in {
             "cinematic_timeline.luau", "cinematic_player_placement.luau", "cinematic_playback.luau",
             "cinematic_scene.luau", "cinematic_trigger.luau", "rig_preview.luau", "studio_panel.luau",
-            "cinematic_multiplayer.luau", "cinematic_size.luau", "shared_skin_playback.luau",
+            "cinematic_multiplayer.luau", "cinematic_sounds.luau", "cinematic_size.luau", "shared_skin_playback.luau",
         }]
     for filename in tests:
         subprocess.run([executable("luau"), str(ROOT / "tests/luau" / filename)],

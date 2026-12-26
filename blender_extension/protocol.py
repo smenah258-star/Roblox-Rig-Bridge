@@ -260,6 +260,26 @@ def _validate_skin(part, part_by_id, parent_of, result):
             return
 
 
+def _validate_surface(part, path, result):
+    if "classic_clothing" in part:
+        _validate_decals(part["classic_clothing"], path + ".classic_clothing", result)
+    surface = part.get("surface_appearance")
+    if surface is None:
+        return
+    base = path + ".surface_appearance"
+    if not isinstance(surface, dict):
+        result.errors.append(base + ": expected an object")
+        return
+    if "color" in surface and _vector(surface["color"], base + ".color", result):
+        if any(not 0 <= v <= 1 for v in surface["color"]):
+            result.errors.append(base + ".color: components must be in 0..1")
+    if "alpha_mode" in surface:
+        _required_string(surface["alpha_mode"], base + ".alpha_mode", result)
+    for key in ("normal_ref", "roughness_ref", "metalness_ref"):
+        if key in surface:
+            _required_string(surface[key], base + "." + key, result)
+
+
 def _validate_decals(decals: Any, path: str, result: ValidationResult) -> None:
     if not isinstance(decals, list):
         result.errors.append(f"{path}: expected an array")
@@ -270,6 +290,8 @@ def _validate_decals(decals: Any, path: str, result: ValidationResult) -> None:
             result.errors.append(f"{decal_path}: expected an object")
             continue
         face = decal.get("face")
+        if "classic_region" in decal and decal["classic_region"] not in ("Left", "Right", "Torso"):
+            result.errors.append(decal_path + ".classic_region: unknown template region")
         if not isinstance(face, str) or face not in DECAL_FACES:
             result.errors.append(f"{decal_path}.face: expected a Roblox face")
         _required_string(decal.get("texture_ref"), f"{decal_path}.texture_ref", result)
@@ -386,6 +408,7 @@ def validate_rig_payload(payload: Any) -> ValidationResult:
         _cframe(part.get("cframe"), f"{path}.cframe", result)
         if "color" in part:
             _vector(part.get("color"), f"{path}.color", result)
+        _validate_surface(part, path, result)
         if "decals" in part:
             _validate_decals(part["decals"], f"{path}.decals", result)
         if "material" in part:

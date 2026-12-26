@@ -102,6 +102,7 @@ def remember_timeline(origin, scene=None):
 
 
 def activate_scene(origin, scene=None):
+    from . import cinematic_sounds
     scene = scene or bpy.context.scene
     previous = next((o for o in cinematic_origins(scene) if o.get("rrb_scene_id") == scene.get("rrb_active_cinematic")), None)
     if previous and previous != origin:
@@ -109,6 +110,7 @@ def activate_scene(origin, scene=None):
     if bpy.context.object and bpy.context.object.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
     scene["rrb_active_cinematic"] = origin["rrb_scene_id"]
+    cinematic_sounds.activate(scene, origin["rrb_scene_id"])
     if origin.get("rrb_timeline"):
         timeline = json.loads(origin["rrb_timeline"])
         start, end, fps, base = timeline[:4]
@@ -788,6 +790,9 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
                     name = cinematic_events.marker_name(origin, event["name"], channels[event["channel"]], event["id"])
                     created_markers.append(scene.timeline_markers.new(name, frame=event["frame"]))
                 origin["rrb_event_serial"] = max(event["id"] for event in payload["events"])
+        if not retained and payload.get("sounds"):
+            from . import cinematic_sounds
+            cinematic_sounds.restore(scene, origin, payload, created_markers)
         return origin
     except Exception:
         for marker in created_markers:
@@ -808,6 +813,8 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
                 del scene["rrb_active_cinematic"]
         else:
             scene["rrb_active_cinematic"] = old_id
+        from . import cinematic_sounds
+        cinematic_sounds.activate(scene, old_id)
         for key, value in old_cache.items():
             if value is None:
                 if key in scene:
@@ -1051,6 +1058,8 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
     fps = scene.render.fps / scene.render.fps_base
     from .cinematic_events import collect
     events = collect(scene, origin)
+    from . import cinematic_sounds
+    sounds = cinematic_sounds.collect(scene, origin)
     frames = sample_frames(scene.frame_start, scene.frame_end, sample_step, max_samples=MAX_SCENE_SAMPLES)
     actors = actor_entries(origin)
     stand_in = player_stand_in(actors)
@@ -1087,6 +1096,8 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
     }
     if events:
         payload.update(scene_version=3, events=events)
+    if sounds:
+        payload["sounds"] = sounds
     prop_warnings = {}
     for participant in actors:
         actor, metadata = participant["source"], participant["rig"]

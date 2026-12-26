@@ -4,7 +4,7 @@
 	<Item class="Script" referent="RBX_ROBLOX_RIG_BRIDGE">
 		<Properties>
 			<ProtectedString name="Source"><![CDATA[--!strict
--- Roblox Rig Bridge 1.3.0
+-- Roblox Rig Bridge 1.5.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -589,55 +589,24 @@ local function contentCandidates(meshId: string, directContent: any?): { any }
 	return candidates
 end
 
-local function textureCandidatesForPart(part: BasePart): (string?, { any })
-	local textureId = ""
-	local directContent = nil
+local function imageSource(source: any, idKey: string, contentKey: string): (string?, {any})
+	local ok, content = pcall(function() return source[contentKey] end)
+	local found, uri = pcall(function() return source[idKey] end)
+	local id = if found and typeof(uri) == "string" then uri else ""
+	local candidates = contentCandidates(id, if ok then content else nil)
+	if id == "" and #candidates == 0 then return nil, {} end
+	return id, candidates
+end
 
-	local surfaceAppearance = part:FindFirstChildWhichIsA("SurfaceAppearance")
-	if surfaceAppearance then
-		local appearance = surfaceAppearance :: any
-		local contentOk, contentResult = pcall(function()
-			return appearance.ColorMapContent
-		end)
-		if contentOk then
-			directContent = contentResult
-		end
-		local idOk, idResult = pcall(function()
-			return appearance.ColorMap
-		end)
-		if idOk and typeof(idResult) == "string" then
-			textureId = idResult
-		end
-	elseif part:IsA("MeshPart") then
-		local contentOk, contentResult = pcall(function()
-			return part.TextureContent
-		end)
-		if contentOk then
-			directContent = contentResult
-		end
-		local idOk, idResult = pcall(function()
-			return part.TextureID
-		end)
-		if idOk and typeof(idResult) == "string" then
-			textureId = idResult
-		end
-	else
-		local dataMesh = part:FindFirstChildWhichIsA("DataModelMesh")
-		if dataMesh and (dataMesh:IsA("FileMesh") or dataMesh:IsA("SpecialMesh")) then
-			local ok, result = pcall(function()
-				return (dataMesh :: any).TextureId
-			end)
-			if ok and typeof(result) == "string" then
-				textureId = result
-			end
-		end
+local function textureCandidatesForPart(part: BasePart): (string?, {any})
+	if part:IsA("MeshPart") then
+		return imageSource(part, "TextureID", "TextureContent")
 	end
-
-	local candidates = contentCandidates(textureId, directContent)
-	if textureId == "" and #candidates == 0 then
-		return nil, {}
+	local mesh = part:FindFirstChildWhichIsA("DataModelMesh")
+	if mesh and (mesh:IsA("FileMesh") or mesh:IsA("SpecialMesh")) then
+		return imageSource(mesh, "TextureId", "TextureContent")
 	end
-	return textureId, candidates
+	return nil, {}
 end
 
 local function assetError(value: any): string
@@ -916,20 +885,25 @@ end
 
 -- The same reader handles a character, prop, or piece of scenery. Each group
 -- owns its texture table, while immutable meshes can be read once per send.
+-- Keep Content objects out of JSON. Extra maps are read only once all base
+-- colors and decals have had first access to the packet budget.
+local surfaceRequests: any = setmetatable({}, {__mode = "k"})
 local function newVisualBatch(warnings: {string}, cache: any)
 	local textures, known, bytes = {}, {}, 0
 	local function addTexture(ref: string, source: Instance, candidates: {any})
-		if known[ref] then return end
-		known[ref] = true
+		if known[ref] ~= nil then return known[ref] end
+		known[ref] = false
 		local texture = extractTexturePixels(source:GetFullName(), ref, candidates, warnings)
-		if not texture then return end
+		if not texture then return false end
 		if #textures >= 32 or bytes + texture.byte_count > MAX_TEXTURE_RAW_BYTES then
 			table.insert(warnings, source:GetFullName() .. t(": превышен лимит текстур", ": texture budget exceeded"))
-			return
+			return false
 		end
 		bytes += texture.byte_count
 		texture.byte_count = nil
 		table.insert(textures, texture)
+		known[ref] = true
+		return true
 	end
 	local function read(part: BasePart, data: any, skin: any?)
 		data.size, data.color = vector3Components(part.Size), color3Components(part.Color)
@@ -943,11 +917,38 @@ local function newVisualBatch(warnings: {string}, cache: any)
 		end
 		if data.geometry then data.geometry.rigid = nil end
 		if part:IsA("Part") then data.shape = part.Shape.Name end
-		local textureId, candidates = textureCandidatesForPart(part)
-		if textureId ~= nil then
-			local ref = if textureId ~= "" then textureId else "embedded:" .. data.id
-			data.texture_id, data.texture_ref = textureId, ref
-			addTexture(ref, part, candidates)
+		local appearance = part:FindFirstChildWhichIsA("SurfaceAppearance") :: any
+		local hasColor = false
+		if appearance then
+			local surface: any = {}
+			local uri, candidates = imageSource(appearance, "ColorMap", "ColorMapContent")
+			if uri ~= nil then
+				local ref = if uri ~= "" then uri else "color:" .. data.id
+				hasColor = addTexture(ref, appearance, candidates) == true
+				if hasColor then
+					data.texture_id, data.texture_ref = uri, ref
+					surface.color = color3Components(appearance.Color)
+					surface.alpha_mode = appearance.AlphaMode.Name
+				end
+			end
+			for _, key in {"Normal", "Roughness", "Metalness"} do
+				local id, sources = imageSource(appearance, key .. "Map", key .. "MapContent")
+				if id == nil then continue end
+				local ref = if id ~= "" then id else key .. ":" .. data.id
+				surface[string.lower(key) .. "_ref"] = ref
+				if not surfaceRequests[textures] then surfaceRequests[textures] = {} end
+				table.insert(surfaceRequests[textures], {ref=ref, candidates=sources,
+					name=part:GetFullName() .. " · " .. key})
+			end
+			if next(surface) then data.surface_appearance = surface end
+		end
+		if not hasColor then
+			local textureId, candidates = textureCandidatesForPart(part)
+			if textureId ~= nil then
+				local ref = if textureId ~= "" then textureId else "embedded:" .. data.id
+				data.texture_id, data.texture_ref = textureId, ref
+				addTexture(ref, part, candidates)
+			end
 		end
 		local decals = {}
 		for index, child in part:GetChildren() do
@@ -970,14 +971,49 @@ local function newVisualBatch(warnings: {string}, cache: any)
 		end
 		if #decals > 0 then data.decals = decals end
 	end
-	return {read = read, textures = textures}
+	local function clothing(model: Instance, instances: {BasePart}, parts: {any})
+		-- Classic templates fit rectangular R6 body parts only. Never project
+		-- them over a custom mesh, layered outfit or accessory.
+		if not model:FindFirstChild("Torso") or not model:FindFirstChild("HumanoidRootPart") then return end
+		for index, spec in {{"Pants","PantsTemplate","Leg"},{"Shirt","ShirtTemplate","Arm"},{"ShirtGraphic","Graphic",""}} do
+			local item = model:FindFirstChildOfClass(spec[1]) :: any
+			if not item then continue end
+			local uri, candidates = imageSource(item, spec[2], spec[2] .. "Content")
+			if uri == nil then continue end
+			local ref = if uri ~= "" then uri else "classic:" .. spec[1]
+			local used = false
+			for i, part in instances do
+				if part.Parent ~= model or not part:IsA("Part") or part.Shape.Name ~= "Block"
+					or part:FindFirstChildWhichIsA("DataModelMesh") then continue end
+				local side = if part.Name == "Torso" then "Torso"
+					elseif part.Name == "Right " .. spec[3] then "Right"
+					elseif part.Name == "Left " .. spec[3] then "Left" else nil
+				if not side then continue end
+				local data = parts[i]
+				data.classic_clothing = data.classic_clothing or {}
+				table.insert(data.classic_clothing, {face="Front", texture_ref=ref,
+					classic_region=if spec[3] ~= "" then side else nil,
+					color=color3Components(item.Color3), z_index=index-4})
+				used = true
+			end
+			if used then
+				if not surfaceRequests[textures] then surfaceRequests[textures] = {} end
+				table.insert(surfaceRequests[textures], 1, {ref=ref, candidates=candidates, name=item:GetFullName()})
+			end
+		end
+	end
+	return {read = read, textures = textures, clothing = clothing}
 end
 
 local function prepareGeometry(payload: any, capabilities: {string}): string
 	local exact, proxy, reused, images, missingWeights = 0, 0, 0, 0, 0
 	local references = table.find(capabilities, "geometry_ref") ~= nil
+	local pending = {}
 	local function group(container: any)
 		local seen = {}
+		if container.textures and surfaceRequests[container.textures] and table.find(capabilities, "surface_maps") then
+			table.insert(pending, container)
+		end
 		images += #(container.textures or {})
 		for _, item in container.parts or container.nodes do
 			if item.skin_host_id then
@@ -1008,7 +1044,35 @@ local function prepareGeometry(payload: any, capabilities: {string}): string
 		group(payload.environment)
 		for _, prop in payload.animated_props do group(prop) end
 	end
+	local skipped = 0
+	if #pending > 0 then
+		-- Gzip allows larger decoded geometry, but noisy maps can compress
+		-- poorly. Add optional images only within the uncompressed budget.
+		local room = math.min(16 * 1024 * 1024 + 4096, MAX_BODY_BYTES - #HttpService:JSONEncode(payload) - 4096)
+		for _, container in pending do
+			local textures, seen = container.textures, {}
+			for _, item in textures do seen[item.id] = true end
+			for _, request in surfaceRequests[textures] do
+				if seen[request.ref] then continue end
+				seen[request.ref] = true
+				if #textures >= 32 or room < 128 then skipped += 1; continue end
+				local texture = extractTexturePixels(request.name, request.ref, request.candidates, {})
+				if not texture then skipped += 1; continue end
+				local cost = #texture.rgba_base64 + #HttpService:JSONEncode(texture.id) + 100
+				if cost > room then skipped += 1; continue end
+				room -= cost
+				texture.byte_count = nil
+				table.insert(textures, texture)
+				images += 1
+			end
+			surfaceRequests[textures] = nil
+		end
+	end
 	local summary = string.format(t("Меши %d  ·  Повторы %d  ·  Текстуры %d", "Meshes %d  ·  Reused %d  ·  Textures %d"), exact, reused, images)
+	if skipped > 0 then
+		summary ..= string.format(t("\nТекстур пропущено из-за доступа или лимита: %d",
+			"\nTextures skipped due to access or transfer limits: %d"), skipped)
+	end
 	if proxy > 0 then
 		summary ..= string.format(t("\nУпрощённых деталей %d. Для замены используйте «Точный OBJ».",
 			"\n%d bounds proxies. Use Exact OBJ to replace them."), proxy)
@@ -1079,7 +1143,7 @@ local function serializeRig(model: Instance, graph: RigGraph, correlationId: str
 			batch.read(part, serialized, skinFor(part))
 			parts[index] = serialized
 		end
-
+		batch.clothing(model, graph.parts, parts)
 
 		local motors = table.create(#graph.motors)
 		for index, motor in graph.motors do
@@ -1864,7 +1928,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.3.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.5.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd
@@ -3813,6 +3877,7 @@ return function(deps: any): any
 		local duration = output and output:GetAttribute("Duration")
 		return {scene=scene, data=output and output:FindFirstChild("SceneData"),
 			count=output and output:GetAttribute("RRB_EventCount"), actors=#refs(scene,"Actors"), props=#refs(scene,"AnimatedProps"),
+			soundCount=output and output:GetAttribute("RRB_SoundCount"),
 			environment=#refs(scene,"Environment"), duration=duration}
 	end
 	function api.Scenes(): any
@@ -3898,7 +3963,7 @@ return function(deps: any): any
 
 	function api.EventList()
 		local data=readScene(getScene())
-		return data.events or {},data.frame_start,data.fps
+		return data.events or {},data.frame_start,data.fps,data.sounds
 	end
 	function api.TestScene()
 		editable()
@@ -3936,7 +4001,7 @@ return function(deps: any): any
 			table.insert(installed,child)
 			child.Parent=output
 		end
-		for _,key in {"FPS","Duration","RRB_Language","RRB_EventCount","RRB_SceneName"} do
+		for _,key in {"FPS","Duration","RRB_Language","RRB_EventCount","RRB_SoundCount","RRB_SceneName"} do
 			table.insert(attrs,{key,output:GetAttribute(key)})
 			output:SetAttribute(key,staged:GetAttribute(key))
 		end
@@ -4237,10 +4302,11 @@ return function(deps: any): any
 			actors = {}, animated_props = {}, cameras = {}, export_camera = false,
 		}
 		local saved=outputFor(scene)
-		if saved and (saved:GetAttribute("RRB_EventCount") or 0)>0 then
+		if saved and ((saved:GetAttribute("RRB_EventCount") or 0)>0 or (saved:GetAttribute("RRB_SoundCount") or 0)>0) then
 			local data=readScene(scene)
 			payload.events=data.events
-			payload.scene_version=3
+			payload.sounds=data.sounds
+			payload.scene_version=data.scene_version
 			payload.fps,payload.duration=data.fps,data.duration
 			payload.frame_start,payload.frame_end=data.frame_start,data.frame_end
 		end
@@ -4286,6 +4352,8 @@ return function(deps: any): any
 		local payload = api.Serialize()
 		assert(not payload.events or table.find(capabilities,"timeline_events_v1"),
 			t("Для событий обновите расширение Blender до 1.2.0","Update the Blender extension to 1.2.0 for timeline events"))
+		assert(not payload.sounds or table.find(capabilities,"sound_tracks_v1"),
+			t("Для звуков обновите расширение Blender до 1.5.0","Update the Blender extension to 1.5.0 for sounds"))
 		for _, actor in payload.actors do
 			if actor.rig_type == "SKINNED" then
 				assert(table.find(capabilities, "skinned_mesh"), t("Для мешей с костями обновите расширение Blender до 1.0.0.", "Skinned rigs require Blender extension 1.0.0 or newer."))
@@ -4466,6 +4534,7 @@ return function(deps: any): any
 				end
 				for _,item in resultFolder:GetChildren() do item:SetAttribute("RRB_Generated",true) end
 				resultFolder:SetAttribute("RRB_EventCount",if payload.events then #payload.events else 0)
+				resultFolder:SetAttribute("RRB_SoundCount",if payload.sounds then #payload.sounds else 0)
 				resultFolder:SetAttribute("RRB_SceneName",importedName)
 				resultFolder:SetAttribute("RRB_SceneId", payload.scene_id)
 				resultFolder:SetAttribute("FPS", payload.fps)
@@ -4604,7 +4673,7 @@ return function(deps: any): any
 
 	function api.PullAnimation()
 		local scene=getScene()
-		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_version=3&scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
+		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_version=3&sound_tracks=1&scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
 		assert(scene==getScene(),t("Сцена изменилась","The selection changed"))
 		local result = api.ImportAnimation(payload)
 		deps.log("INFO", t("Сцена сохранена · ", "Saved cutscene · ") .. result:GetFullName(), payload.correlation_id)
@@ -4957,11 +5026,13 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 		type = camera.CameraType, subject = camera.CameraSubject, fov = camera.FieldOfView,
 		mode = camera.FieldOfViewMode, cframe = camera.CFrame, focus = camera.Focus,
 	} else nil
+	local sounds = if data.sounds and options.Sounds~=false and RunService:IsClient() then Timeline.Sounds(data) else nil
 	local handle: any = { connection = nil, stopped = false }
 	function handle.Stop()
 		if handle.stopped then return end
 		handle.stopped = true
 		if handle.connection then handle.connection:Disconnect() end
+		if sounds then sounds.Clear() end
 		for _, track in tracks do track:Stop(0) end
 		for target,base in scaledProps do offsets[target](base,unit) end
 		if camera and previous and options.RestoreCamera ~= false then
@@ -4985,7 +5056,7 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 	local duration = Timeline.Duration(data)
 	local function apply(time: number)
 		Runtime.Apply(data, Runtime.Sample(data, time), anchor, bindings, offsets)
-
+		if sounds then sounds.Update(time,speed,true,camera~=nil) end
 	end
 	local ok, message = pcall(apply, 0)
 	if not ok then handle.Stop(); error(tostring(message), 0) end
@@ -5096,6 +5167,30 @@ function Validation.Animation(data: any, translate: Translator?)
 		end
 	else
 		assert(data.events==nil,t("События требуют формат v3","Events require scene format v3"))
+	end
+	if data.sounds ~= nil then
+		local sounds=array(data.sounds,t("Звуки","Sounds"),256)
+		assert(#sounds>0,t("Пустой список звуков","Empty sound list"))
+		local previous=data.frame_start
+		local fields={name=true,asset_id=true,channel=true,frame=true,end_frame=true,volume=true,offset=true}
+		for index,cue in sounds do
+			local label=t("Звук ","Sound ")..index
+			assert(type(cue)=="table",label)
+			for key in cue do assert(fields[key],label..t(" · неизвестное поле"," · unexpected field")) end
+			local id,name=cue.asset_id,cue.name
+			assert(type(id)=="string" and ((#id<=32 and id:match("^rbxassetid://[1-9]%d*$"))
+				or id=="rbxasset://sounds/action_jump.mp3" or id=="rbxasset://sounds/action_jump_land.mp3"),
+				label..t(" · неверный ID аудио"," · invalid audio ID"))
+			assert(type(name)=="string" and #name<=36 and utf8.len(name) and name:find("%S")
+				and not name:find("%c") and not name:find("[RS:",1,true),label..t(" · неверное имя"," · invalid name"))
+			assert(cue.channel=="VISUAL" or cue.channel=="CAMERA",label..t(" · неверный канал"," · invalid channel"))
+			assert(finite(cue.frame) and finite(cue.end_frame) and cue.frame%1==0 and cue.end_frame%1==0
+				and previous<=cue.frame and cue.frame<cue.end_frame and cue.end_frame<=data.frame_end,
+				label..t(" · неверное время звука"," · invalid sound range"))
+			assert(finite(cue.volume) and cue.volume>=0 and cue.volume<=10 and finite(cue.offset)
+				and cue.offset>=0 and cue.offset<=86400,label..t(" · неверная громкость или смещение"," · invalid volume or offset"))
+			previous=cue.frame
+		end
 	end
 	assert(typeof(data.origin) == "table", t("Отсутствует начало координат катсцены", "The SceneOrigin metadata is missing."))
 	stringValue(data.origin.id, "origin.id")
@@ -5239,7 +5334,7 @@ function Validation.Normalize(data: any, translate: Translator?): any
 	local result = {}
 	for _, key in {"protocol_version","scene_version","kind","coordinate_space","correlation_id",
 		"scene_id","name","fps","frame_start","frame_end","duration","origin","export_camera",
-		"actors","animated_props","cameras","player_start","events"} do result[key] = copy(data[key]) end
+		"actors","animated_props","cameras","player_start","events","sounds"} do result[key] = copy(data[key]) end
 	local duration = (data.frame_end-data.frame_start)/data.fps
 	local function include(track: any) duration = math.max(duration, track.keyframes[#track.keyframes].time) end
 	for _, actor in result.actors do include(actor.animation); include(actor.root_motion) end
@@ -5335,6 +5430,95 @@ function Timeline.Local(context: any, event: any, seconds: number, alive: () -> 
 			Timeline.Invoke(item.callback,context,event,seconds)
 		end
 	end
+end
+
+-- One cue cursor per local view. Only IDs and timing belong to SceneData.
+-- Loading is asynchronous; late or streaming viewers join at the current time.
+function Timeline.Sounds(data: any)
+	local tracks=data.sounds
+	local nextIndex,last,shown,camera=1,nil,nil,nil
+	local active: any={}
+	local pending: any={}
+	local self: any={}
+	local function discard(item)
+		if item.sound then
+			local sound=item.sound
+			item.sound=nil
+			pcall(function() sound:Stop() end)
+			pcall(function() sound:Destroy() end)
+		end
+	end
+	function self.Clear()
+		for _,item in active do discard(item) end
+		table.clear(active)
+		table.clear(pending)
+		nextIndex,last=1,nil
+	end
+	local function step(item, now, speed)
+		local cue=item.cue
+		local sound=item.sound
+		if not sound then
+			sound=Instance.new("Sound")
+			item.sound=sound
+			sound.Name="RRB · "..cue.name
+			sound.Volume=cue.volume
+			sound.SoundId=cue.asset_id
+			sound.Parent=game:GetService("SoundService")
+		end
+		if now<item.start or not sound.IsLoaded then return true end
+		local position=cue.offset+now-item.start
+		if sound.TimeLength>0 and position>=sound.TimeLength then return false end
+		if item.speed~=speed then sound.PlaybackSpeed=speed; item.speed=speed end
+		if not item.started then
+			sound.TimePosition=position
+			sound:Play()
+			item.started=true
+		elseif not sound.Playing then
+			return false
+		elseif math.abs(sound.TimePosition-position)>.12 then
+			sound.TimePosition=position
+		end
+		return true
+	end
+	function self.Update(now: number, speed: number, visual: boolean, hasCamera: boolean)
+		if last and now<last then self.Clear() end
+		if last and (visual~=shown or hasCamera~=camera) then
+			-- Switching shots should not restart the shared audio bed.
+			for i=#active,1,-1 do
+				local item=active[i]
+				if not (if item.cue.channel=="CAMERA" then hasCamera else visual) then
+					discard(item)
+					pending[item.cue]=nil
+					table.remove(active,i)
+				end
+			end
+			if (visual and not shown) or (hasCamera and not camera) then nextIndex=1 end
+		end
+		last,shown,camera=now,visual,hasCamera
+		while nextIndex<=#tracks do
+			local cue=tracks[nextIndex]
+			local start=(cue.frame-data.frame_start)/data.fps
+			if start>now+.75*speed then break end
+			nextIndex+=1
+			local finish=(cue.end_frame-data.frame_start)/data.fps
+			if finish>now and cue.volume>0 and not pending[cue] and (if cue.channel=="CAMERA" then hasCamera else visual) then
+				pending[cue]=true
+				table.insert(active,{cue=cue,start=start,finish=finish})
+			end
+		end
+		for i=#active,1,-1 do
+			local item=active[i]
+			local keep=false
+			if now<item.finish then
+				local ok,playing=pcall(step,item,now,speed)
+				if ok then keep=playing else
+					(warn or print)("[Rig Bridge] "..item.cue.name.." · "..tostring(playing))
+				end
+			end
+			if not keep then discard(item); table.remove(active,i) end
+		end
+	end
+	return self
 end
 
 function Timeline.Interval(keys: any, time: number): (any, any, number)
@@ -5732,12 +5916,19 @@ return function(deps: any): any
 	function Preview.New(data: any, anchor: any, bindings: any, onError: any): any
 		data = deps.validation.Normalize(data, t)
 		local active: any = nil
+		local sounds = if data.sounds then Timeline.Sounds(data) else nil
 		local controller = Timeline.New(Timeline.Duration(data), {
 			begin = function()
 				active = if deps.session then deps.session(data,anchor,bindings) else session(data,anchor,bindings)
 				active.Begin()
 			end,
 			apply = function(time: number, camera: boolean) active.Apply(time,camera) end,
+			changed = function(state)
+				if sounds then
+					if state.state=="PLAYING" then sounds.Update(state.time,state.speed,true,true)
+					else sounds.Clear() end
+				end
+			end,
 			restore = function() if active then active.Restore(); active = nil end end,
 			error = onError,
 		})
@@ -5947,7 +6138,12 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 	local page=1
 	local showing=nil
 	local function showEvents(index)
-		local events,start,fps=api.EventList()
+		local events,start,fps,sounds=api.EventList()
+		if sounds then
+			events=table.clone(events)
+			for _,sound in sounds do table.insert(events,sound) end
+			table.sort(events,function(a,b) return a.frame<b.frame end)
+		end
 		for _,child in eventMenu:GetChildren() do
 			if child:IsA("GuiObject") then child:Destroy() end
 		end
@@ -5960,6 +6156,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 			local seconds=(event.frame-start)/fps
 			local channel=if event.channel=="SERVER" then t("Сервер","Server")
 				elseif event.channel=="VISUAL" then t("Зрители","Viewers") else t("Камера","Camera")
+			if event.asset_id then channel=t("Звук","Sound").." · "..channel end
 			button(row(i+1,34,eventMenu),string.format("%d · %.3f %s · %s · %s",event.frame,seconds,t("с","s"),channel,event.name),nil,
 				function() previewUI.Seek(seconds) end)
 		end
@@ -6050,7 +6247,9 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		importButton.Text=if target then t("Обновить сцену","Update scene") else t("Забрать анимацию","Import animation")
 		local version=current and current.data
 		if version~=showing then showing=version; eventMenu.Visible=false end
-		eventsButton.Text=t("События таймлайна","Timeline events")..(if current and current.count then "  ·  "..current.count else "").."  ▾"
+		local hasSounds = current and (current.soundCount or 0)>0
+		eventsButton.Text=if hasSounds then t("События и звуки","Events and sounds").."  ·  "..((current.count or 0)+current.soundCount).."  ▾"
+			else t("События таймлайна","Timeline events")..(if current and current.count then "  ·  "..current.count else "").."  ▾"
 		playbackSettings(target, target and api.PlaybackSettings(target))
 		previewUI.SetDuration(current and current.duration)
 		previewCard.Visible = current ~= nil and current.duration ~= nil
@@ -7985,6 +8184,7 @@ local function stop(state)
 	sessions[state.token]=nil
 	if active==state then active=nil end
 	if state.connection then state.connection:Disconnect() end
+	if state.sounds then state.sounds.Clear() end
 	if visibilityBound and not next(sessions) then
 		visibilityBound=false
 		RunService:UnbindFromRenderStep("RRB_PrivateSceneVisibility")
@@ -8100,6 +8300,13 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 			return
 		end
 		state.data=data
+		if data.sounds then
+			local timeline=require(root:WaitForChild("CinematicTimeline"))
+			if sessions[token]~=state then return end
+			state.sounds=timeline.Sounds(data)
+			local lead=workspace:GetServerTimeNow()-start
+			if lead<0 then state.sounds.Update(lead,1,presentation.Visual~=false,state.useCamera==true) end
+		end
 		if data.events then
 			local timeline=require(root:WaitForChild("CinematicTimeline"))
 			if sessions[token]~=state then return end
@@ -8141,6 +8348,7 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 					if state.camera then runtime.Apply(data,samples or runtime.Sample(data,time),anchor,{Camera=state.camera.object}) end
 				end
 				if not state.started and state.poses then state.poses.StartSounds() end
+				if state.sounds then state.sounds.Update(time,1,presentation.Visual~=false,cameraState==state) end
 				if state.advance then state.advance(time) end
 			end)
 			if not applied then fail(problem); return end

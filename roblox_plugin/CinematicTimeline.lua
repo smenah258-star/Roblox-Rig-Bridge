@@ -81,6 +81,95 @@ function Timeline.Local(context: any, event: any, seconds: number, alive: () -> 
 	end
 end
 
+-- One cue cursor per local view. Only IDs and timing belong to SceneData.
+-- Loading is asynchronous; late or streaming viewers join at the current time.
+function Timeline.Sounds(data: any)
+	local tracks=data.sounds
+	local nextIndex,last,shown,camera=1,nil,nil,nil
+	local active: any={}
+	local pending: any={}
+	local self: any={}
+	local function discard(item)
+		if item.sound then
+			local sound=item.sound
+			item.sound=nil
+			pcall(function() sound:Stop() end)
+			pcall(function() sound:Destroy() end)
+		end
+	end
+	function self.Clear()
+		for _,item in active do discard(item) end
+		table.clear(active)
+		table.clear(pending)
+		nextIndex,last=1,nil
+	end
+	local function step(item, now, speed)
+		local cue=item.cue
+		local sound=item.sound
+		if not sound then
+			sound=Instance.new("Sound")
+			item.sound=sound
+			sound.Name="RRB · "..cue.name
+			sound.Volume=cue.volume
+			sound.SoundId=cue.asset_id
+			sound.Parent=game:GetService("SoundService")
+		end
+		if now<item.start or not sound.IsLoaded then return true end
+		local position=cue.offset+now-item.start
+		if sound.TimeLength>0 and position>=sound.TimeLength then return false end
+		if item.speed~=speed then sound.PlaybackSpeed=speed; item.speed=speed end
+		if not item.started then
+			sound.TimePosition=position
+			sound:Play()
+			item.started=true
+		elseif not sound.Playing then
+			return false
+		elseif math.abs(sound.TimePosition-position)>.12 then
+			sound.TimePosition=position
+		end
+		return true
+	end
+	function self.Update(now: number, speed: number, visual: boolean, hasCamera: boolean)
+		if last and now<last then self.Clear() end
+		if last and (visual~=shown or hasCamera~=camera) then
+			-- Switching shots should not restart the shared audio bed.
+			for i=#active,1,-1 do
+				local item=active[i]
+				if not (if item.cue.channel=="CAMERA" then hasCamera else visual) then
+					discard(item)
+					pending[item.cue]=nil
+					table.remove(active,i)
+				end
+			end
+			if (visual and not shown) or (hasCamera and not camera) then nextIndex=1 end
+		end
+		last,shown,camera=now,visual,hasCamera
+		while nextIndex<=#tracks do
+			local cue=tracks[nextIndex]
+			local start=(cue.frame-data.frame_start)/data.fps
+			if start>now+.75*speed then break end
+			nextIndex+=1
+			local finish=(cue.end_frame-data.frame_start)/data.fps
+			if finish>now and cue.volume>0 and not pending[cue] and (if cue.channel=="CAMERA" then hasCamera else visual) then
+				pending[cue]=true
+				table.insert(active,{cue=cue,start=start,finish=finish})
+			end
+		end
+		for i=#active,1,-1 do
+			local item=active[i]
+			local keep=false
+			if now<item.finish then
+				local ok,playing=pcall(step,item,now,speed)
+				if ok then keep=playing else
+					(warn or print)("[Rig Bridge] "..item.cue.name.." · "..tostring(playing))
+				end
+			end
+			if not keep then discard(item); table.remove(active,i) end
+		end
+	end
+	return self
+end
+
 function Timeline.Interval(keys: any, time: number): (any, any, number)
 	if #keys == 0 then error(bridgeText("На таймлайне нет кадров", "No keyframes on the timeline")) end
 	local low, high = 1, #keys

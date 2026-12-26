@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .ui_language import tr
-from . import cinematic_events
+from . import cinematic_events, cinematic_sounds
 import math
 import base64
 import binascii
@@ -15,7 +15,7 @@ from .matrix_codec import (
 from .protocol import (
     PROTOCOL_VERSION, MAX_KEYFRAMES, MAX_TEXTURES,
     ValidationResult, _cframe, _is_number, _required_string,
-    _validate_decals, _validate_geometry, _validate_geometry_refs, _vector, validate_animation_payload, validate_rig_payload,
+    _validate_decals, _validate_surface, _validate_geometry, _validate_geometry_refs, _vector, validate_animation_payload, validate_rig_payload,
 )
 
 SCENE_VERSION = 2
@@ -209,6 +209,9 @@ def _nodes(group: Any, path: str, result: ValidationResult, seen: set[str]) -> i
         if isinstance(class_name, str) and class_name in VISUAL_CLASSES:
             _vector(node.get("size"), node_path + ".size", result, positive=True)
             _validate_geometry(node.get("geometry"), node_path + ".geometry", result)
+            _validate_surface(node, node_path, result)
+            if "texture_ref" in node:
+                _required_string(node["texture_ref"], node_path + ".texture_ref", result)
             if "decals" in node:
                 _validate_decals(node["decals"], node_path + ".decals", result)
             if isinstance(node.get("geometry"), dict) and "skin" in node["geometry"]:
@@ -285,6 +288,7 @@ def validate_scene_payload(payload: Any) -> ValidationResult:
     if not _header(payload, "cinematic_scene", result) or result.errors:
         return result
     cinematic_events.validate(payload, result.errors)
+    cinematic_sounds.validate(payload, result.errors)
     seen: set[str] = set()
     rig_ids: set[str] = set()
     part_ids: set[str] = set()
@@ -443,6 +447,7 @@ def validate_cinematic_animation(payload: Any) -> ValidationResult:
     if not _header(payload, "cinematic_animation", result) or result.errors:
         return result
     cinematic_events.validate(payload, result.errors)
+    cinematic_sounds.validate(payload, result.errors)
     seen: set[str] = set()
     rig_ids: set[str] = set()
     for group in ("actors", "animated_props", "cameras"):

@@ -328,6 +328,7 @@ config:SetAttribute("RRB_OffsetMode","Manual")
 local cue=table.clone(large)
 cue.scene_version=3
 cue.events={{id=1,frame=137,name="Grab",channel="SERVER"}}
+cue.sounds={{frame=136,end_frame=165,name="Step",asset_id="rbxassetid://123",channel="VISUAL",volume=1,offset=0}}
 local encoded
 http.JSONEncode=function(_,document)
 	encoded=document
@@ -336,20 +337,24 @@ end
 local stable=api.ImportAnimation(cue)
 check(stable==repeated and stable:FindFirstChild("Play")==originalPlay,"Result or remote was replaced")
 check(stable:GetAttribute("RRB_EventCount")==1 and encoded.events[1].frame==137,"Lost event before storage")
+check(stable:GetAttribute("RRB_SoundCount")==1 and encoded.sounds[1].frame==136,"Lost sound before storage")
 local firstData=stable:FindFirstChild("SceneData")
 check(firstData:GetChildren()[1].Value:find('"frame":137',1,true),"Stored data lost event")
 cue.events[1].frame=138
+cue.sounds[1].frame=145
 failSelection=true
 local swapped,swapError=pcall(api.ImportAnimation,cue)
 failSelection=false
 check(not swapped and tostring(swapError):find("injected selection failure",1,true),"Legacy Play blocked the swap: "..tostring(swapError))
 check(not firstData.destroyed and stable:FindFirstChild("SceneData")==firstData,"Rollback did not restore SceneData")
 check(api.EventList()[1].frame==137 and stable:FindFirstChild("Play")==originalPlay,"Rollback lost active cue or remote")
+check(select(4,api.EventList())[1].frame==136,"Failed update changed a sound")
 api.RenameScene("Renamed")
 check(config.Name=="Renamed" and config.Source=="return {Mode='Player'}","Rename lost script")
 api.ImportAnimation(cue)
 check(stable:FindFirstChild("SceneData")~=firstData and firstData.destroyed,"Data not replaced on update")
 check(scene.Name=="Renamed" and api.EventList()[1].frame==138 and config.attrs.RRB_Camera=="Off","Reimport lost settings")
+check(select(4,api.EventList())[1].frame==145,"Reimport lost audio timing")
 check(stable:FindFirstChild("Play")==originalPlay and originalPlay:GetAttribute("RRB_Generated")==nil,"Replaced or claimed an unmarked remote")
 for _,class in {"Script","RemoteEvent"} do
 	local extra=instance(class,"Play",stable)
@@ -364,6 +369,7 @@ local copyId=duplicate:GetAttribute("RRB_SceneId")
 local copyOutput=stable.Parent:FindFirstChild(duplicate.attrs.RRB_LastResult)
 check(copyId~=large.scene_id and copyOutput~=stable and encoded.scene_id==copyId,"Copy did not get independent IDs")
 check(api.EventList()[1].frame==138 and api.PlaybackSettings(duplicate).attrs.RRB_Audience=="All","Copy lost data")
+check(select(4,api.EventList())[1].frame==145,"Duplicate lost sounds")
 check(copyOutput:FindFirstChild("Bindings"):FindFirstChild(firstActor.id).Value==firstModel,"Copy cloned the source model")
 check(not copyOutput:FindFirstChild("GameIntegration"),"Cloned game code")
 check(not pcall(api.DeleteScene,scene,large.scene_id),"Stale confirmation deleted a different selection")

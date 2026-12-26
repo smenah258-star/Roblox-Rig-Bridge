@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Rig Bridge",
     "author": "Roblox Rig Bridge contributors",
-    "version": (1, 3, 0),
+    "version": (1, 5, 0),
     "blender": (4, 2, 0),
     "location": "3D Viewport > Sidebar > Roblox",
     "description": "Transfer rigs, animations and cutscenes between Roblox Studio and Blender",
@@ -22,14 +22,14 @@ if bpy is not None:
         # Blender may update files while keeping old Python submodules cached.
         # Reload only our package, after disposing its own previous listener/UI.
         global addon
-        if getattr(addon, "ADDON_VERSION", None) != "1.3.0":
+        if getattr(addon, "ADDON_VERSION", None) != "1.5.0":
             registration.dispose(addon)
             for name in (
-                "registration", "release_info", "localization", "matrix_codec", "protocol", "cinematic_events", "cinematic_protocol", "builtin_assets",
+                "registration", "release_info", "localization", "matrix_codec", "protocol", "cinematic_events", "cinematic_sounds", "cinematic_protocol", "builtin_assets",
                 "ui_language", "geometry", "skin_weights", "rig_import", "cinematic_sampling", "animation_export", "camera_export",
                 "studio_obj_import", "player_placeholder", "bridge_server",
                 "cinematic_retarget", "cinematic_binding", "cinematic_camera", "cinematic_props", "cinematic_rigid_props", "cinematic_navigation", "cinematic_lifecycle", "cinematic_scene",
-                "cinematic_obj", "cinematic_archive", "cinematic_ui", "addon",
+                "control_rig", "control_rig_r15", "cinematic_obj", "cinematic_archive", "cinematic_ui", "addon",
             ):
                 module = sys.modules.get(__name__ + "." + name)
                 if module is not None:

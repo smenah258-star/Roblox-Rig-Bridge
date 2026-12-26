@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-from array import array
 import json
 import math
 import re
@@ -96,12 +95,23 @@ _MATERIAL_SURFACE = {
 }
 
 
+_SURFACE_MAPS = (("normal_ref", "Normal"), ("roughness_ref", "Roughness"), ("metalness_ref", "Metallic"))
+
+
+def _layers(part):
+    return [*part.get("classic_clothing", ()), *part.get("decals", ())]
+
+
 def _create_embedded_images(
     payload: dict[str, Any],
     log: LogFunction | None,
     correlation_id: str | None,
-) -> dict[str, bpy.types.Image]:
-    result: dict[str, bpy.types.Image] = {}
+) -> dict[str | tuple[str, str], bpy.types.Image]:
+    result = {}
+    parts = payload.get("parts", payload.get("nodes", []))
+    colors = {p.get("texture_ref") for p in parts}
+    colors.update(d["texture_ref"] for p in parts for d in _layers(p))
+    maps = {(p.get("surface_appearance") or {}).get(key) for p in parts for key, _ in _SURFACE_MAPS}
     for index, texture in enumerate(payload.get("textures", [])):
         try:
             if not isinstance(texture, dict):
@@ -120,24 +130,23 @@ def _create_embedded_images(
                     f"pixel buffer has {len(raw)} bytes; expected {expected}"
                 )
 
-            row_size = width * 4
-            flipped = b"".join(
-                raw[row * row_size : (row + 1) * row_size]
-                for row in range(height - 1, -1, -1)
-            )
-            float_pixels = array("f", (value / 255.0 for value in flipped))
-            image = bpy.data.images.new(
-                name=f"RRB_Texture_{index + 1}",
-                width=width,
-                height=height,
-                alpha=True,
-            )
-            image.alpha_mode = "STRAIGHT"
-            image.pixels.foreach_set(float_pixels)
-            image.update()
-            image.pack()
-            image["rrb_texture_id"] = texture_id
-            result[texture_id] = image
+            # Blender ships NumPy. Flip once and share the packed pixels across
+            # materials. A color and a data map require distinct color spaces.
+            import numpy as np
+            pixels = np.frombuffer(raw, dtype=np.uint8).reshape(height, -1)
+            values = pixels[::-1].astype(np.float32).ravel()
+            values *= 1.0 / 255.0
+            uses = [False, True] if texture_id in colors and texture_id in maps else [texture_id in maps]
+            for data_map in uses:
+                image = bpy.data.images.new(f"RRB_Texture_{index + 1}", width=width, height=height,
+                                            alpha=True, is_data=data_map)
+                image.alpha_mode = "CHANNEL_PACKED" if data_map else "STRAIGHT"
+                image.pixels.foreach_set(values)
+                image.update()
+                image.pack()
+                image["rrb_texture_id"] = texture_id
+                key = ("data", texture_id) if data_map and texture_id in colors else texture_id
+                result[key] = image
         except (KeyError, TypeError, ValueError, binascii.Error) as exc:
             if log:
                 log(
@@ -145,7 +154,7 @@ def _create_embedded_images(
                     f"Embedded texture {index + 1} was skipped: {exc}",
                     correlation_id,
                 )
-    for part in payload.get("parts", payload.get("nodes", [])):
+    for part in parts:
         for decal in part.get("decals", []):
             ref = decal["texture_ref"]
             if ref in result or decal.get("texture_id") != DEFAULT_FACE_URI:
@@ -155,6 +164,7 @@ def _create_embedded_images(
                 try:
                     image = bpy.data.images.load(str(file), check_existing=False)
                     image.pack()
+                    image["rrb_texture_id"] = ref
                     result[ref] = image
                 except RuntimeError as exc:
                     if log:
@@ -184,9 +194,9 @@ def _apply_decals(part, material, principled, texture_images):
         if image is None or face not in _DECAL_AXES:
             continue
         uv = tree.nodes.new("ShaderNodeUVMap")
-        uv.uv_map = _decal_uv_name(face)
+        uv.uv_map = "RRB_Classic" if decal.get("classic_region") else _decal_uv_name(face)
         texture = tree.nodes.new("ShaderNodeTexImage")
-        texture.label = f"Roblox Decal · {face}"
+        texture.label = "Roblox Classic" if decal.get("classic_region") else f"Roblox Decal · {face}"
         texture.image, texture.extension = image, "CLIP"
         coordinates = uv.outputs["UV"]
         mask = None
@@ -215,7 +225,7 @@ def _apply_decals(part, material, principled, texture_images):
         tint.blend_type = "MULTIPLY"
         tint.inputs[0].default_value = 1.0
         decal_color = Color(decal.get("color", [1, 1, 1]))
-        decal_color.from_srgb_to_scene_linear()
+        decal_color = decal_color.from_srgb_to_scene_linear()
         tint.inputs[2].default_value = (*decal_color, 1)
         tree.links.new(texture.outputs["Color"], tint.inputs[1])
         opacity = tree.nodes.new("ShaderNodeMath")
@@ -241,14 +251,54 @@ def _apply_decals(part, material, principled, texture_images):
         tree.links.new(color_output, base_color)
 
 
-def _add_decal_uvs(mesh, source_vertices, decal_faces):
-    if not source_vertices or not decal_faces:
+def _classic_rect(region, face):
+    # 585 x 559 classic clothing template, two-pixel gutters. Coordinates
+    # start at the top left. Both arms and legs use the same side layouts.
+    if region == "Torso":
+        if face in {"Top", "Bottom"}:
+            return 231, 8 if face == "Top" else 204, 128, 64
+        return ({"Right": 165, "Front": 231, "Left": 361, "Back": 427}[face],
+                74, 128 if face in {"Front", "Back"} else 64, 128)
+    if face in {"Top", "Bottom"}:
+        return 217 if region == "Right" else 308, 289 if face == "Top" else 485, 64, 64
+    start, order = (19, ("Left", "Back", "Right", "Front")) if region == "Right" else (
+        308, ("Front", "Left", "Back", "Right"))
+    return start + 66 * order.index(face), 355, 64, 128
+
+
+def _add_decal_uvs(mesh, source_vertices, layers):
+    if not source_vertices or not layers:
         return
+    region = next((d["classic_region"] for d in layers if d.get("classic_region")), None)
+    decal_faces = {d["face"] for d in layers if not d.get("classic_region")}
     vertices = [Vector(vertex) for vertex in source_vertices]
     minimum = [min(vertex[axis] for vertex in vertices) for axis in range(3)]
     spans = [max(1e-8, max(vertex[axis] for vertex in vertices) - minimum[axis]) for axis in range(3)]
+    def project(index, face):
+        _, _, horizontal, sx, vertical, sy = _DECAL_AXES[face]
+        point = vertices[index]
+        u = (point[horizontal] - minimum[horizontal]) / spans[horizontal]
+        v = (point[vertical] - minimum[vertical]) / spans[vertical]
+        return u if sx > 0 else 1 - u, v if sy > 0 else 1 - v
+
+    if region and "RRB_Classic" not in mesh.uv_layers and len(mesh.uv_layers) < 8:
+        layer = mesh.uv_layers.new(name="RRB_Classic")
+        for polygon in mesh.polygons:
+            a, b, c = (vertices[i] for i in polygon.vertices[:3])
+            normal = (b - a).cross(c - a)
+            face = max(_DECAL_AXES, key=lambda f: normal[_DECAL_AXES[f][0]] * _DECAL_AXES[f][1])
+            x, y, width, height = _classic_rect(region, face)
+            for loop, index in zip(polygon.loop_indices, polygon.vertices):
+                u, v = project(index, face)
+                # Stay half a texel inside each rectangle to avoid seams.
+                layer.data[loop].uv = ((x + .5 + u * (width - 1)) / 585,
+                                       1 - (y + .5 + (1 - v) * (height - 1)) / 559)
     for face in decal_faces & _DECAL_AXES.keys():
-        normal_axis, normal_sign, u_axis, u_sign, v_axis, v_sign = _DECAL_AXES[face]
+        if len(mesh.uv_layers) >= 8:
+            break
+        if _decal_uv_name(face) in mesh.uv_layers:
+            continue
+        normal_axis, normal_sign = _DECAL_AXES[face][:2]
         layer = mesh.uv_layers.new(name=_decal_uv_name(face))
         for polygon in mesh.polygons:
             first, second, third = (vertices[index] for index in polygon.vertices[:3])
@@ -258,15 +308,31 @@ def _add_decal_uvs(mesh, source_vertices, decal_faces):
                 if not visible:
                     layer.data[loop].uv = (-1.0, -1.0)
                     continue
-                point = vertices[vertex_index]
-                u = (point[u_axis] - minimum[u_axis]) / spans[u_axis]
-                v = (point[v_axis] - minimum[v_axis]) / spans[v_axis]
-                layer.data[loop].uv = (u if u_sign > 0 else 1.0 - u, v if v_sign > 0 else 1.0 - v)
+                layer.data[loop].uv = project(vertex_index, face)
+
+
+def _apply_surface_maps(node_tree, principled, surface, texture_images):
+    for row, (key, channel) in enumerate(_SURFACE_MAPS):
+        ref = surface.get(key)
+        data_image = texture_images.get(("data", ref), texture_images.get(ref))
+        if not data_image or channel not in principled.inputs or principled.inputs[channel].is_linked:
+            continue
+        tex = node_tree.nodes.new("ShaderNodeTexImage")
+        tex.name = tex.label = "Roblox " + channel
+        tex.location = (-840, -340 - row * 330)
+        tex.image = data_image
+        output = tex.outputs["Color"]
+        if channel == "Normal":
+            normal = node_tree.nodes.new("ShaderNodeNormalMap")
+            normal.location = (-480, -340)
+            node_tree.links.new(output, normal.inputs["Color"])
+            output = normal.outputs["Normal"]
+        node_tree.links.new(output, principled.inputs[channel])
 
 
 def _create_material(
     part: dict[str, Any],
-    texture_images: dict[str, bpy.types.Image],
+    texture_images: dict[str | tuple[str, str], bpy.types.Image],
 ) -> bpy.types.Material:
     material = bpy.data.materials.new(name=f"RRB_{part['name']}_Material")
     color = part.get("color", [0.64, 0.64, 0.64])
@@ -274,7 +340,7 @@ def _create_material(
     linear_color = Color(
         (float(color[0]), float(color[1]), float(color[2]))
     )
-    linear_color.from_srgb_to_scene_linear()
+    linear_color = linear_color.from_srgb_to_scene_linear()
     material.diffuse_color = (
         linear_color.r,
         linear_color.g,
@@ -314,6 +380,10 @@ def _create_material(
         material.metallic = metallic
         material.roughness = roughness
 
+        surface = part.get("surface_appearance") or {}
+        if "alpha_mode" in surface:
+            material["rrb_alpha_mode"] = surface["alpha_mode"]
+        _apply_surface_maps(node_tree, principled, surface, texture_images)
         texture_ref = part.get("texture_ref")
         image = texture_images.get(texture_ref)
         if image is not None and node_tree is not None:
@@ -321,7 +391,7 @@ def _create_material(
             texture_node.name = "Roblox Texture"
             texture_node.label = str(part.get("texture_id") or "Embedded Texture")
             texture_node.image = image
-            image.colorspace_settings.name = "sRGB"
+            texture_node.location = (-840, 90)
             texture_node.interpolation = "Linear"
             for node in node_tree.nodes:
                 node.select = False
@@ -332,12 +402,28 @@ def _create_material(
                 tint_node.name = "Roblox Body Color"
                 tint_node.blend_type = "MULTIPLY"
                 tint_node.inputs["Fac"].default_value = 1.0
-                tint_node.inputs["Color2"].default_value = material.diffuse_color
+                tint_node.location = (-510, 90)
+                tint = surface.get("color")
+                tint_node.inputs["Color2"].default_value = (
+                    (*Color(tint).from_srgb_to_scene_linear(), 1) if tint else material.diffuse_color
+                )
                 node_tree.links.new(
                     texture_node.outputs["Color"], tint_node.inputs["Color1"]
                 )
-                node_tree.links.new(tint_node.outputs["Color"], base_color)
-            if alpha_input is not None:
+                output = tint_node.outputs["Color"]
+                if surface.get("alpha_mode") in ("Overlay", "TintMask"):
+                    blend = node_tree.nodes.new("ShaderNodeMixRGB")
+                    blend.name = "Roblox " + surface["alpha_mode"]
+                    blend.location = (-300, 90)
+                    node_tree.links.new(texture_node.outputs["Alpha"], blend.inputs[0])
+                    if surface["alpha_mode"] == "TintMask":
+                        node_tree.links.new(texture_node.outputs["Color"], blend.inputs[1])
+                    else:
+                        blend.inputs[1].default_value = material.diffuse_color
+                    node_tree.links.new(output, blend.inputs[2])
+                    output = blend.outputs[0]
+                node_tree.links.new(output, base_color)
+            if alpha_input is not None and surface.get("alpha_mode", "Transparency") == "Transparency":
                 if alpha < 0.999:
                     alpha_node = node_tree.nodes.new("ShaderNodeMath")
                     alpha_node.name = "Roblox Transparency"
@@ -370,8 +456,10 @@ def _create_material(
             node_tree.links.new(alpha_input.links[0].from_socket, opacity.inputs[0])
         node_tree.links.new(vertex_color.outputs["Alpha"], opacity.inputs[1])
         node_tree.links.new(opacity.outputs[0], alpha_input)
-    if principled is not None and part.get("decals"):
-        _apply_decals(part, material, principled, texture_images)
+    if principled is not None and (part.get("decals") or part.get("classic_clothing")):
+        projected = {"size": part["size"], "decals": _layers(part)}
+        material["rrb_decals"] = json.dumps(projected)
+        _apply_decals(projected, material, principled, texture_images)
     if alpha < 0.999:
         material.surface_render_method = "DITHERED"
     return material
@@ -437,7 +525,7 @@ def _create_visual_mesh(
                     1.0 - float(uv[1]),
                 )
 
-    _add_decal_uvs(mesh, source_vertices, {decal["face"] for decal in part.get("decals", [])})
+    _add_decal_uvs(mesh, source_vertices, _layers(part))
     return mesh
 
 
@@ -448,7 +536,7 @@ def _create_part_object(
     part_local_matrix: Matrix,
     bone_name: str,
     stud_scale: float,
-    texture_images: dict[str, bpy.types.Image],
+    texture_images: dict[str | tuple[str, str], bpy.types.Image],
     bone_names: dict[str, str],
 ) -> bpy.types.Object:
     mesh = _create_visual_mesh(part, part_local_matrix, stud_scale)
@@ -670,7 +758,11 @@ def import_rig(
         for child_id, parent_id in parent_part.items():
             if child_id in edit_bones and parent_id in edit_bones:
                 edit_bones[child_id].parent = edit_bones[parent_id]
-                if primary_child.get(parent_id) == child_id and part_by_id[child_id]["class_name"] != "Bone":
+                # A coincident pivot (e.g. R6 RootJoint) gets a display-only
+                # parent tail. Connecting to that tail moves and pins the child.
+                if (primary_child.get(parent_id) == child_id
+                        and part_by_id[child_id]["class_name"] != "Bone"
+                        and (edit_bones[parent_id].tail - edit_bones[child_id].head).length_squared < 1e-12):
                     edit_bones[child_id].use_connect = True
 
         bpy.ops.object.mode_set(mode="OBJECT")
@@ -697,13 +789,15 @@ def import_rig(
                 bone_name_by_part,
             )
 
+        # The actual pixels live on packed images. Decode only the rig and
+        # references when evaluating a grip or preparing an animation export.
         metadata = {
             key: value
             for key, value in payload.items()
-            if key not in {"parts"}
+            if key not in {"parts", "textures"}
         }
         metadata["parts"] = [
-            {key: value for key, value in part.items() if key not in {"geometry", "geometry_ref"}}
+            {key: value for key, value in part.items() if key not in {"geometry", "geometry_ref", "texture_ref"}}
             for part in parts
         ]
         metadata["bone_name_by_part"] = bone_name_by_part

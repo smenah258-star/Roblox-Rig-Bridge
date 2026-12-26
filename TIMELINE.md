@@ -1,6 +1,6 @@
-# Rig Bridge 1.3.0 · Timeline events and cutscene management
+# Rig Bridge 1.5.0 · Timeline events, sounds and cutscenes
 
-[Русский](TIMELINE.ru.md) · [Setup](README.md)
+[Русский](TIMELINE.ru.md) · [Setup](README.md) · [Timeline sounds](#timeline-sounds) · [R6 and R15 controls](CONTROLS.md)
 
 ## Open a gate when a character touches a lever
 
@@ -66,7 +66,20 @@ Events contain `id`, `name`, `channel`, `frame` and computed `time` in seconds. 
 - A new run with the same owner replaces that owner's old run. For independent shows without a player role, use `nil` as the first argument, explicit `Audience` and `Original` or `Anchor`. `Player` placement needs a connected player as reference. Stop a particular instance using its handle.
 - Keep callbacks short. Handler errors are logged with the scene, marker and frame. Later events still run. Check game conditions again at the point of damage or rewards. Clients cannot submit a marker name to run a server action. Client requests pass through `Authorize`. Event names are replicated metadata, so keep secrets in server scripts.
 - Moving a cue from frame 85 to 120 preserves the binding. Renaming a cue requires matching the new case-sensitive handler name. Unbound or deleted events do nothing. Repeated names have distinct IDs. A scene can have 4,096 events. Names allow 32 UTF-8 bytes.
-- Use Cinematic Mode with `CinematicService.Trigger`, `Play` or `PlayAtPlayer`. Standalone `PlayAnimation` clips and low-level pose sampling do not dispatch scene events. These are discrete signals. Dedicated sound, light, effects and dialogue tracks are outside 1.2.
+- Use Cinematic Mode with `CinematicService.Trigger`, `Play` or `PlayAtPlayer`. Standalone `PlayAnimation` clips and low-level pose sampling do not dispatch scene events.
+
+## Timeline sounds
+
+Try a footstep first. Open the imported shot in **Cutscene**, go to the frame where the foot touches the ground and expand **Timeline sounds**. Pick a frame before the end of the shot. **Example · Jump** adds a built-in Roblox cue for a quick test. If the corresponding file is unavailable locally, check it in Studio.
+
+1. Click **Add sound**, enter a short name and a **Roblox audio ID** your experience can play. Set the volume.
+2. Choose **Viewers** for everyone watching the animation or **Camera** for players seeing that shot through its camera. For a chase, use Viewers for the impact and Camera for the captured player's heartbeat. These are local, non-spatial sounds.
+3. For an ID alone, drag the marker to adjust its timing. The source offset is in seconds. Length is in frames, with 0 meaning until the end of the sound or shot. To hear your own audio in Blender, choose the matching local file or select a top-level sound strip in the Video Sequencer and click **Link selected sound strip**. Move and trim linked strips in the Sequencer.
+4. Click **Send animation to Studio**. In Studio choose **Import animation** or **Update scene**. Preview the result, refresh **Set up in-game trigger** and save the place. For a timing check, move the cue 30 frames later at 30 FPS and update the same scene. The sound should start one second later.
+
+Studio preview plays both channels. In game, the audience settings determine who hears each channel. `CinematicService` plays the sounds automatically. When using `PlaybackAdapter.Play` directly on a client, set `Sounds = false` in its options to handle audio yourself. Sampling poses alone does not play sounds. Gameplay effects still belong in server event handlers.
+
+**What travels with a scene?** The bridge sends up to 256 cues with their names, asset IDs, timing, audience and fixed volume. Local audio and file paths stay on your computer. Muted or unlinked strips are skipped. Bake playback speed changes and effects into your source audio. Reimporting into a fresh Blender project restores markers with IDs. Keep your source project and files for waveforms.
 
 ## Manage existing scenes
 
@@ -77,4 +90,4 @@ Events contain `id`, `name`, `channel`, `frame` and computed `time` in seconds. 
 
 ## Third-party IK/FK controls
 
-For example, `Armature.008` drives `_Rig.001` using Child Of and Copy Location. Use `_Rig.001` as the R6 Dummy source and map HumanoidRootPart, Torso, Head, both arms and both legs. Extra hands and controls need no matching R6 joints. The bridge bakes evaluated poses. IK solvers, arbitrary bone stretch and mesh modifiers do not transfer. Version 1.2 keeps this mapping workflow intact.
+For example, `Armature.008` drives `_Rig.001` using Child Of and Copy Location. Use `_Rig.001` as the R6 Dummy source and map HumanoidRootPart, Torso, Head, both arms and both legs. Extra hands and controls need no matching R6 joints. The bridge bakes evaluated poses. IK solvers, arbitrary bone stretch and mesh modifiers do not transfer. [Change an actor’s source step by step](CONTROLS.md#use-a-different-rig).

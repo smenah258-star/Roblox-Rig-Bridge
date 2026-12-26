@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.5.0 · Automatic Control Rig & Timeline Sounds
+
+This release follows 1.3.0 directly.
+
+- Generate Blender controls for standard R6 and R15 imports. Switch IK/FK per limb, adjust both ends of an R6 limb and twist it around its length. R15 controls account for sideways shoulder offsets and keep the elbow and knee hinges aligned. IK hands can stay put or follow the torso.
+- Change an attached prop's grip directly in the viewport. IK controls resolve to the exported body part so attachments survive IK/FK switches, handoffs and release.
+- Transfer available SurfaceAppearance maps and classic clothing on supported R6 blocks. Pack available OBJ material images and retain bridge textures when the OBJ has no usable image.
+- Schedule up to 256 sounds per cutscene using Roblox audio IDs, timeline markers or linked Blender sound strips. Choose the animation or camera audience, adjust volume, trim and offset. Preview and game playback handle seeking and cleanup. Local audio files and paths stay on the author’s computer.
+- Install both 1.5.0 components. Refresh the generated playback scripts for saved scenes. [Control rig guide](CONTROLS.md) · [Timeline sounds](TIMELINE.md#timeline-sounds).
+
+### Русский
+
+Версия 1.5.0 выходит сразу после 1.3.0.
+
+- В Blender появились контроллеры для стандартных R6 и R15. Режим IK/FK выбирается для каждой конечности. На R6 можно двигать обе рамки и поворачивать блок вокруг его оси. На R15 учтено смещение плеч, выровнены оси локтей и коленей. Кисти IK можно оставить на месте или двигать вместе с торсом.
+- Хват прикреплённого предмета можно подгонять прямо в окне 3D. Мост связывает контроллер с частью тела Roblox, поэтому предмет остаётся в руке при смене IK/FK. Можно передать предмет и отпустить его на нужном кадре.
+- Улучшена передача доступных карт SurfaceAppearance и классической одежды для поддерживаемых блочных R6. При импорте OBJ доступные изображения упаковываются в проект. Если у OBJ нет подходящей картинки, сохраняется текстура из моста.
+- В кат-сцену можно добавить до 256 звуков через ID Roblox, маркеры и связанные аудиоклипы Blender. Настраиваются зрители, громкость, обрезка и смещение. Воспроизведение учитывает перемотку и остановку. Файлы и пути к ним остаются на компьютере автора.
+- Установите обе части 1.5.0. Для сохранённых сцен обновите игровые скрипты. [Контроллеры](CONTROLS.ru.md) · [Звуки](TIMELINE.ru.md#звуки-на-таймлайне).
+
 ## 1.3.0 · Performance & Optimization
 
 - Keep both ends of identical holds while sampling cutscenes. Preserve the shared grid at sparse camera cuts, attachment changes and scale keys. Moving samples retain their precision.

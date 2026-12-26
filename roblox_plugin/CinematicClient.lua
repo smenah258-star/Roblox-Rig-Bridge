@@ -66,6 +66,7 @@ local function stop(state)
 	sessions[state.token]=nil
 	if active==state then active=nil end
 	if state.connection then state.connection:Disconnect() end
+	if state.sounds then state.sounds.Clear() end
 	if visibilityBound and not next(sessions) then
 		visibilityBound=false
 		RunService:UnbindFromRenderStep("RRB_PrivateSceneVisibility")
@@ -181,6 +182,13 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 			return
 		end
 		state.data=data
+		if data.sounds then
+			local timeline=require(root:WaitForChild("CinematicTimeline"))
+			if sessions[token]~=state then return end
+			state.sounds=timeline.Sounds(data)
+			local lead=workspace:GetServerTimeNow()-start
+			if lead<0 then state.sounds.Update(lead,1,presentation.Visual~=false,state.useCamera==true) end
+		end
 		if data.events then
 			local timeline=require(root:WaitForChild("CinematicTimeline"))
 			if sessions[token]~=state then return end
@@ -222,6 +230,7 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 					if state.camera then runtime.Apply(data,samples or runtime.Sample(data,time),anchor,{Camera=state.camera.object}) end
 				end
 				if not state.started and state.poses then state.poses.StartSounds() end
+				if state.sounds then state.sounds.Update(time,1,presentation.Visual~=false,cameraState==state) end
 				if state.advance then state.advance(time) end
 			end)
 			if not applied then fail(problem); return end

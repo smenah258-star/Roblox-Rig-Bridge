@@ -289,11 +289,13 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 		type = camera.CameraType, subject = camera.CameraSubject, fov = camera.FieldOfView,
 		mode = camera.FieldOfViewMode, cframe = camera.CFrame, focus = camera.Focus,
 	} else nil
+	local sounds = if data.sounds and options.Sounds~=false and RunService:IsClient() then Timeline.Sounds(data) else nil
 	local handle: any = { connection = nil, stopped = false }
 	function handle.Stop()
 		if handle.stopped then return end
 		handle.stopped = true
 		if handle.connection then handle.connection:Disconnect() end
+		if sounds then sounds.Clear() end
 		for _, track in tracks do track:Stop(0) end
 		for target,base in scaledProps do offsets[target](base,unit) end
 		if camera and previous and options.RestoreCamera ~= false then
@@ -317,7 +319,7 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 	local duration = Timeline.Duration(data)
 	local function apply(time: number)
 		Runtime.Apply(data, Runtime.Sample(data, time), anchor, bindings, offsets)
-
+		if sounds then sounds.Update(time,speed,true,camera~=nil) end
 	end
 	local ok, message = pcall(apply, 0)
 	if not ok then handle.Stop(); error(tostring(message), 0) end

@@ -269,6 +269,7 @@ selection:Set({floor})
 dialog=nil
 click("Exact OBJ")
 assert(not dialog and selected[1]==floor,"Explicit selection must not export a stale rig")
+assert(string.find(summary.Text, "The selected object is outside a Model", 1, true), summary.Text)
 world.services.ChangeHistoryService.TryBeginRecording=oldUndo
 selection:Set({rig})
 shortcuts.RRB_ExactOBJ.Click:Fire()

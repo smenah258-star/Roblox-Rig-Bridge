@@ -98,6 +98,10 @@ class LookSession:
     def _controllers(actor, bone):
         if actor.type != "ARMATURE" or bone not in actor.pose.bones:
             raise ValueError(tr('Укажите существующую кость контроллера взгляда'))
+        from .control_rig import HEAD, generated
+        if generated(actor) and generated(actor).get("Head") == bone and HEAD in actor.pose.bones:
+            yield actor.pose.bones[HEAD]
+            return
         pending, visited = [(actor, bone)], set()
         while pending:
             obj, name = pending.pop(0)

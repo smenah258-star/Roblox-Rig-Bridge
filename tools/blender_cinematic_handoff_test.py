@@ -177,7 +177,9 @@ try:
                 bone.rotation_euler[axis] = angle
                 bone.keyframe_insert("rotation_euler", frame=frame)
         prop = role_objects(origin, "PROP")[0]
-        settings.attachment_prop = prop
+        scene.rrb_settings.workflow = "CINEMATIC"
+        assert bpy.ops.rrb.prop_attachment(action="OPEN", object_name=prop.name) == {"FINISHED"}
+        assert settings.attachment_prop == prop and bpy.context.active_object == prop
         original = snapshots(prop, (0, 9))
         scene.frame_set(10)
         before = world(prop)
@@ -202,6 +204,7 @@ try:
         close(world(prop), before)
         second_control = props.animation_control(prop)
         assert second_control != first_control
+        assert bpy.context.active_object == second_control and not second_control.hide_get()
         unchanged(prop, earlier)
         scene.frame_set(30)
         settings.prop_rotation = (-.2, .3, .1)
@@ -214,7 +217,19 @@ try:
 
         # The viewport controls key the real grip offset without changing other segments.
         scene.frame_set(32)
-        assert bpy.ops.rrb.cinematic_focus(target="PROP_POSE") == {"FINISHED"}
+        # Clicking the prop after working on an actor selects the current grip.
+        bpy.ops.object.select_all(action="DESELECT")
+        actor.select_set(True)
+        bpy.context.view_layer.objects.active = actor
+        follow_prop_control(bpy.context)
+        assert second_control.hide_get() and bpy.context.active_object == actor
+        mesh = next(child for child in prop.children if child.type == "MESH")
+        mesh.select_set(True)
+        bpy.context.view_layer.objects.active = mesh
+        follow_prop_control(bpy.context)
+        assert actor.select_get() and mesh.select_get()
+        actor.select_set(False)
+        follow_prop_control(bpy.context)
         assert bpy.context.view_layer.objects.active == second_control and not second_control.hide_get()
         initial = world(prop)
         with bpy.context.temp_override(area=area, region=next(r for r in area.regions if r.type == "WINDOW")):
@@ -238,12 +253,14 @@ try:
         assert bpy.context.view_layer.objects.active == second_control
         close(world(prop), pose)
         assert bpy.ops.rrb.cinematic_focus(target="PROP_BINDING") == {"FINISHED"}
+        follow_prop_control(bpy.context)
         assert bpy.context.view_layer.objects.active == prop and second_control.hide_get()
 
         earlier = snapshots(prop, (0, 15, 24, 25, 30, 34))
         scene.frame_set(35)
         before = world(prop)
-        props.release(prop)
+        assert bpy.ops.rrb.prop_attachment(action="RELEASE") == {"FINISHED"}
+        assert bpy.context.active_object == props.animation_control(prop)
         close(world(prop), before)
         scene.frame_set(39)
         close(world(prop), before)

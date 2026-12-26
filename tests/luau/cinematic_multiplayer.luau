@@ -120,6 +120,17 @@ bridge.Init()
 local replies=0
 local function newClient(player)
 	local env=Host.New()
+	env.services.SoundService=env.instance("SoundService","SoundService")
+	local create=env.Instance.new
+	env.Instance.new=function(kind)
+		local sound=create(kind)
+		if kind=="Sound" then
+			sound.TimeLength,sound.IsLoaded,sound.plays=5,true,0
+			function sound:Play() self.Playing=true; self.plays+=1 end
+			function sound:Stop() self.Playing=false end
+		end
+		return sound
+	end
 	local runner=env.services.RunService
 	runner.client,runner.studio=true,false
 	local folder=env.instance("Folder",root.Name,env.services.ReplicatedStorage)
@@ -227,6 +238,7 @@ world.sendClient=function(player,...)
 end
 local function clear()
 	for _,client in {a,b} do
+		assert(#client.env.services.SoundService:GetChildren()==0,"Sound leaked after stop")
 		assert(not client.view() and client.avatar.HumanoidRootPart.LocalTransparencyModifier==0)
 		assert(client.prop.LocalTransparencyModifier==0 and client.cam.CameraType=="CUSTOM" and client.cam.FieldOfView==72)
 		assert(not next(client.env.services.RunService.renderBindings))
@@ -292,6 +304,41 @@ for i,mode in {"Original","Player","Anchor","Anchor"} do
 	assert(stopped==i and #world.messages==count+4)
 	shot.Stop()
 	clear()
+end
+
+-- Use real client presentation masks. Audience and camera may be disjoint.
+do
+	local stored=result.SceneData.Module
+	local bundle=table.clone(stored)
+	bundle.sounds={
+		{name="Step",asset_id="rbxassetid://123",channel="VISUAL",frame=0,end_frame=30,volume=.4,offset=.1},
+		{name="Breath",asset_id="rbxassetid://234",channel="CAMERA",frame=3,end_frame=30,volume=.6,offset=0},
+	}
+	result.SceneData.Module=bundle
+	for _,options in {{Audience="All",Camera=viewer},{Audience=other,Camera=viewer},{Audience=viewer,Camera=false}} do
+		local before=#world.messages
+		local shot=bridge.Trigger(viewer,scene.Name,options)
+		a.render(shot.StartTime+.2)
+		b.render(shot.StartTime+.4)
+		local one,two=a.env.services.SoundService,b.env.services.SoundService
+		local camera=one:FindFirstChild("RRB · Breath")
+		local own=one:FindFirstChild("RRB · Step")
+		local shared=two:FindFirstChild("RRB · Step")
+		assert((camera~=nil)==(options.Camera==viewer) and not two:FindFirstChild("RRB · Breath"))
+		assert((own~=nil)==(options.Audience~=other) and (shared~=nil)==(options.Audience~=viewer))
+		if shared then assert(shared.Playing and math.abs(shared.TimePosition-.5)<1e-6 and shared.Volume==.4) end
+		if camera then assert(camera.Playing and math.abs(camera.TimePosition-.1)<1e-6) end
+		local messages=#world.messages
+		world.time=shot.StartTime+.52
+		for _,client in {a,b} do client.render(world.time) end
+		run.Heartbeat:Fire()
+		assert(#world.messages==messages and messages>before)
+		if own then assert(own.plays==1) end
+		shot.Stop()
+		clear()
+	end
+	result.SceneData.Module=stored
+	print("RRB_SOUND_AUDIENCE_OK: shared, private, camera only, late client, stop")
 end
 
 -- Two independent client VMs. A server cue must never be multiplied by the

@@ -1,5 +1,5 @@
 --!strict
--- Roblox Rig Bridge 1.3.0
+-- Roblox Rig Bridge 1.5.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -584,55 +584,24 @@ local function contentCandidates(meshId: string, directContent: any?): { any }
 	return candidates
 end
 
-local function textureCandidatesForPart(part: BasePart): (string?, { any })
-	local textureId = ""
-	local directContent = nil
+local function imageSource(source: any, idKey: string, contentKey: string): (string?, {any})
+	local ok, content = pcall(function() return source[contentKey] end)
+	local found, uri = pcall(function() return source[idKey] end)
+	local id = if found and typeof(uri) == "string" then uri else ""
+	local candidates = contentCandidates(id, if ok then content else nil)
+	if id == "" and #candidates == 0 then return nil, {} end
+	return id, candidates
+end
 
-	local surfaceAppearance = part:FindFirstChildWhichIsA("SurfaceAppearance")
-	if surfaceAppearance then
-		local appearance = surfaceAppearance :: any
-		local contentOk, contentResult = pcall(function()
-			return appearance.ColorMapContent
-		end)
-		if contentOk then
-			directContent = contentResult
-		end
-		local idOk, idResult = pcall(function()
-			return appearance.ColorMap
-		end)
-		if idOk and typeof(idResult) == "string" then
-			textureId = idResult
-		end
-	elseif part:IsA("MeshPart") then
-		local contentOk, contentResult = pcall(function()
-			return part.TextureContent
-		end)
-		if contentOk then
-			directContent = contentResult
-		end
-		local idOk, idResult = pcall(function()
-			return part.TextureID
-		end)
-		if idOk and typeof(idResult) == "string" then
-			textureId = idResult
-		end
-	else
-		local dataMesh = part:FindFirstChildWhichIsA("DataModelMesh")
-		if dataMesh and (dataMesh:IsA("FileMesh") or dataMesh:IsA("SpecialMesh")) then
-			local ok, result = pcall(function()
-				return (dataMesh :: any).TextureId
-			end)
-			if ok and typeof(result) == "string" then
-				textureId = result
-			end
-		end
+local function textureCandidatesForPart(part: BasePart): (string?, {any})
+	if part:IsA("MeshPart") then
+		return imageSource(part, "TextureID", "TextureContent")
 	end
-
-	local candidates = contentCandidates(textureId, directContent)
-	if textureId == "" and #candidates == 0 then
-		return nil, {}
+	local mesh = part:FindFirstChildWhichIsA("DataModelMesh")
+	if mesh and (mesh:IsA("FileMesh") or mesh:IsA("SpecialMesh")) then
+		return imageSource(mesh, "TextureId", "TextureContent")
 	end
-	return textureId, candidates
+	return nil, {}
 end
 
 local function assetError(value: any): string
@@ -911,20 +880,25 @@ end
 
 -- The same reader handles a character, prop, or piece of scenery. Each group
 -- owns its texture table, while immutable meshes can be read once per send.
+-- Keep Content objects out of JSON. Extra maps are read only once all base
+-- colors and decals have had first access to the packet budget.
+local surfaceRequests: any = setmetatable({}, {__mode = "k"})
 local function newVisualBatch(warnings: {string}, cache: any)
 	local textures, known, bytes = {}, {}, 0
 	local function addTexture(ref: string, source: Instance, candidates: {any})
-		if known[ref] then return end
-		known[ref] = true
+		if known[ref] ~= nil then return known[ref] end
+		known[ref] = false
 		local texture = extractTexturePixels(source:GetFullName(), ref, candidates, warnings)
-		if not texture then return end
+		if not texture then return false end
 		if #textures >= 32 or bytes + texture.byte_count > MAX_TEXTURE_RAW_BYTES then
 			table.insert(warnings, source:GetFullName() .. t(": превышен лимит текстур", ": texture budget exceeded"))
-			return
+			return false
 		end
 		bytes += texture.byte_count
 		texture.byte_count = nil
 		table.insert(textures, texture)
+		known[ref] = true
+		return true
 	end
 	local function read(part: BasePart, data: any, skin: any?)
 		data.size, data.color = vector3Components(part.Size), color3Components(part.Color)
@@ -938,11 +912,38 @@ local function newVisualBatch(warnings: {string}, cache: any)
 		end
 		if data.geometry then data.geometry.rigid = nil end
 		if part:IsA("Part") then data.shape = part.Shape.Name end
-		local textureId, candidates = textureCandidatesForPart(part)
-		if textureId ~= nil then
-			local ref = if textureId ~= "" then textureId else "embedded:" .. data.id
-			data.texture_id, data.texture_ref = textureId, ref
-			addTexture(ref, part, candidates)
+		local appearance = part:FindFirstChildWhichIsA("SurfaceAppearance") :: any
+		local hasColor = false
+		if appearance then
+			local surface: any = {}
+			local uri, candidates = imageSource(appearance, "ColorMap", "ColorMapContent")
+			if uri ~= nil then
+				local ref = if uri ~= "" then uri else "color:" .. data.id
+				hasColor = addTexture(ref, appearance, candidates) == true
+				if hasColor then
+					data.texture_id, data.texture_ref = uri, ref
+					surface.color = color3Components(appearance.Color)
+					surface.alpha_mode = appearance.AlphaMode.Name
+				end
+			end
+			for _, key in {"Normal", "Roughness", "Metalness"} do
+				local id, sources = imageSource(appearance, key .. "Map", key .. "MapContent")
+				if id == nil then continue end
+				local ref = if id ~= "" then id else key .. ":" .. data.id
+				surface[string.lower(key) .. "_ref"] = ref
+				if not surfaceRequests[textures] then surfaceRequests[textures] = {} end
+				table.insert(surfaceRequests[textures], {ref=ref, candidates=sources,
+					name=part:GetFullName() .. " · " .. key})
+			end
+			if next(surface) then data.surface_appearance = surface end
+		end
+		if not hasColor then
+			local textureId, candidates = textureCandidatesForPart(part)
+			if textureId ~= nil then
+				local ref = if textureId ~= "" then textureId else "embedded:" .. data.id
+				data.texture_id, data.texture_ref = textureId, ref
+				addTexture(ref, part, candidates)
+			end
 		end
 		local decals = {}
 		for index, child in part:GetChildren() do
@@ -965,14 +966,49 @@ local function newVisualBatch(warnings: {string}, cache: any)
 		end
 		if #decals > 0 then data.decals = decals end
 	end
-	return {read = read, textures = textures}
+	local function clothing(model: Instance, instances: {BasePart}, parts: {any})
+		-- Classic templates fit rectangular R6 body parts only. Never project
+		-- them over a custom mesh, layered outfit or accessory.
+		if not model:FindFirstChild("Torso") or not model:FindFirstChild("HumanoidRootPart") then return end
+		for index, spec in {{"Pants","PantsTemplate","Leg"},{"Shirt","ShirtTemplate","Arm"},{"ShirtGraphic","Graphic",""}} do
+			local item = model:FindFirstChildOfClass(spec[1]) :: any
+			if not item then continue end
+			local uri, candidates = imageSource(item, spec[2], spec[2] .. "Content")
+			if uri == nil then continue end
+			local ref = if uri ~= "" then uri else "classic:" .. spec[1]
+			local used = false
+			for i, part in instances do
+				if part.Parent ~= model or not part:IsA("Part") or part.Shape.Name ~= "Block"
+					or part:FindFirstChildWhichIsA("DataModelMesh") then continue end
+				local side = if part.Name == "Torso" then "Torso"
+					elseif part.Name == "Right " .. spec[3] then "Right"
+					elseif part.Name == "Left " .. spec[3] then "Left" else nil
+				if not side then continue end
+				local data = parts[i]
+				data.classic_clothing = data.classic_clothing or {}
+				table.insert(data.classic_clothing, {face="Front", texture_ref=ref,
+					classic_region=if spec[3] ~= "" then side else nil,
+					color=color3Components(item.Color3), z_index=index-4})
+				used = true
+			end
+			if used then
+				if not surfaceRequests[textures] then surfaceRequests[textures] = {} end
+				table.insert(surfaceRequests[textures], 1, {ref=ref, candidates=candidates, name=item:GetFullName()})
+			end
+		end
+	end
+	return {read = read, textures = textures, clothing = clothing}
 end
 
 local function prepareGeometry(payload: any, capabilities: {string}): string
 	local exact, proxy, reused, images, missingWeights = 0, 0, 0, 0, 0
 	local references = table.find(capabilities, "geometry_ref") ~= nil
+	local pending = {}
 	local function group(container: any)
 		local seen = {}
+		if container.textures and surfaceRequests[container.textures] and table.find(capabilities, "surface_maps") then
+			table.insert(pending, container)
+		end
 		images += #(container.textures or {})
 		for _, item in container.parts or container.nodes do
 			if item.skin_host_id then
@@ -1003,7 +1039,35 @@ local function prepareGeometry(payload: any, capabilities: {string}): string
 		group(payload.environment)
 		for _, prop in payload.animated_props do group(prop) end
 	end
+	local skipped = 0
+	if #pending > 0 then
+		-- Gzip allows larger decoded geometry, but noisy maps can compress
+		-- poorly. Add optional images only within the uncompressed budget.
+		local room = math.min(16 * 1024 * 1024 + 4096, MAX_BODY_BYTES - #HttpService:JSONEncode(payload) - 4096)
+		for _, container in pending do
+			local textures, seen = container.textures, {}
+			for _, item in textures do seen[item.id] = true end
+			for _, request in surfaceRequests[textures] do
+				if seen[request.ref] then continue end
+				seen[request.ref] = true
+				if #textures >= 32 or room < 128 then skipped += 1; continue end
+				local texture = extractTexturePixels(request.name, request.ref, request.candidates, {})
+				if not texture then skipped += 1; continue end
+				local cost = #texture.rgba_base64 + #HttpService:JSONEncode(texture.id) + 100
+				if cost > room then skipped += 1; continue end
+				room -= cost
+				texture.byte_count = nil
+				table.insert(textures, texture)
+				images += 1
+			end
+			surfaceRequests[textures] = nil
+		end
+	end
 	local summary = string.format(t("Меши %d  ·  Повторы %d  ·  Текстуры %d", "Meshes %d  ·  Reused %d  ·  Textures %d"), exact, reused, images)
+	if skipped > 0 then
+		summary ..= string.format(t("\nТекстур пропущено из-за доступа или лимита: %d",
+			"\nTextures skipped due to access or transfer limits: %d"), skipped)
+	end
 	if proxy > 0 then
 		summary ..= string.format(t("\nУпрощённых деталей %d. Для замены используйте «Точный OBJ».",
 			"\n%d bounds proxies. Use Exact OBJ to replace them."), proxy)
@@ -1074,7 +1138,7 @@ local function serializeRig(model: Instance, graph: RigGraph, correlationId: str
 			batch.read(part, serialized, skinFor(part))
 			parts[index] = serialized
 		end
-
+		batch.clothing(model, graph.parts, parts)
 
 		local motors = table.create(#graph.motors)
 		for index, motor in graph.motors do
@@ -1859,7 +1923,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.3.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.5.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd

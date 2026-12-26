@@ -76,7 +76,7 @@ blender_extension.register()
 try:
     address = f"http://127.0.0.1:{addon._LISTENER.port}"
     with urlopen(address + "/v1/health", timeout=3) as response:
-        assert {"geometry_ref", "shared_skin"} <= set(json.load(response)["capabilities"])
+        assert {"geometry_ref", "shared_skin", "surface_maps"} <= set(json.load(response)["capabilities"])
     scene = valid_scene()
     group = scene["environment"]
     mesh = skinned_rig()["parts"][0]["geometry"]

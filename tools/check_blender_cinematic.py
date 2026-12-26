@@ -12,6 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = (
     "blender_smoke_test.py",
     "blender_geometry_test.py",
+    "blender_surface_test.py",
+    "blender_r6_test.py",
+    "blender_r15_test.py",
+    "blender_sounds_test.py",
     "blender_skinned_rig_test.py",
     "blender_shared_skin_test.py",
     "blender_cinematic_smoke_test.py",

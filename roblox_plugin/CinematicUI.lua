@@ -171,7 +171,12 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 	local page=1
 	local showing=nil
 	local function showEvents(index)
-		local events,start,fps=api.EventList()
+		local events,start,fps,sounds=api.EventList()
+		if sounds then
+			events=table.clone(events)
+			for _,sound in sounds do table.insert(events,sound) end
+			table.sort(events,function(a,b) return a.frame<b.frame end)
+		end
 		for _,child in eventMenu:GetChildren() do
 			if child:IsA("GuiObject") then child:Destroy() end
 		end
@@ -184,6 +189,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 			local seconds=(event.frame-start)/fps
 			local channel=if event.channel=="SERVER" then t("Сервер","Server")
 				elseif event.channel=="VISUAL" then t("Зрители","Viewers") else t("Камера","Camera")
+			if event.asset_id then channel=t("Звук","Sound").." · "..channel end
 			button(row(i+1,34,eventMenu),string.format("%d · %.3f %s · %s · %s",event.frame,seconds,t("с","s"),channel,event.name),nil,
 				function() previewUI.Seek(seconds) end)
 		end
@@ -274,7 +280,9 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		importButton.Text=if target then t("Обновить сцену","Update scene") else t("Забрать анимацию","Import animation")
 		local version=current and current.data
 		if version~=showing then showing=version; eventMenu.Visible=false end
-		eventsButton.Text=t("События таймлайна","Timeline events")..(if current and current.count then "  ·  "..current.count else "").."  ▾"
+		local hasSounds = current and (current.soundCount or 0)>0
+		eventsButton.Text=if hasSounds then t("События и звуки","Events and sounds").."  ·  "..((current.count or 0)+current.soundCount).."  ▾"
+			else t("События таймлайна","Timeline events")..(if current and current.count then "  ·  "..current.count else "").."  ▾"
 		playbackSettings(target, target and api.PlaybackSettings(target))
 		previewUI.SetDuration(current and current.duration)
 		previewCard.Visible = current ~= nil and current.duration ~= nil

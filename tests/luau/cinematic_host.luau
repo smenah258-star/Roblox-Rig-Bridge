@@ -152,6 +152,14 @@ function Host.New()
 	function methods:FindFirstChild(name,recursive)
 		for _, child in (if recursive then self:GetDescendants() else self:GetChildren()) do if child.Name==name then return child end end
 	end
+	function methods:FindFirstAncestorOfClass(kind)
+		local parent = self.Parent
+		while parent do
+			if parent.ClassName == kind then return parent end
+			parent = parent.Parent
+		end
+		return nil
+	end
 	function methods:WaitForChild(name) return assert(self:FindFirstChild(name),"Missing child "..name) end
 	function methods:FindFirstChildWhichIsA(kind)
 		for _, child in self:GetChildren() do if child:IsA(kind) then return child end end

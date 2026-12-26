@@ -6,6 +6,7 @@ local Retarget = require("../../roblox_plugin/RigRetarget")
 local world = Host.New()
 local cf, vec = Host.CFrame, Host.Vector3
 world.Vector3 = vec
+world.Vector2 = {zero = {X=0, Y=0}, new = function(x,y) return {X=x,Y=y} end}
 for _, module in {Playback.BoneLink, Geometry.Read, Retarget.Prepare} do
 	local env = getfenv(module)
 	env.CFrame, env.Vector3 = cf, vec
@@ -219,3 +220,77 @@ local sequence = core.sequence(sampleRig, {protocol_version=1, kind="animation",
 	keyframes={{time=0,poses={{part_id=blocked.Spoke.id,transform=cells(movement)}}}}})
 assert(sequence.Keyframe_0001.Origin.Spoke.Tip and sequence.Keyframe_0001.Origin.Outer)
 print("RRB_SKIN_STUDIO_OK: shared Part skeleton, protected and rigid sections, pose tree, weights, mirrored normals, welded visuals and mesh reuse")
+
+-- Same Studio batch as actors, props and scenery. Simulate a denied ColorMap,
+-- shared maps, a live EditableImage, and a receiver without PBR support.
+local reads, released = {}, 0
+local function image(id)
+	local img = {Size = {X=1, Y=1}}
+	function img:IsA(kind) return kind == "EditableImage" end
+	function img:ReadPixelsBuffer(_, size)
+		assert(size.X == 1 and size.Y == 1)
+		reads[id] = (reads[id] or 0) + 1
+		return buffer.create(4)
+	end
+	function img:Destroy() released += 1 end
+	return img
+end
+world.services.AssetService.CreateEditableImageAsync = function(_, id)
+	if id == "private" then error("permission denied") end
+	return image(id)
+end
+world.services.EncodingService.Base64Encode = function() return buffer.fromstring("AAAAAAAA") end
+world.services.HttpService.JSONEncode = function() return "{}" end
+mesh.TextureID = "fallback"
+local surface = world.instance("SurfaceAppearance", "Surface", mesh)
+surface.Color, surface.AlphaMode = {R=.25, G=.5, B=.75}, {Name="Overlay"}
+surface.ColorMap = "paint"
+surface.NormalMapContent = {Object = image("normal")}
+surface.MetalnessMap, surface.RoughnessMap = "values", "values"
+local function materials(caps)
+	local warnings = {}
+	local batch = core.batch(warnings, {})
+	local part = {id="part", class_name="MeshPart"}
+	batch.read(mesh, part)
+	local group = {nodes={part}, textures=batch.textures}
+	core.prepare({kind="cinematic_scene", actors={}, environment=group, animated_props={}}, caps)
+	return part, group.textures
+end
+local item, maps = materials({"surface_maps"})
+assert(#maps == 3 and item.texture_ref == "paint" and item.surface_appearance.color[2] == .5)
+assert(item.surface_appearance.normal_ref == "Normal:part" and item.surface_appearance.alpha_mode == "Overlay")
+assert(reads.normal == 1 and reads.values == 1 and released == 2, "destroy only temporary EditableImages")
+surface.ColorMap = "private"
+local fallback, legacy = materials({})
+assert(#legacy == 1 and fallback.texture_ref == "fallback" and not fallback.surface_appearance.alpha_mode)
+assert(reads.normal == 1 and reads.values == 1, "skip optional reads for older receivers")
+local encode = world.services.HttpService.JSONEncode
+world.services.HttpService.JSONEncode = function()
+	return setmetatable({}, {__len=function() return 30 * 1024 * 1024 - 100 end})
+end
+local large, base = materials({"surface_maps", "geometry_gzip"})
+world.services.HttpService.JSONEncode = encode
+assert(#base == 1 and large.texture_ref == "fallback" and reads.normal == 1 and reads.values == 1,
+	"extra maps must not rely on compression to fit an already large scene")
+print("RRB_SURFACE_STUDIO_OK: surface, deduplication, live content, fallback and legacy receiver")
+local mannequin = world.instance("Model", "Dummy", world.workspace)
+world.instance("Part", "HumanoidRootPart", mannequin)
+local blocks, parts = {}, {}
+for _, name in {"Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg", "Hat"} do
+	local block = world.instance("Part", name, mannequin)
+	block.Shape = {Name="Block"}
+	table.insert(blocks, block)
+	table.insert(parts, {id=name, class_name="Part"})
+end
+for _, spec in {{"Shirt", "ShirtTemplate"}, {"Pants", "PantsTemplate"}, {"ShirtGraphic", "Graphic"}} do
+	local layer = world.instance(spec[1], spec[1], mannequin)
+	layer[spec[2]], layer.Color3 = spec[1], {R=1, G=.8, B=.3}
+end
+local dressed = core.batch({}, {})
+dressed.clothing(mannequin, blocks, parts)
+core.prepare({kind="rig", parts=parts, textures=dressed.textures}, {"surface_maps"})
+assert(#dressed.textures == 3 and #parts[1].classic_clothing == 3)
+assert(parts[2].classic_clothing[1].texture_ref == "Shirt" and parts[3].classic_clothing[1].classic_region == "Right")
+assert(parts[4].classic_clothing[1].texture_ref == "Pants" and parts[5].classic_clothing[1].classic_region == "Right")
+assert(not parts[6].classic_clothing and reads.Shirt == 1 and reads.Pants == 1)
+print("RRB_CLASSIC_STUDIO_OK: shirt, pants and graphic grouped on block R6")
