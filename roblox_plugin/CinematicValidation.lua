@@ -6,6 +6,33 @@ end
 -- Pure contract checks used before Studio import or playback mutations.
 local Validation = {}
 
+-- Only these existing Studio properties can be read or animated.
+Validation.AtmosphereFields = {
+	Lighting={
+		ClockTime={0,24},
+		Brightness={0,100},
+		ExposureCompensation={-5,5},
+		Ambient="color",
+		OutdoorAmbient="color",
+		GlobalShadows="flag",
+		ShadowSoftness={0,1},
+		EnvironmentDiffuseScale={0,1},
+		EnvironmentSpecularScale={0,1},
+		FogColor="color",
+		FogStart={0,10000000},
+		FogEnd={0,10000000},
+	},
+	Atmosphere={
+		Density={0,1},
+		Offset={-1,1},
+		Color="color",
+		Decay="color",
+		Haze={0,10},
+		Glare={0,10},
+		StartDistance={0,10000000},
+	},
+}
+
 local function finite(value: any): boolean
 	return typeof(value) == "number" and value == value and math.abs(value) < math.huge
 end
@@ -86,7 +113,7 @@ function Validation.Animation(data: any, translate: Translator?)
 		local sounds=array(data.sounds,t("Звуки","Sounds"),256)
 		assert(#sounds>0,t("Пустой список звуков","Empty sound list"))
 		local previous=data.frame_start
-		local fields={name=true,asset_id=true,channel=true,frame=true,end_frame=true,volume=true,offset=true}
+		local fields={name=true,asset_id=true,channel=true,frame=true,end_frame=true,volume=true,offset=true,looped=true,speed=true,source_id=true}
 		for index,cue in sounds do
 			local label=t("Звук ","Sound ")..index
 			assert(type(cue)=="table",label)
@@ -103,6 +130,9 @@ function Validation.Animation(data: any, translate: Translator?)
 				label..t(" · неверное время звука"," · invalid sound range"))
 			assert(finite(cue.volume) and cue.volume>=0 and cue.volume<=10 and finite(cue.offset)
 				and cue.offset>=0 and cue.offset<=86400,label..t(" · неверная громкость или смещение"," · invalid volume or offset"))
+			assert(cue.speed==nil or (finite(cue.speed) and cue.speed>0 and cue.speed<=20),label.." PlaybackSpeed")
+			assert(cue.looped==nil or typeof(cue.looped)=="boolean",label.." Looped")
+			if cue.source_id~=nil then stringValue(cue.source_id,label.." source_id") end
 			previous=cue.frame
 		end
 	end
@@ -219,6 +249,128 @@ function Validation.Animation(data: any, translate: Translator?)
 			end
 		end
 	end
+	if data.atmosphere then
+		local entries=array(data.atmosphere,"Lighting",32)
+		assert(#entries>0,"Lighting")
+		local global=false
+		for _,entry in entries do
+			stringValue(entry.id,"Lighting ID")
+			stringValue(entry.name,"Lighting name")
+			local fields: any=(Validation.AtmosphereFields :: any)[entry.kind]
+			assert(fields and not ids[entry.id] and not (global and entry.kind=="Lighting"),"Lighting ID / class")
+			ids[entry.id]=true
+			if entry.kind=="Lighting" then global=true end
+			local keys=array(entry.keyframes,entry.name,10000)
+			assert(#keys>0 and keys[1].frame==data.frame_start,entry.name)
+			local previous=-1
+			for _,key in keys do
+				assert(finite(key.time) and finite(key.frame) and key.frame%1==0 and key.frame<=data.frame_end
+					and key.time>previous and math.abs(key.time-(key.frame-data.frame_start)/data.fps)<1e-6,entry.name)
+				previous=key.time
+				assert(type(key.values)=="table" and next(key.values)~=nil,entry.name)
+				for name,value in key.values do
+					local rule=fields[name]
+					assert(rule and keys[1].values[name]~=nil,entry.name)
+					if rule=="color" then
+						assert(#array(value,name,3)==3,name)
+						for _,c in value do assert(finite(c) and c>=0 and c<=1,name) end
+					elseif rule=="flag" then assert(typeof(value)=="boolean",name)
+					else assert(finite(value) and value>=rule[1] and value<=rule[2],name) end
+				end
+				for name in keys[1].values do assert(key.values[name]~=nil,entry.name) end
+			end
+			trackCount+=1
+		end
+	end
+	if data.sounds then trackCount+=1 end
+	if data.effects~=nil then
+		local effects=array(data.effects,"VFX",256)
+		assert(#effects>0,"VFX")
+		local fields:any={ParticleEmitter={"rate"},Beam={"width0","width1"},Trail={"lifetime"}}
+		for _,effect in effects do
+			assert(type(effect)=="table","VFX")
+			stringValue(effect.id,"VFX ID")
+			stringValue(effect.name,"VFX name")
+			local label="VFX · "..effect.name
+			assert(not ids[effect.id] and fields[effect.kind],label.." · ID / class")
+			ids[effect.id]=true
+			if effect.group~=nil then
+				local group=effect.group
+				assert(type(group)=="table" and type(group.include)=="boolean",label)
+				stringValue(group.id,label.." group ID")
+				stringValue(group.name,label.." group")
+				for _,key in {"count","delay","duration"} do
+					local value=group[key]
+					assert(finite(value) and value%1==0 and value>=(if key=="delay" then 0 else 1)
+						and value<=(if key=="count" then 1000 else 10000),label.." · "..key)
+				end
+				local last=data.frame_start-1
+				if group.frames~=nil then
+					for _,frame in array(group.frames,label,1024) do
+						assert(finite(frame) and frame%1==0 and frame>last and frame<=data.frame_end,label.." group")
+						last=frame
+					end
+				end
+			end
+			local keys=array(effect.keyframes,label,10000)
+			assert(#keys>0 and keys[1].frame==data.frame_start,label)
+			local previous=data.frame_start-1
+			for _,key in keys do
+				assert(finite(key.frame) and key.frame%1==0 and previous<key.frame and key.frame<=data.frame_end
+					and finite(key.time) and math.abs(key.time-(key.frame-data.frame_start)/data.fps)<1e-6,label)
+				previous=key.frame
+				assert(type(key.enabled)=="boolean",label.." · Enabled")
+				assert(key.base_enabled==nil or type(key.base_enabled)=="boolean",label)
+				for _,field in fields[effect.kind] do
+					assert(finite(key[field]) and key[field]>=0 and key[field]<=1e6,label.." · "..field)
+				end
+			end
+			if effect.bursts~=nil then
+				assert(effect.kind=="ParticleEmitter",label.." · Emit")
+				previous=data.frame_start-1
+				for _,burst in array(effect.bursts,label,1024) do
+					assert(burst.grouped==nil or type(burst.grouped)=="boolean",label)
+					assert(finite(burst.frame) and burst.frame%1==0 and previous<burst.frame and burst.frame<=data.frame_end
+						and finite(burst.count) and burst.count%1==0 and burst.count>=1 and burst.count<=1000,label.." · Emit")
+					previous=burst.frame
+				end
+			end
+			trackCount+=1
+		end
+	end
+	if data.lights ~= nil then
+		local lights = array(data.lights, t("Свет","Lights"), 128)
+		assert(#lights>0, t("Нет источников света","Empty light list"))
+		for _,light in lights do
+			assert(typeof(light)=="table", t("Некорректный источник света","Invalid light"))
+			stringValue(light.id,"light.id")
+			stringValue(light.name,"light.name")
+			assert(not ids[light.id], t("Повторяется ID света ","Duplicate light ID ")..light.name)
+			ids[light.id]=true
+			assert(light.kind=="PointLight" or light.kind=="SpotLight" or light.kind=="SurfaceLight",
+				t("Неизвестный тип света ","Unknown light type ")..light.name)
+			assert(light.on_attachment==nil or (light.kind=="SurfaceLight" and typeof(light.on_attachment)=="boolean"), light.name.." Attachment")
+			local keys=track(light,light.name,false)
+			assert(keys[1].frame==data.frame_start and keys[#keys].frame<=data.frame_end,
+				light.name..t(" — неверный диапазон света"," — invalid light frame range"))
+			for _,key in keys do
+				local function check(value: any, lo: number, hi: number, field: string)
+					assert(finite(value) and value>=lo and value<=hi,light.name.." ["..key.frame.."] "..field)
+				end
+				assert(typeof(key.enabled)=="boolean" and typeof(key.shadows)=="boolean", light.name.." Enabled / Shadows")
+				assert(#array(key.color,light.name..".color",3)==3,light.name..".color")
+				for _,v in key.color do check(v,0,1,"Color") end
+				check(key.brightness,0,3.4e38,"Brightness")
+				check(key.range,0,120,"Range")
+				if light.kind~="PointLight" then check(key.angle,0,180,"Angle") end
+				if light.kind=="SurfaceLight" then
+					check(key.width,0.001,2048,"Width")
+					check(key.height,0.001,2048,"Height")
+				end
+			end
+			trackCount+=1
+		end
+	end
 	assert(typeof(data.export_camera) == "boolean", t("Для экспорта камеры нужно логическое значение", "export_camera must be a boolean."))
 	assert(not data.export_camera or #data.cameras > 0, t("Экспорт камеры включён, но камера не выбрана", "Camera export is enabled but the camera is missing."))
 	assert(trackCount > 0, t("Нет анимации для импорта: экспортируйте персонажа, подвижный предмет или камеру. Окружение обратно не экспортируется.", "No animation to import. Export an actor, moving prop, or camera from Blender."))
@@ -248,7 +400,7 @@ function Validation.Normalize(data: any, translate: Translator?): any
 	local result = {}
 	for _, key in {"protocol_version","scene_version","kind","coordinate_space","correlation_id",
 		"scene_id","name","fps","frame_start","frame_end","duration","origin","export_camera",
-		"actors","animated_props","cameras","player_start","events","sounds"} do result[key] = copy(data[key]) end
+		"actors","animated_props","cameras","player_start","events","sounds","lights","atmosphere","effects"} do result[key] = copy(data[key]) end
 	local duration = (data.frame_end-data.frame_start)/data.fps
 	local function include(track: any) duration = math.max(duration, track.keyframes[#track.keyframes].time) end
 	for _, actor in result.actors do include(actor.animation); include(actor.root_motion) end

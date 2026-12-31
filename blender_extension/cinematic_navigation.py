@@ -189,8 +189,9 @@ class LookSession:
         return Matrix(columns).transposed()
 
     def rotate(self, yaw, pitch):
+        from .cinematic_scene import studio_frame
         view = self.orientation()
-        up = self.origin.matrix_world.to_quaternion() @ Vector((0, 0, 1))
+        up = studio_frame(self.origin).to_quaternion() @ Vector((0, 0, 1))
         right = view @ Vector((1, 0, 0))
         goal = Quaternion(up, yaw) @ Quaternion(right, pitch) @ view
         if self.direct:

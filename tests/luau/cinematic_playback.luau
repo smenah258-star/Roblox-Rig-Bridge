@@ -141,6 +141,10 @@ local wall=world.instance("Part","Wall",scene.Environment); wall.CFrame=CF.new(5
 local anotherWall=world.instance("Part","Wall",scene.Environment); anotherWall.CFrame=CF.new(-5,2,3)
 local surface=world.instance("SurfaceGui","Display",wall); surface.Enabled=true; surface.Adornee=prop
 local sound=world.instance("Sound","Ambience",wall); sound.Volume=.4
+local face=world.instance("Decal","face",head)
+face.Transparency,face.LocalTransparencyModifier=0,.2
+local label=world.instance("Texture","Label",wall)
+label.Transparency,label.LocalTransparencyModifier=.6,0
 local animator=world.instance("Animator","Animator",world.humanoid)
 local tool=world.instance("Tool","SharikTool",player.Character)
 local toolHandle=world.instance("Part","Handle",tool)
@@ -176,6 +180,12 @@ close(proxyRoot.CFrame,anchor*CF.new(table.unpack(data.player_start.cframe)),"Pr
 check(private.map[wall]~=private.map[anotherWall],"Duplicate sibling names were merged")
 check(private.map[surface].Adornee==proxyProp,"Local GUI still referred to a shared part")
 check(private.map[sound].Volume==.4 and sound.Volume==0,"Sound was lost or not private")
+check(face.Transparency==0 and face.LocalTransparencyModifier==1 and label.Transparency==.6,"Source decal transparency changed")
+local overlapping=playback.NewPrivate(data,anchor,testingSources,runtime)
+check(overlapping.map[face].Transparency==0 and overlapping.map[face].LocalTransparencyModifier==0,"Masked face copied into playback")
+check(overlapping.map[label].Transparency==.6 and overlapping.map[label].LocalTransparencyModifier==0,"Authored texture transparency lost")
+overlapping.Restore()
+check(face.LocalTransparencyModifier==1,"Releasing one of two masks revealed original face")
 check(wall.LocalTransparencyModifier==1 and rootPart.LocalTransparencyModifier==1,"Shared sources were not masked for the viewer")
 for _,part in private.Folder:GetDescendants() do
     if part:IsA("BasePart") then check(part.Anchored and not part.CanCollide and not part.CanTouch and not part.CanQuery,"Private geometry can interact with gameplay") end
@@ -202,6 +212,7 @@ close(private.map[wall].CFrame,offset*wall.CFrame,"Static environment ignored an
 wall.LocalTransparencyModifier=0; private.EnforceVisibility()
 check(wall.LocalTransparencyModifier==1,"Camera overwrote source masking")
 private.Restore(); private.Restore()
+check(face.Transparency==0 and face.LocalTransparencyModifier==.2 and label.LocalTransparencyModifier==0,"Decal mask leaked")
 check(not private.Folder.Parent and wall.LocalTransparencyModifier==0 and rootPart.LocalTransparencyModifier==0,"Private scene or visibility leaked on stop")
 check(surface.Enabled and sound.Volume==.4 and world.humanoid.RequiresNeck,"Source effects or humanoid flags leaked")
 close(neck.C0,liveNeck,"Private restoration changed the actual rig")
@@ -364,6 +375,8 @@ local previewErrors={}
 local glow=world.instance("Highlight","SourceEffect",testPropModel)
 glow.Enabled=true
 panel.LocalTransparencyModifier=.35
+local previewFace=world.instance("Decal","face",panel)
+previewFace.Transparency,previewFace.LocalTransparencyModifier=0,0
 local preview=previewFactory({runtime=runtime,timeline=Timeline,validation=Validation,bindRig=playback.BindRig,
 	placement=root.CinematicPlacement.Module,
 	newMask=playback.NewVisibilityMask,
@@ -374,6 +387,7 @@ local savedCamera=previewCamera.CFrame
 preview.SetCamera(true); preview.Seek(.4)
 local cloneFolder=world.workspace:FindFirstChild("RRB_CinematicPreview")
 check(cloneFolder and not cloneFolder.Archivable and cloneFolder:Clone()==nil,"Edit preview folder missing or archivable")
+check(previewFace.Transparency==0 and previewFace.LocalTransparencyModifier==1,"Edit preview would save a hidden face on F5")
 check(panel.LocalTransparencyModifier==1 and not glow.Enabled,"Source or effect visible alongside copy")
 local late=world.instance("Part","Late",nil)
 late.LocalTransparencyModifier=.15
@@ -392,6 +406,22 @@ close(previewCamera.CFrame,anchor*runtime.PlayerDelta(attached,actor.id)*attache
 preview.Seek(attached.duration)
 close(previewCamera.CFrame,anchor*freeSamples.cameras[data.cameras[1].id].cframe,"Edit preview free camera retained the player offset")
 check(#previewErrors==0,"Edit preview failed during ordinary scrubbing")
+-- An explicit last-frame seek is allowed to hold, a natural end is not.
+run.Heartbeat:Fire(.016)
+check(preview.active and panel.LocalTransparencyModifier==1,"Manual end pose was lost")
+preview.Play()
+run.Heartbeat:Fire(attached.duration+1)
+check(not preview.active and not cloneFolder.Parent and panel.LocalTransparencyModifier==.35 and glow.Enabled
+	and previewFace.LocalTransparencyModifier==0,"Natural end left the original prop or face masked")
+preview.Seek(.4)
+local missing=world.workspace:FindFirstChild("RRB_CinematicPreview")
+missing:Destroy()
+run.Heartbeat:Fire(.016)
+check(not preview.active and panel.LocalTransparencyModifier==.35 and glow.Enabled, "Missing preview folder stranded the source mask")
+preview.Seek(.4)
+world.workspace:FindFirstChild("RRB_CinematicPreview"):GetChildren()[1].Parent=nil
+run.Heartbeat:Fire(.016)
+check(not preview.active and panel.LocalTransparencyModifier==.35 and glow.Enabled,"Missing preview actor stranded the source mask")
 -- The original edit-mode pivot must be used again on every new session.
 preview.Stop()
 local settings=world.instance("ModuleScript","Settings")
@@ -473,6 +503,7 @@ run.running=true
 run.Heartbeat:Fire(.016)
 check(preview.state=="STOPPED" and cloneFolder.Parent==nil,"Paused edit preview survived transition into Play Test")
 check(panel.LocalTransparencyModifier==.35 and glow.Enabled,"Source settings lost after preview")
+check(previewFace.Transparency==0 and previewFace.LocalTransparencyModifier==0,"Preview leaked face visibility")
 glow:Destroy()
 panel.LocalTransparencyModifier=0
 run.paused=true
@@ -621,7 +652,7 @@ end
 local previewRoot=panelWorld.instance("Folder","RobloxRigBridge",panelWorld.services.ReplicatedStorage)
 panelWorld.instance("RemoteEvent","PlayCinematic",previewRoot)
 local playbackModule=panelWorld.instance("ModuleScript","CinematicPlayback",previewRoot)
-playbackModule.Module={}
+playbackModule.Module=require("../../artifacts/cinematicplayback_factory")(panelWorld)
 local previewPlayer=panelWorld.instance("Player","Editor")
 previewPlayer.CharacterRemoving=Host.signal()
 panelWorld.services.Players.LocalPlayer=previewPlayer
@@ -632,6 +663,7 @@ require("../../artifacts/cinematicclient_factory")(panelWorld)
 local cutscenePanel=playerGui.RigBridgeCinematics.CutscenePreview
 check(cutscenePanel.Title.Text=="Cutscene preview" and cutscenePanel.Actions.Play.Text=="Play",
 	"Generated English test panel did not initialize in the editor language")
+check(cutscenePanel.PlayWithoutUI.Text=="Play without UI  ·  F1 to restore","Missing clean preview in English")
 cutscenePanel.Language.Activated:Fire()
 cutscenePanel.Placement.Activated:Fire()
 check(cutscenePanel.Placement.Text=="Старт у игрока","Play Test did not switch placement")
@@ -644,4 +676,193 @@ check(cutscenePanel.Title.Text=="Просмотр катсцен" and cutscenePa
 cutscenePanel.Actions.Play.Activated:Fire()
 check(cutscenePanel.Status.Text=="Сначала импортируйте анимацию из Blender",
 	"Test panel did not show its localized no-selection status")
+local function testCleanPreview()
+	local services=panelWorld.services
+	local input={InputBegan=Host.signal(),MouseIconEnabled=true}
+	services.UserInputService=input
+	services.GuiService={TouchControlsEnabled=true}
+	services.ProximityPromptService={Enabled=false}
+	services.TextChatService=panelWorld.instance("TextChatService")
+	local bubble=panelWorld.instance("BubbleChatConfiguration","BubbleChatConfiguration",services.TextChatService)
+	bubble.Enabled=true
+	panelWorld.Enum.CoreGuiType={All="All",GetEnumItems=function() return {"All","Chat","Unavailable","Backpack"} end}
+	local core={Chat=true,Backpack=false,TopbarEnabled=true}
+	services.StarterGui={
+		GetCoreGuiEnabled=function(_,kind) assert(kind~="Unavailable"); return core[kind] end,
+		SetCoreGuiEnabled=function(_,kind,v) core[kind]=v end,
+		GetCore=function(_,key) return core[key] end,
+		SetCore=function(_,key,v) core[key]=v end,
+	}
+	local function gui(item,enabled,parent)
+		local signal=Host.signal()
+		item.Enabled=enabled
+		item.GetPropertyChangedSignal=function() return signal end
+		if parent then item.Parent=parent end
+		return item,signal
+	end
+	local panel=gui(playerGui.RigBridgeCinematics,true)
+	local hud,changed=gui(panelWorld.instance("ScreenGui","HUD"),true,playerGui)
+	local disabled=gui(panelWorld.instance("SurfaceGui","Off"),false,panelWorld.workspace)
+	local char=panelWorld.instance("Humanoid","Host",panelWorld.workspace)
+	local namesChanged=Host.signal()
+	char.GetPropertyChangedSignal=function() return namesChanged end
+	-- The map uses filtered lookup. PlayerGui simulates older clients with
+	-- GetDescendants only. Neither lookup may run on every render step.
+	local mapQueries=0
+	function panelWorld.workspace:QueryDescendants(selector)
+		mapQueries+=1
+		local matches={}
+		for _,item in self:GetDescendants() do
+			if string.find(selector,item.ClassName,1,true) then table.insert(matches,item) end
+		end
+		return matches
+	end
+	local sent
+	panelWorld.sendServer=function(...) sent={...} end
+	local btn=cutscenePanel.PlayWithoutUI
+	btn.Activated:Fire()
+	check(string.find(btn.Text,"Пуск без интерфейса",1,true) and not sent and panel.Enabled,
+		"Missing scene must leave the Russian panel accessible")
+	local folder=panelWorld.instance("Folder","Cinematics",previewRoot)
+	local result=panelWorld.instance("Folder","DemoResult",folder)
+	local scene=panelWorld.instance("Model","Demo",panelWorld.workspace)
+	scene:SetAttribute("RRB_CinematicScene",true)
+	scene:SetAttribute("RRB_LastResult",result.Name)
+	scene:SetAttribute("RRB_SceneId","demo-id")
+	result:SetAttribute("RRB_SceneId","demo-id")
+	panelWorld.instance("ModuleScript","SceneData",result).Module={name="Demo",duration=2,actors={},cameras={}}
+	panelWorld.instance("ModuleScript","PlaybackAdapter",result).Module={}
+	cutscenePanel.ChooseScene.Activated:Fire()
+	for _,entry in cutscenePanel:GetDescendants() do
+		if entry:IsA("TextButton") and entry.Text=="Demo" then entry.Activated:Fire() end
+	end
+	cutscenePanel.Actions.Play.Activated:Fire()
+	check(sent and sent[1]=="play" and not sent[5],"Normal Play sent a clean request")
+	btn.Activated:Fire()
+	check(sent[1]=="play" and sent[2]=="demo-id" and sent[3] and sent[4]=="Original" and sent[5]==true and panel.Enabled,
+		"Clean play must preserve camera and placement and wait for server acceptance")
+	local event=previewRoot.PlayCinematic.OnClientEvent
+	local render=services.RunService.RenderStepped
+	local function start(token,owner,clean)
+		event:Fire("start",result,Host.CFrame.new(),panelWorld.time+0.1,token,false,
+			{Private=true,Visual=false,Owner=owner,StudioClean=clean})
+		render:Fire()
+		check(panel.Enabled,"Interface hidden before the first frame")
+		panelWorld.time+=0.2
+		render:Fire()
+	end
+	local function restored()
+		check(panel.Enabled and hud.Enabled and not disabled.Enabled and char.DisplayDistanceType=="VIEWER"
+			and input.MouseIconEnabled and services.GuiService.TouchControlsEnabled and not services.ProximityPromptService.Enabled
+			and core.Chat and not core.Backpack and core.TopbarEnabled and bubble.Enabled
+			and not previewPlayer:GetAttribute("RRB_StudioCleanView"),"Did not restore the exact prior GUI state")
+	end
+	event:Fire("error","denied")
+	restored()
+	start("normal",previewPlayer,false)
+	restored()
+	event:Fire("stop","normal")
+	start("clean",previewPlayer,true)
+	render:Fire()
+	check(mapQueries==1,"Clean preview rescanned the map while playing")
+	check(not panel.Enabled and not hud.Enabled and not core.Chat and not core.TopbarEnabled and not bubble.Enabled
+		and not input.MouseIconEnabled and not services.GuiService.TouchControlsEnabled and char.DisplayDistanceType=="NONE"
+		and previewPlayer:GetAttribute("RRB_StudioCleanView"),"Clean preview missed UI")
+	local late=gui(panelWorld.instance("BillboardGui","Late"),true,panelWorld.workspace)
+	hud.Enabled=true; changed:Fire()
+	event:Fire("stop","normal")
+	input.InputBegan:Fire({KeyCode="F2"})
+	check(not hud.Enabled and not late.Enabled and not panel.Enabled,"Late HUD or stale stop leaked into clean view")
+	input.InputBegan:Fire({KeyCode="F1"},true)
+	render:Fire()
+	restored()
+	check(late.Enabled and previewPlayer:GetAttribute("RRB_PlaybackStartedToken")=="clean" and sent[1]=="started",
+		"F1 must return controls without cancelling playback")
+	event:Fire("stop","clean")
+	start("other",panelWorld.instance("Player","Observer"),true)
+	restored()
+	event:Fire("stop","other")
+	local shared=playbackModule.Module.NewVisibilityMask()
+	local tag=gui(panelWorld.instance("BillboardGui","Shared"),true,panelWorld.workspace)
+	shared.Hide(tag)
+	start("overlay",previewPlayer,true)
+	shared.Restore()
+	check(not tag.Enabled,"A second scene finishing brought nameplates back during the clean shot")
+	event:Fire("stop","overlay")
+	check(tag.Enabled,"An overlapping shot left a nameplate disabled")
+	shared=playbackModule.Module.NewVisibilityMask()
+	start("overlay2",previewPlayer,true)
+	shared.Hide(tag)
+	event:Fire("stop","overlay2")
+	check(not tag.Enabled,"Ending clean view unmasked another running scene")
+	shared.Restore()
+	check(tag.Enabled,"Nameplate must return after the last scene ends")
+	-- Local effects can draw camera-facing sprites as 3D GUI under the
+	-- active camera. Test the real marker path including F5 clean recording.
+	do
+		services.RunService.client=true
+		panelWorld.instance("ModuleScript","CinematicTimeline",previewRoot).Module=Timeline
+		panelWorld.instance("ModuleScript","CinematicSelection",previewRoot).Module=Selection
+		panelWorld.instance("Folder","_PrivateSceneTemplates",result):SetAttribute("RRB_PrivateDescendantCount",0)
+		local data=result.SceneData.Module
+		local cue={name="Play",channel="VISUAL",id=1,frame=0}
+		data.events,data.fps,data.frame_start,data.animated_props={cue},30,0,{}
+		result.PlaybackAdapter.Module.Sample=function() return {} end
+		local camera=panelWorld.instance("Camera","Camera",panelWorld.workspace)
+		panelWorld.workspace.CurrentCamera=camera
+		local fx=panelWorld.instance("Model","Impact",panelWorld.workspace)
+		local play=panelWorld.instance("BindableEvent","Play",fx)
+		local links=panelWorld.instance("Folder","Bindings",result)
+		local bind=panelWorld.instance("ObjectValue",Selection.CueKey(cue),links)
+		bind.Value=play
+		bind:SetAttribute("RRB_Generated",true)
+		bind:SetAttribute("RRB_LocalCue",cue.channel)
+		bind:SetAttribute("RRB_CueName",cue.name)
+		local initial=gui(panelWorld.instance("SurfaceGui","Sky"),true,camera)
+		local count,sprite,projection=0
+		function play:Fire()
+			count+=1
+			local folder=panelWorld.instance("Folder","Local effect",camera)
+			local carrier=panelWorld.instance("Part","Origin",folder)
+			local mount=panelWorld.instance("Attachment","Mount",carrier)
+			local card=panelWorld.instance("BillboardGui","Cloud")
+			card.Adornee=mount
+			local changed
+			sprite,changed=gui(card,false,mount)
+			sprite.Enabled=true
+			changed:Fire()
+			local flash=panelWorld.instance("SurfaceGui","Flash")
+			flash.Adornee=carrier
+			projection=gui(flash,true,playerGui)
+		end
+		for index,clean in {false,true} do
+			local token="cue"..index
+			event:Fire("start",result,Host.CFrame.new(),panelWorld.time,token,false,
+				{Private=true,Visual=true,Sources={Actors={},Props={},Mask={scene}},Owner=previewPlayer,StudioClean=clean})
+			render:Fire()
+			render:Fire()
+			check(count==index and hud.Enabled~=clean,"F5 failed to deliver the event or hide the HUD")
+			check(initial.Enabled and sprite.Enabled and projection.Enabled,"F5 hid the graphics of a camera-local event")
+			sprite.Enabled=false
+			event:Fire("stop",token)
+			check(not sprite.Enabled,"Restoring the HUD incorrectly changed an effect")
+			restored()
+		end
+		data.events=nil
+	end
+	services.StarterGui.GetCore=function() error("TopbarEnabled has not registered yet") end
+	for _,reason in {"Completed","Replaced","Failed","Respawn","Unload"} do
+		start(reason,previewPlayer,true)
+		check(not panel.Enabled and not core.Chat and core.TopbarEnabled,"Unavailable TopbarEnabled blocked other controls")
+		if reason=="Respawn" then previewPlayer.CharacterRemoving:Fire({}) end
+		if reason=="Unload" then panelWorld.script.Destroying:Fire() end
+		if reason=="Respawn" or reason=="Unload" then restored() end
+		event:Fire("stop",reason,true,reason)
+		restored()
+	end
+	for _,signal in {input.InputBegan,playerGui.DescendantAdded,panelWorld.workspace.DescendantAdded,changed,namesChanged} do
+		for _,connection in signal.listeners do check(not connection.connected,"Clean view leaked a connection") end
+	end
+end
+testCleanPreview()
 print("RRB_CINEMATIC_PLAYBACK_OK: "..checks.." checks; Blender poses/root/start/props/camera/FOV, private clones, concurrent viewers, stop/end/failure/retry")

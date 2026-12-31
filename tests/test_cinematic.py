@@ -205,6 +205,13 @@ class CinematicValidationTests(unittest.TestCase):
     def test_rotated_absolute_origin_is_rejected(self):
         self.reject_scene(lambda p: p["origin"]["cframe"].__setitem__(0, 8300), "identity")
 
+    def test_studio_axes_are_optional_and_rotation_only(self):
+        axes = [1, 0, 0, 0, 0, -1, 0, 1, 0]
+        self.assertTrue(validate_scene_payload(dict(valid_scene(), studio_rotation=axes)).ok)
+        for bad in (None, "rotated", [0, 0, 0, *axes], [0] * 9, [-1, *axes[1:]],
+                    [2, *axes[1:]], [float("nan"), *axes[1:]], [1, 1, *axes[2:]]):
+            self.reject_scene(lambda p: p.update(studio_rotation=bad), "studio_rotation")
+
     def test_duplicate_actor_ids(self):
         self.reject_scene(lambda p: p["actors"][1].__setitem__("id", "player"), "duplicate identifier")
 

@@ -98,6 +98,26 @@ local tip=make("MeshPart","Tip",inner)
 local tipOffset=CF.new(.5,-.25,.43)*CF.Angles(.1,.4,1)
 inner.CFrame,tip.CFrame=testProp.CFrame,testProp.CFrame*tipOffset
 make("ObjectValue",data.animated_props[1].id,links).Value=testProp
+do
+	local function emitter(parent,id)
+		local obj=make("ParticleEmitter",id,parent)
+		obj:SetAttribute("RRB_VFXId",id)
+		obj.Enabled,obj.Rate,obj.Transparency=false,0,world.NumberSequence.new(0)
+		obj.Clear=function() end
+		return obj
+	end
+	emitter(testProp,"PropSmoke")
+	local free=emitter(make("Part","VfxHost",world.workspace),"Dust")
+	free.Parent.CFrame=authored*CF.new(1,2,3)
+	make("ObjectValue","Dust",make("Folder","VFX",scene)).Value=free
+	local dummy=links:FindFirstChild(actor.id).Value
+	emitter(dummy.HumanoidRootPart,"PlayerAura")
+	data.effects={}
+	for _,name in {"PropSmoke","Dust","PlayerAura"} do
+		table.insert(data.effects,{id=name,name=name,kind="ParticleEmitter",
+			keyframes={{frame=data.frame_start,time=0,enabled=true,rate=16}}})
+	end
+end
 local other=make("Player","Spectator",viewer.Parent)
 viewer.UserId,other.UserId=101,202
 local players=world.services.Players
@@ -142,7 +162,8 @@ local function newClient(player)
 	local localPlayback=require("../../artifacts/cinematicplayback_factory")(env)
 	local scope=setmetatable(table.clone(env),{__index=getfenv()})
 	local clientEvents=require("../../artifacts/studio_modules").CinematicTimeline(scope)
-	for name,value in {CinematicPlayback=localPlayback,CinematicTimeline=clientEvents} do
+	for name,value in {CinematicPlayback=localPlayback,CinematicTimeline=clientEvents,
+		CinematicSelection=require("../../roblox_plugin/CinematicSelection")} do
 		env.instance("ModuleScript",name,folder).Module=value
 	end
 	installClip(env,folder)
@@ -165,11 +186,17 @@ local function newClient(player)
 			for k,v in o.props do
 				if k~="Parent" then twin[k]=map[v] or v end
 			end
+			-- Model.WorldPivot does not replicate. Approximate the local bounding-box
+			-- centre of a vehicle with an authored pivot below the chassis.
+			if o:IsA("Model") and o:GetAttribute("RRB_ViewProp") and not o.PrimaryPart then
+				twin.WorldPivot=CF.new(o.Chassis.CFrame.Position)
+			end
 			twin.Parent=map[o.Parent] or env.workspace
 		end
 		return map[source]
 	end
 	local imported=env.instance("Folder",result.Name,folder)
+	local localBindings=env.instance("Folder","Bindings",imported)
 	for _,name in {"SceneData","PlaybackAdapter"} do
 		env.instance("ModuleScript",name,imported).Module=result[name].Module
 	end
@@ -196,6 +223,8 @@ local function newClient(player)
 		end
 		if value then
 			imported.SceneData.Module=value.SceneData.Module
+			local previous=imported:FindFirstChild("_PrivateSceneTemplates")
+			if previous and previous~=map[value._PrivateSceneTemplates] then previous:Destroy() end
 			replica(value._PrivateSceneTemplates)
 		end
 		if packet.Sources then
@@ -222,7 +251,7 @@ local function newClient(player)
 	end
 	require("../../artifacts/cinematicclient_factory")(env)
 	return {
-		receive=receive,cam=cam,avatar=avatar,prop=prop,env=env,events=clientEvents,
+		receive=receive,cam=cam,avatar=avatar,prop=prop,env=env,events=clientEvents,links=localBindings,
 		render=function(t)
 			env.time=t
 			runner.RenderStepped:Fire()
@@ -285,6 +314,18 @@ for i,mode in {"Original","Player","Anchor","Anchor"} do
 			if client==b and t==0 then continue end
 			local view=assert(client.view(),"Missing replicated playback")
 			assert(view.Actor and view.ActorB and view.TestProp)
+			assert(view.TestProp.PropSmoke.Enabled and view.TestProp.PropSmoke.Rate==16)
+			local dust=assert(view:FindFirstChild("Dust",true))
+			if dust:IsA("ObjectValue") then
+				for _,item in view:GetDescendants() do
+					if item.Name=="Dust" and item:IsA("ParticleEmitter") then dust=item end
+				end
+			end
+			assert(dust.Enabled and not client.prop.PropSmoke.Enabled)
+			close(dust.Parent.CFrame,expected*CF.new(1,2,3))
+			local aura=assert(view:FindFirstChild("PlayerAura",true))
+			assert(aura.Enabled)
+			close(aura.Parent.CFrame,view.Actor.HumanoidRootPart.CFrame)
 			close(view.Actor.HumanoidRootPart.CFrame,expected*runtime.PlayerDelta(data,actor.id)*sample.actors[actor.id].cframe)
 			close(view.ActorB.HumanoidRootPart.CFrame,expected*sample.actors[npc.id].cframe)
 			close(view.TestProp.CFrame,expected*sample.animated_props[data.animated_props[1].id].cframe)
@@ -304,6 +345,77 @@ for i,mode in {"Original","Player","Anchor","Anchor"} do
 	assert(stopped==i and #world.messages==count+4)
 	shot.Stop()
 	clear()
+end
+
+-- The real template reaches both clients without the author's WorldPivot.
+do
+	local id=data.animated_props[1].id
+	local link=links:FindFirstChild(id)
+	local jeep=make("Model","Jeep",world.workspace)
+	jeep.WorldPivot=CF.new(265,47,-9)*CF.Angles(.16,1.1,.1)
+	local chassis=testProp:Clone()
+	local relative=CF.new(.6,3.4,-2)*CF.Angles(.04,0,0)
+	chassis.Name,chassis.Parent="Chassis",jeep
+	chassis.CFrame=jeep.WorldPivot*relative
+	local original=chassis.CFrame
+	-- Gravity acted before the first play. The live wheel must stay fallen,
+	-- but the visual copy should use the rest offset recorded during import.
+	local wheel=make("Part","Wheel",jeep)
+	local rest=CF.new(2,1.8,-3)*CF.Angles(0,0,1.4)
+	local fallen=CF.new(260,-16,-8)
+	wheel.CFrame=fallen
+	wheel:SetAttribute("RRB_VisualId","vis-wheel-1")
+	link:SetAttribute("RRB_RestPivot",jeep.WorldPivot)
+	link:SetAttribute("RRB_Rest_vis_wheel_1",rest)
+	link.Value=jeep
+	for _,mode in {"Original","Anchor"} do
+		local base=if mode=="Original" then authored else CF.new(35,42,61)*CF.Angles(0,.4,0)
+		local shot=bridge.Trigger(viewer,result,{Mode=mode,Anchor=if mode=="Anchor" then base else nil,
+			OffsetMode="Manual",Audience="All",Camera=false})
+		for _,dt in {0,.34,1.11} do
+			local cf=base*runtime.Sample(data,dt).animated_props[id].cframe
+			for _,client in {a,b} do
+				client.render(shot.StartTime+dt)
+				local copy=client.view().Jeep
+				close(copy:GetPivot(),cf)
+				close(copy.Chassis.CFrame,cf*relative)
+				close(copy.Wheel.CFrame,cf*rest)
+			end
+		end
+		shot.Stop()
+		clear()
+		close(chassis.CFrame,original)
+		close(wheel.CFrame,fallen)
+	end
+	-- Same authored pose with a PrimaryPart and a custom PivotOffset. Its
+	-- visible chassis has moved with physics, but the game keeps ownership.
+	local driven=jeep:Clone()
+	driven.PrimaryPart=driven.Chassis
+	driven.Chassis.PivotOffset=relative:Inverse()
+	driven.Chassis:SetAttribute("RRB_VisualId","vis-chassis")
+	driven.Chassis.CFrame=fallen
+	driven.Parent=world.workspace
+	link:SetAttribute("RRB_Rest_vis_chassis",relative)
+	link.Value=driven
+	local shot=bridge.Trigger(viewer,result,{Mode="Original",Audience="All",Camera=false})
+	for _,client in {a,b} do
+		client.render(shot.StartTime+.34)
+		local copy=client.view().Jeep
+		local cf=authored*runtime.Sample(data,.34).animated_props[id].cframe
+		close(copy:GetPivot(),cf)
+		close(copy.Chassis.CFrame,cf*relative)
+		close(copy.Wheel.CFrame,cf*rest)
+	end
+	shot.Stop()
+	clear()
+	close(driven.Chassis.CFrame,fallen)
+	driven:Destroy()
+	link:SetAttribute("RRB_Rest_vis_chassis",nil)
+	link:SetAttribute("RRB_RestPivot",nil)
+	link:SetAttribute("RRB_Rest_vis_wheel_1",nil)
+	link.Value=testProp
+	jeep:Destroy()
+	print("RRB_F5_PROP_PIVOT_OK")
 end
 
 -- Use real client presentation masks. Audience and camera may be disjoint.
@@ -371,6 +483,37 @@ do
 	local offB=b.events.Listen(scene.Name,"Flash",log(cameraB))
 	local callbacks={Hit=log(hits),Broken=function() error("intentional handler failure") end,
 		Spark=function() table.insert(hits,99) end}
+	local function bindBlast(client)
+		local model=client.env.instance("Model","ImpactFX",client.env.workspace)
+		local play=client.env.instance("BindableEvent","Play",model)
+		local calls=0
+		function play:Fire(...) assert(select("#",...)==0); calls+=1 end
+		local link=client.env.instance("ObjectValue","RRB_LocalCue_2",client.links)
+		link.Value=play
+		link:SetAttribute("RRB_Generated",true)
+		link:SetAttribute("RRB_LocalCue","VISUAL")
+		link:SetAttribute("RRB_CueName","Play")
+		return function() return calls end
+	end
+	local callsA,callsB=bindBlast(a),bindBlast(b)
+	bundle.events[2].name="Play"
+	local blast=bridge.Trigger(viewer,result,{Mode="Original",Audience=viewer,Camera=other})
+	for _,dt in {0,.25,.25} do a.render(blast.StartTime+dt); b.render(blast.StartTime+dt) end
+	assert(callsA()==1 and callsB()==0,"Local Play cue repeated or leaked to a camera-only viewer")
+	assert(#cameraB==1 and #cameraA==0,"Camera-only viewer did not receive the camera cue")
+	table.clear(cameraB)
+	blast.Stop()
+	clear()
+	bundle.events[2].name="Spark"
+	-- A viewer present at launch may still be preparing models at frame zero.
+	a.env.time=world.time+.61
+	local slow=bridge.Trigger(viewer,result,{Audience=viewer,Camera=false})
+	a.render(slow.StartTime+.46)
+	a.render(slow.StartTime+.48)
+	assert(table.concat(visualA,",")=="2","Initial viewer lost the first event during preparation")
+	assert(callsA()==1 and callsB()==0,"Reused marker ID invoked a stale target")
+	slow.Stop()
+	clear()
 	for _,mode in {"Original","Player","Anchor"} do
 		table.clear(hits); table.clear(visualA); table.clear(visualB); table.clear(cameraA)
 		local shot=bridge.Trigger(viewer,result,{Mode=mode,Anchor=if mode=="Anchor" then marker else nil,

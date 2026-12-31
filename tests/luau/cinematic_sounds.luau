@@ -7,6 +7,7 @@ assert(data.events[1].channel=="SERVER" and #data.sounds==3)
 assert(data.sounds[1].offset==.2 and data.sounds[2].channel=="CAMERA")
 local env=setmetatable({},{__index=getfenv()})
 local created={}
+local widget, soundService = {ClassName="DockWidgetPluginGui"}, {ClassName="SoundService"}
 local function create(kind)
 	assert(kind=="Sound")
 	local s={TimeLength=5,IsLoaded=false,plays=0}
@@ -17,10 +18,10 @@ local function create(kind)
 	return s
 end
 env.Instance={new=create}
-env.game={GetService=function(_,name) assert(name=="SoundService");return {} end}
+env.game={GetService=function(_,name) assert(name=="SoundService");return soundService end}
 local timeline=modules.CinematicTimeline(env)
 local preview=modules.CinematicPreview(env)({
-	timeline=timeline,validation=Validation,connect=function() return {Disconnect=function() end} end,
+	timeline=timeline,validation=Validation,soundParent=widget,connect=function() return {Disconnect=function() end} end,
 	session=function() return {Begin=function() end,Apply=function() end,Restore=function() end} end,
 })
 local function clean()
@@ -34,6 +35,7 @@ end
 local player=preview.New(data,nil,{},error)
 player.Play()
 assert(#created==2 and not created[1].Playing)
+for _,sound in created do assert(sound.Parent==widget,"Edit sounds must live under the plugin widget") end
 player.Tick(.55)
 assert(not created[1].Playing)
 local step=live("Step")
@@ -50,6 +52,7 @@ clean()
 local count=#created
 player.Play()
 assert(#created==count+2)
+assert(created[count+1].Parent==widget and created[count+2].Parent==widget)
 created[count+1].IsLoaded=true
 created[count+2].IsLoaded=true
 player.Tick(.02)
@@ -66,9 +69,29 @@ player.Tick(.1)
 assert(player.time<.1)
 player.Destroy()
 clean()
+local cue={frame=704,end_frame=1400,asset_id="rbxassetid://42",name="Door",channel="VISUAL",volume=.35,offset=.25,speed=1.5,looped=true}
+local cut={sounds={cue},fps=30,frame_start=0}
+local missing=timeline.Sounds(cut,widget,{})
+local before=#created
+missing.Update(704/30,1,true,true)
+assert(#created==before,"Unlinked ID was used in the editor")
+local source={Parent={},IsLoaded=true,SoundId=cue.asset_id}
+local watch=timeline.Sounds(cut,widget,{[cue.asset_id]=source})
+watch.Update(703/30,1,true,true)
+local target=live("Door")
+assert(target.Parent==widget and target.SoundId==source.SoundId and not target.Playing)
+target.IsLoaded=true
+watch.Update(704/30+.2,1,true,true)
+assert(target.Playing and target.Looped and target.PlaybackSpeed==1.5)
+close(target.TimePosition,.55)
+watch.Update(704/30+4,1,true,true)
+close(target.TimePosition,1.25)
+watch.Clear()
+clean()
 local mixed=timeline.Sounds(data)
 mixed.Update(.69,1,true,true)
 local shared,private=live("Step"),live("Punch")
+assert(shared.Parent==soundService and private.Parent==soundService,"Game audio must stay in SoundService")
 shared.IsLoaded,private.IsLoaded=true,true
 mixed.Update(.7,1,true,true)
 mixed.Update(.75,1,true,false)
@@ -83,4 +106,4 @@ for _,patch in {{asset_id="file:///x"}, {asset_id="123"}, {offset=-1}, {volume=1
 	for k,v in patch do invalid.sounds[1][k]=v end
 	assert(not pcall(Validation.Normalize,invalid))
 end
-print("RRB_SOUNDS_PREVIEW_OK: load delay, offsets, speed, pause, seek, loop, stop and invalid payloads")
+print("RRB_SOUNDS_PREVIEW_OK: Studio widget vs game SoundService, load delay, offsets, speed, pause, seek, loop, stop and invalid payloads")

@@ -141,10 +141,7 @@ def check_limb(actor, limb):
     assert (end.head - delta @ ik.bone.head_local).length < .0001
     assert r6._close(end.matrix, delta @ ik.bone.matrix_local, .0005)
     assert top.custom_shape_transform is None
-    if limb.endswith("Leg"):
-        assert ik.custom_shape_transform is None
-    else:
-        assert ik.custom_shape_transform == end
+    assert ik.custom_shape_transform is None
     for v in visual.data.vertices:
         assert (delta @ v.co - evaluated.data.vertices[v.index].co).length < .001 * unit
     switch(False)
@@ -466,6 +463,193 @@ def legacy_import():
     print("Previously connected R6 torso now follows Body")
 
 
+def check_arm_follow(actor, unit):
+    pose = actor.pose.bones
+    for side in ("Left Arm", "Right Arm"):
+        r6.switch_mode(actor, side, True)
+        pose[r6._name("IK", side)].location.z += .45 * unit
+    hands = [pose[r6._name(k, s)] for s in ("Left Arm", "Right Arm") for k in ("IK", "Pole", "IKTop")]
+    legs = [pose[r6._name("IK", s)] for s in ("Left Leg", "Right Leg")]
+    outputs = [pose[s] for s in ("Left Arm", "Right Arm")]
+    body = pose[r6.BODY]
+    master=pose[r6.MASTER]
+    master.rotation_quaternion = Matrix.Rotation(.54,4,'Y').to_quaternion()
+    master.location.x += .2 * unit
+    update()
+    def snap(objects):
+        return [(p,p.matrix.copy()) for p in objects]
+    def verify(old, motion=Matrix.Identity(4)):
+        for p,mat in old:
+            assert r6._close(p.matrix, motion@mat, .0008), (p.name,p.matrix, motion@mat)
+    switch = pose[r6.ARM_SPACE].constraints[r6.FOLLOW]
+    assert switch.influence == 0
+    for i, follow in enumerate((False, True, False, True)):
+        prior = snap(hands + outputs + legs)
+        assert bpy.ops.rrb.arm_follow_r6(actor=actor.name, follow=follow)=={'FINISHED'}
+        update()
+        verify(prior)
+        assert switch.influence == float(follow)
+        old = snap(hands + outputs if follow else hands[::3])
+        feet=snap(legs)
+        pivot = body.matrix.copy()
+        body.rotation_quaternion = (Matrix.Rotation(.25*(i+1),4,'Z') @ Matrix.Rotation(.12*(i+1),4,'X')).to_quaternion()
+        body.location.y += unit * .1
+        update()
+        verify(feet)
+        verify(old,body.matrix @ pivot.inverted() if follow else Matrix.Identity(4))
+    r6.switch_follow(actor,False)
+    scene.frame_start,scene.frame_end=1,26
+    for frame,angle in ((1,.12),(20,.49)):
+        scene.frame_set(frame)
+        body.rotation_quaternion=Matrix.Rotation(angle,4,'Z').to_quaternion()
+        body.keyframe_insert("rotation_quaternion")
+    samples = {}
+    for frame,follow in ((1,False),(6,True),(13,False),(18,True),(22,False)):
+        scene.frame_set(frame)
+        before = snap(hands+outputs+legs)
+        r6.switch_follow(actor,follow)
+        update()
+        verify(before)
+        samples[frame]=(follow,before)
+    for frame,(follow,values) in reversed(list(samples.items())):
+        scene.frame_set(frame)
+        assert switch.influence==float(follow)
+        verify(values)
+    print("R6 hand follow, toggle keys and scrub OK", unit)
+
+
+def check_pair_moves(actor, unit):
+    # Exercise Blender's own G/R commands on both ends, including a rotated
+    # character and targets outside reach. Check the displayed controller too.
+    scene.tool_settings.transform_pivot_point = 'MEDIAN_POINT'
+    pose = actor.pose.bones
+    master, body = pose[r6.MASTER], pose[r6.BODY]
+    master.rotation_quaternion = Matrix.Rotation(.72, 4, 'Z').to_quaternion()
+    body.rotation_quaternion = Matrix.Rotation(.48, 4, 'X').to_quaternion()
+    actor.matrix_world = Matrix.Translation((4, 7, .25)) @ Matrix.Rotation(1.2, 4, 'Z')
+    update()
+    for limb in r6.LIMBS:
+        r6.switch_mode(actor, limb, True)
+        top, bottom, pole = [pose[r6._name(kind, limb)] for kind in ("IKTop", "IK", "Pole")]
+        for follow in (False, True):
+            r6.switch_follow(actor, follow)
+            for reach in (.57, -1.5):
+                top.location.zero()
+                bottom.location = Vector((.08, .04, reach)) * unit
+                bottom.rotation_euler.z = .65
+                update()
+                bpy.ops.pose.select_all(action='DESELECT')
+                for control in (top, bottom):
+                    r6._selection(control).select = True
+                    assert control.custom_shape_transform is None
+                actor.data.bones.active = bottom.bone if reach > 0 else top.bone
+                addon._process_import_queue()
+                update()
+                before = [(p, actor.matrix_world @ p.matrix) for p in (top, bottom, pole, pose[limb])]
+                move = Vector((.29, -.55, .39)) * unit
+                assert bpy.ops.transform.translate(value=move, orient_type='GLOBAL') == {'FINISHED'}
+                update()
+                for p, prior in before:
+                    assert r6._close(actor.matrix_world @ p.matrix, Matrix.Translation(move) @ prior, .0006), (limb, follow, p.name)
+                for axis in "XYZ":
+                    before = [actor.matrix_world @ p.matrix for p in (top, bottom, pole, pose[limb])]
+                    pivot = Matrix.Translation((before[0].translation + before[1].translation) * .5)
+                    assert bpy.ops.transform.rotate(value=.43, orient_axis=axis, orient_type='GLOBAL') == {'FINISHED'}
+                    update()
+                    after = [actor.matrix_world @ p.matrix for p in (top, bottom, pole, pose[limb])]
+                    rotations = [pivot @ Matrix.Rotation(a, 4, axis) @ pivot.inverted() for a in (.43, -.43)]
+                    def errors(rot):
+                        return [(rot @ a.translation - b.translation).length for a,b in zip(before, after)]
+                    rotation = min(rotations, key=lambda r: sum(errors(r)[:2]))
+                    assert max(errors(rotation)) < .001, (limb, follow, reach, axis, errors(rotation))
+                    assert r6._close(rotation @ before[-1], after[-1], .001), (limb, follow, reach, axis)
+                r6.select_control(actor, bottom.name)
+                assert not bottom.lock_rotation[2] and r6._pose_visibility(pose[r6._name("Pair", limb)]).hide
+    print("R6 paired G/R, both sides, rotated body, twist, reach and both hand spaces OK", unit)
+
+
+def check_pair_keys():
+    scene.frame_set(1)
+    actor = import_rig(player_placeholder_payload(), stud_scale=1., move_to_origin=True)
+    r6.generate(actor)
+    r6.switch_mode(actor, "Left Arm", True)
+    pose = actor.pose.bones
+    top, bottom, pair = [pose[r6._name(k, "Left Arm")] for k in ("IKTop", "IK", "Pair")]
+    bottom.location.z = .55
+    bottom.rotation_euler.z = .73
+    r6._selection(top).select = True
+    update()
+    assert actor.data.bones.active == bottom.bone
+    assert r6._selection(pair).select and bottom.lock_rotation[2]
+    area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
+    region = next(r for r in area.regions if r.type == 'WINDOW')
+    with bpy.context.temp_override(area=area, region=region):
+        initial = pose["Left Arm"].matrix.copy()
+        assert bpy.ops.anim.keyframe_insert() == {'FINISHED'}
+        scene.frame_set(12)
+        bpy.ops.transform.rotate(value=.77, orient_axis='Y', orient_type='GLOBAL')
+        update()
+        final = pose["Left Arm"].matrix.copy()
+        assert not r6._close(initial, final)
+        assert bpy.ops.anim.keyframe_insert() == {'FINISHED'}
+    r6._selection(top).select = False
+    update()
+    assert r6._pose_visibility(pair).hide and not bottom.lock_rotation[2]
+    for frame, expected in ((1, initial), (12, final)):
+        scene.frame_set(frame)
+        assert r6._close(pose["Left Arm"].matrix, expected, .0005)
+        assert abs(bottom.rotation_euler.z - .73) < .0001
+    bpy.ops.object.mode_set(mode='OBJECT')
+    print("R6 pair selection, native pose keys, independent twist and playback OK")
+
+
+def check_upgrade():
+    actor = import_rig(player_placeholder_payload(), stud_scale=.28, move_to_origin=True)
+    create, wire = r6._arm_space, r6._wire_spaces
+    try:
+        r6._arm_space = lambda *args: None
+        r6._wire_spaces = lambda *args: None
+        r6.generate(actor)
+    finally:
+        r6._arm_space, r6._wire_spaces = create, wire
+    pose = actor.pose.bones
+    target = pose["RRB.IK.Arm.L"]
+    target.custom_shape_transform = pose["RRB.RotateEnd.Arm.L"]
+    r6.switch_mode(actor, "Left Arm", True)
+    target.keyframe_insert("location", frame=1)
+    target.location.y += .14
+    target.keyframe_insert("location", frame=18)
+    pose[r6.BODY].rotation_quaternion = Matrix.Rotation(.45, 4, 'Z').to_quaternion()
+    pose[r6.BODY].keyframe_insert("rotation_quaternion", frame=1)
+    def samples():
+        result = []
+        for frame in (1, 9, 18):
+            scene.frame_set(frame)
+            result.extend(actor.pose.bones[key].matrix.copy() for key in (r6.BODY, "RRB.IK.Arm.L", *r6.LIMBS))
+        return result
+    action = actor.animation_data.action
+    before = samples()
+    assert bpy.ops.rrb.upgrade_r6() == {'FINISHED'}
+    assert actor.mode == 'POSE' and actor.animation_data.action == action
+    assert actor.pose.bones["RRB.IK.Arm.L"].custom_shape_transform is None
+    assert all(r6._close(a,b) for a,b in zip(before, samples()))
+    r6.switch_follow(actor, True)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    print("R6 1.5 upgrade preserves hand and output keyframes")
+
+
+def paired_and_follow():
+    check_upgrade()
+    check_pair_keys()
+    for scale in (.28, 1.0):
+        for check in (check_pair_moves, check_arm_follow):
+            scene.frame_set(1)
+            actor = import_rig(player_placeholder_payload(), stud_scale=scale, move_to_origin=True)
+            r6.generate(actor)
+            check(actor, scale)
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+
 def solo():
     for scale in (.28, 1.0):
         rig = player_placeholder_payload()
@@ -589,6 +773,7 @@ try:
     solo()
     check_twist_export()
     cinematic()
+    paired_and_follow()
     print("RRB_R6_OK: IK/FK, controls, props and Motor6D export")
 finally:
     blender_extension.unregister()

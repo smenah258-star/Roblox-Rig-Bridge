@@ -75,6 +75,242 @@ local function anchorFrame(anchor: any): CFrame
 	return anchor.CFrame
 end
 
+-- Only existing, explicitly exported Lighting objects participate. No
+-- name lookup or replacement of the user's sky, post effects or atmosphere.
+local directLayers: any={}
+function Runtime.NewAtmosphere(data: any, layers: any?): any
+	local stacks=layers or directLayers
+	local lighting=game:GetService("Lighting")
+	local targets: any={}
+	for _,item in lighting:GetChildren() do
+		if item:IsA("Atmosphere") then
+			local id=item:GetAttribute("RRB_AtmosphereId")
+			if id then
+				if targets[id]==nil then targets[id]=item else targets[id]=false end
+			end
+		end
+	end
+	local entries={}
+	for _,track in data.atmosphere do
+		local target=if track.kind=="Lighting" then lighting else targets[track.id]
+		if not target then continue end
+		local props={}
+		for field in track.keyframes[1].values do
+			local rule=(Validation.AtmosphereFields :: any)[track.kind][field]
+			if not rule then continue end
+			local readable,value=pcall(function() return target[field] end)
+			if not readable or value==nil then continue end
+			local bucket=stacks[target] or {}
+			stacks[target]=bucket
+			local stack=bucket[field] or {base=value}
+			bucket[field]=stack
+			local slot={stack=stack,rule=rule,value=value}
+			table.insert(stack,slot)
+			props[field]=slot
+		end
+		table.insert(entries,{target=target,props=props,keys=track.keyframes})
+	end
+	local function update(time: number)
+		for _,entry in entries do
+			local item=entry.target
+			if item~=lighting and item.Parent~=lighting then continue end
+			local a,b,k=Timeline.Interval(entry.keys,time)
+			for name,slot in entry.props do
+				local x,y=a.values[name],b.values[name]
+				local value=x
+				if slot.rule=="color" then
+					value=Color3.new(x[1]+(y[1]-x[1])*k,x[2]+(y[2]-x[2])*k,x[3]+(y[3]-x[3])*k)
+				elseif slot.rule~="flag" then
+					local delta=y-x
+					if name=="ClockTime" and math.abs(delta)>12 then delta=(delta+12)%24-12 end
+					value=x+delta*k
+					if name=="ClockTime" then value%=24 end
+				end
+				slot.value=value
+				if slot.stack[#slot.stack]==slot and item[name]~=value then item[name]=value end
+			end
+		end
+	end
+	local function restore()
+		for _,entry in entries do
+			local item=entry.target
+			for name,slot in entry.props do
+				local stack=slot.stack
+				local top=stack[#stack]==slot
+				table.remove(stack,table.find(stack,slot))
+				if top and (item==lighting or item.Parent==lighting) then
+					local value=if #stack>0 then stack[#stack].value else stack.base
+					pcall(function() item[name]=value end)
+				end
+				if #stack==0 then stacks[item][name]=nil end
+			end
+			if stacks[item] and next(stacks[item])==nil then stacks[item]=nil end
+		end
+		table.clear(entries)
+	end
+	return {Update=update,Restore=restore}
+end
+
+-- Light tracks are baked in scene space, like the camera. The caller owns
+-- the temporary folder. Never parent effects to live characters or Lighting.
+-- Binding is done once. The render loop only samples native controls and
+-- advances a per-emitter cursor across skipped frames.
+function Runtime.NewEffects(data: any, folder: Instance?, bindings: any?): any
+	local byId, active, follows = {}, {}, {}
+	local player
+	if bindings then
+		for _,actor in data.actors do
+			if actor.role=="PLAYER_PLACEHOLDER" then player=(bindings.Actors or {})[actor.id] end
+		end
+	end
+	local function index(object: any)
+		if object:IsA("ParticleEmitter") or object:IsA("Beam") or object:IsA("Trail") then
+			local id=object:GetAttribute("RRB_VFXId")
+			if id then byId[id]=object end
+		elseif player and object:IsA("BasePart") then
+			local name=object:GetAttribute("RRB_VFXPart")
+			local limb=name and player:FindFirstChild(name,true)
+			if limb and limb:IsA("BasePart") then
+				table.insert(follows,{part=object,limb=limb,offset=object:GetAttribute("RRB_VFXOffset")})
+			end
+		end
+	end
+	if folder then
+		for _,item in folder:GetDescendants() do index(item) end
+	else
+		for _,group in {bindings.Actors or {},bindings.Props or {},bindings.Environment or {},bindings.Media or {}} do
+			for _,root in group do
+				index(root)
+				for _,item in root:GetDescendants() do index(item) end
+			end
+		end
+	end
+	for _,track in data.effects do
+		local object=byId[track.id]
+		if not object or object.ClassName~=track.kind then
+			warn(bridgeText("Не найден эффект катсцены · ","Missing cutscene effect · ")..track.name)
+			continue
+		end
+		local saved:any={Enabled=object.Enabled}
+		if track.kind=="ParticleEmitter" then saved.Rate=object.Rate
+		elseif track.kind=="Beam" then saved.Width0,saved.Width1=object.Width0,object.Width1
+		else saved.Lifetime=object.Lifetime end
+		local clock=if track.kind=="ParticleEmitter" then "TimeScale" elseif track.kind=="Beam" then "TextureSpeed" else nil
+		table.insert(active,{object=object,track=track,saved=saved,cursor=1,
+			clock=clock,initialSpeed=if clock then (object :: any)[clock] else nil})
+	end
+	local previous: number?=nil
+	local function update(time: number, seeking: boolean?)
+		for _,entry in follows do entry.part.CFrame=entry.limb.CFrame*entry.offset end
+		if time==previous then return end
+		local frame=data.frame_start+math.floor(time*data.fps+1e-6)
+		local rewind=not seeking and previous~=nil and time<previous
+		local jump=(seeking and (not previous or math.floor(previous*data.fps+1e-6)~=frame-data.frame_start))
+			or (previous==nil and time>0.1)
+		for _,entry in active do
+			local object,track=entry.object,entry.track
+			if not object.Parent then continue end
+			if rewind or jump then
+				entry.cursor=1
+				if folder and track.kind~="Beam" then object:Clear() end
+			end
+			if not previous or #track.keyframes>1 then
+				local a,b,k=Timeline.Interval(track.keyframes,time)
+				if track.kind=="ParticleEmitter" then
+					object.Rate=a.rate+(b.rate-a.rate)*k
+				elseif track.kind=="Beam" then
+					object.Width0=a.width0+(b.width0-a.width0)*k
+					object.Width1=a.width1+(b.width1-a.width1)*k
+				else
+					object.Lifetime=a.lifetime+(b.lifetime-a.lifetime)*k
+				end
+				object.Enabled=a.enabled
+			end
+			local bursts=track.bursts
+			if bursts then
+				while entry.cursor<=#bursts and bursts[entry.cursor].frame<=frame do
+					local burst=bursts[entry.cursor]
+					if not jump or burst.frame==frame then object:Emit(burst.count) end
+					entry.cursor+=1
+				end
+			end
+		end
+		previous=time
+	end
+	local function previewSpeed(speed: number)
+		if not folder then return end
+		for _,entry in active do
+			if entry.initialSpeed and entry.object.Parent then
+				local value=entry.initialSpeed*speed
+				entry.object[entry.clock]=if entry.clock=="TimeScale" then math.min(1,value) else value
+			end
+		end
+	end
+	local function restore()
+		for _,entry in active do
+			if entry.object.Parent then
+				for property,value in entry.saved do entry.object[property]=value end
+			end
+		end
+	end
+	return {Update=update,Restore=restore,PreviewSpeed=previewSpeed}
+end
+
+function Runtime.NewLights(data: any, folder: Instance, anchor: any): any
+	local byId, lamps = {}, {}
+	for _, track in data.lights do byId[track.id] = true end
+	-- Keep unrelated lights in cloned props, remove only exported ones.
+	for _, child in folder:GetDescendants() do
+		if child:IsA("Light") and byId[child:GetAttribute("RRB_LightId")] then child:Destroy() end
+	end
+	for _, track in data.lights do
+		local carrier=Instance.new("Part")
+		carrier.Name="RRB_Light"
+		carrier.Anchored,carrier.CanCollide,carrier.CanQuery,carrier.CanTouch=true,false,false,false
+		carrier.Transparency,carrier.CastShadow=1,false
+		carrier.Size=Vector3.new(.05,.05,.05)
+		carrier.Parent=folder
+		local source=Instance.new(track.kind) :: any
+		source.Name=track.name
+		source.Enabled=false
+		if track.kind~="PointLight" then source.Face=Enum.NormalId.Front end
+		if track.kind=="SpotLight" or track.on_attachment then
+			local socket=Instance.new("Attachment")
+			socket.Parent=carrier
+			source.Parent=socket
+		else
+			source.Parent=carrier
+		end
+		table.insert(lamps,{track=track,source=source,carrier=carrier})
+	end
+	local fixed=typeof(anchor)=="CFrame"
+	local function mix(a: number,b: number,k: number): number return a+(b-a)*k end
+	local function update(time: number)
+		local base=anchorFrame(anchor)
+		for _,lamp in lamps do
+			local keys=lamp.track.keyframes
+			if fixed and lamp.applied and #keys==1 then continue end
+			local a,b,k=Timeline.Interval(keys,time)
+			local pose=base*cframe(a):Lerp(cframe(b),k)
+			local source=lamp.source
+			local x,y=a.color,b.color
+			source.Color=Color3.new(mix(x[1],y[1],k),mix(x[2],y[2],k),mix(x[3],y[3],k))
+			source.Brightness=mix(a.brightness,b.brightness,k)
+			source.Range=mix(a.range,b.range,k)
+			if lamp.track.kind~="PointLight" then source.Angle=mix(a.angle,b.angle,k) end
+			if lamp.track.kind=="SurfaceLight" and not lamp.track.on_attachment then
+				lamp.carrier.Size=Vector3.new(mix(a.width,b.width,k),mix(a.height,b.height,k),.05)
+				pose=pose*CFrame.new(0,0,.025) -- keep the emitting face at the key
+			end
+			lamp.carrier.CFrame=pose
+			source.Shadows=a.shadows
+			source.Enabled=a.enabled
+			lamp.applied=true
+		end
+	end
+	return {Update=update,Ids=byId}
+end
+
 local function rootPart(target: Instance, actor: any): BasePart?
 	if target:IsA("BasePart") then return target end
 	if not target:IsA("Model") then return nil end
@@ -290,11 +526,23 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 		mode = camera.FieldOfViewMode, cframe = camera.CFrame, focus = camera.Focus,
 	} else nil
 	local sounds = if data.sounds and options.Sounds~=false and RunService:IsClient() then Timeline.Sounds(data) else nil
+	local lightFolder: Folder? = nil
+	local hiddenLights: {[Instance]: boolean} = {}
+	local effects: any = nil
+	local lights: any = nil
+	local atmosphere: any = nil
 	local handle: any = { connection = nil, stopped = false }
 	function handle.Stop()
 		if handle.stopped then return end
 		handle.stopped = true
 		if handle.connection then handle.connection:Disconnect() end
+		if atmosphere then atmosphere.Restore() end
+		if lightFolder then lightFolder:Destroy() end
+		if effects then effects.Restore() end
+		for light in hiddenLights do
+			if light.Parent and light:IsA("Light") then light.Enabled=true end
+		end
+		table.clear(hiddenLights)
 		if sounds then sounds.Clear() end
 		for _, track in tracks do track:Stop(0) end
 		for target,base in scaledProps do offsets[target](base,unit) end
@@ -312,6 +560,31 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 			track.TimePosition = 0
 			track:AdjustSpeed(speed)
 		end
+		if data.atmosphere and options.Lights~=false and RunService:IsClient() then
+			atmosphere=Runtime.NewAtmosphere(data)
+		end
+		if data.lights and options.Lights~=false and RunService:IsClient() then
+			local folder=Instance.new("Folder")
+			lightFolder=folder
+			folder.Name="RRB_CinematicLights"
+			lights=Runtime.NewLights(data,folder,anchor)
+			-- The direct adapter uses the caller's objects, not disposable
+			-- clones. Only mask original lamps with a replacement track.
+			for _,group in {bindings.Actors or {},bindings.Props or {},bindings.Environment or {}} do
+				for _,root in group do
+					for _,item in root:GetDescendants() do
+						if item:IsA("Light") and item.Enabled and lights.Ids[item:GetAttribute("RRB_LightId")] then
+							hiddenLights[item]=true
+							item.Enabled=false
+						end
+					end
+				end
+			end
+			folder.Parent=workspace
+		end
+		if data.effects and options.Effects~=false and RunService:IsClient() then
+			effects=Runtime.NewEffects(data,nil,bindings)
+		end
 		if options.OnStart then options.OnStart(data, bindings) end
 	end)
 	if not started then handle.Stop(); error(tostring(startError), 0) end
@@ -319,6 +592,9 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 	local duration = Timeline.Duration(data)
 	local function apply(time: number)
 		Runtime.Apply(data, Runtime.Sample(data, time), anchor, bindings, offsets)
+		if lights then lights.Update(time) end
+		if effects then effects.Update(time) end
+		if atmosphere then atmosphere.Update(time) end
 		if sounds then sounds.Update(time,speed,true,camera~=nil) end
 	end
 	local ok, message = pcall(apply, 0)

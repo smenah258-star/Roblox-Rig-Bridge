@@ -38,6 +38,16 @@ hit, step = audio.rows(scene, origin)
 assert step["_strip"].type == "SOUND"
 assert hit["end_frame"] == 33 and hit["channel"] == 'CAMERA'
 assert audio.collect(scene, {"rrb_scene_id": "other"}) == []
+lane = next(area for area in bpy.context.screen.areas if area.type == "DOPESHEET_EDITOR").spaces.active
+lane.mode = "DOPESHEET"
+lane.show_markers = False
+unrelated = scene.timeline_markers.new("Keep", frame=10)
+unrelated.select = True
+assert op(command="JUMP", key=step["_key"]) == {"FINISHED"}
+assert scene.sequence_editor.active_strip == step["_strip"] and step["_strip"].select
+assert op(command="JUMP", key=hit["_key"]) == {"FINISHED"}
+assert scene.frame_current == 17 and lane.show_markers and hit["_marker"].select and not unrelated.select
+scene.timeline_markers.remove(unrelated)
 hit["_marker"].frame += 2
 strip = step["_strip"]
 editor = scene.sequence_editor

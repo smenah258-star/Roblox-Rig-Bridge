@@ -15,7 +15,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 from cinematic_samples import valid_scene, visual_node
 from sample_payloads import valid_rig, skinned_rig
 import blender_extension
-from blender_extension import addon, cinematic_ui, cinematic_scene
+from blender_extension import addon, cinematic_ui, cinematic_scene, cinematic_lights
 from blender_extension.cinematic_scene import cached_scene, scene_origin
 from blender_extension.rig_import import import_rig, decode_metadata
 from blender_extension.studio_obj_import import replace_proxies_from_studio_obj
@@ -115,11 +115,23 @@ try:
     controls.attachment_prop = prop_control
     saved_name = prop_control.name
     prop_control.name = "Head"
+    atmosphere = bpy.data.objects.new("Air", None)
+    atmosphere["rrb_scene_role"] = "ATMOSPHERE"
+    atmosphere["rrb_light_kind"] = "Atmosphere"
+    names = {"Density", "Offset", "Color", "Decay", "Haze", "Glare"}
+    for field in names:
+        atmosphere[cinematic_lights.PREFIX + field] = 0.5
     for code in ("EN", "RU", "EN"):
         settings.language = code
+        fields = Layout(True)
+        context = SimpleNamespace(scene=bpy.context.scene, active_object=atmosphere)
+        cinematic_lights.draw(fields, context, scene_origin())
+        assert names.issubset(fields.texts), fields.texts
         captions = check_layout(cinematic_ui.RRB_PT_Cinematic, "rrb.export_cinematic")
-        expected = ("Advanced", "Camera", "Scale") if code == "EN" else ("Дополнительно", "Камера", "Масштаб")
+        expected = ("Advanced", "Camera", "Rigs and bones · 2") if code == "EN" else ("Дополнительно", "Камера", "Риги и кости · 2")
         assert all(label in captions for label in (*expected, "Head")), captions
+        assert captions.index("Head") < captions.index("Timeline sounds" if code == "EN" else "Звуки таймлайна")
+        assert not set(captions).intersection({"Scale", "Масштаб", "Exact coordinates", "Точные координаты"})
         assert settings.workflow == "CINEMATIC" and view.language == host_language
         for owner, field, key, label in (
                 (controls, "camera_view", "FOLLOW", "Follow" if code == "EN" else "За персонажем"),
@@ -129,6 +141,7 @@ try:
         assert settings.bl_rna.properties["camera_mode"].translation_context == "RobloxRigBridge"
         tooltip = addon.RRB_OT_StartServer.description(bpy.context, None)
         assert tooltip.startswith("Start a local" if code == "EN" else "Запустить")
+    bpy.data.objects.remove(atmosphere)
     prop_control.name = saved_name
     controls.attachment_prop = None
     # One validation per unique rig, not per enum, frame or redraw.
@@ -138,6 +151,34 @@ try:
     check_layout(cinematic_ui.RRB_PT_Cinematic, "rrb.export_cinematic")
     cold = cinematic_scene._panel_metadata.cache_info()
     assert cold.misses > 0
+    # Navigating a static view must reuse one index including the RNA dropdowns.
+    display = cinematic_scene._display_cache
+    assert display and all(isinstance(name, str) and isinstance(key, int)
+                           for name, key, role in display.names)
+    for _ in range(3):
+        check_layout(cinematic_ui.RRB_PT_Cinematic, "rrb.export_cinematic")
+        assert cinematic_scene._display_cache is display
+    assert cinematic_ui.cinematic_vfx_preview._preview_sources(bpy.context.scene) == (None, None)
+    assert cinematic_scene._display_cache is display
+    # A rename, a duplicate, re-tagging and deletion must all be visible immediately.
+    clone = prop_control.copy()
+    bpy.context.scene.collection.objects.link(clone)
+    with cinematic_scene.panel_snapshot():
+        assert len(cinematic_scene.role_objects(origin, "PROP")) == 2
+    clone.name = "Temporary duplicate"
+    assert clone.name in check_layout(cinematic_ui.RRB_PT_Cinematic, "rrb.export_cinematic")
+    clone["rrb_scene_id"] = "other"
+    assert clone.name not in check_layout(cinematic_ui.RRB_PT_Cinematic, "rrb.export_cinematic")
+    clone["rrb_scene_id"] = origin["rrb_scene_id"]
+    clone["rrb_geometry_source"] = "bounds"
+    clone.update_tag()
+    bpy.context.view_layer.update()
+    assert cinematic_scene.panel_counts(bpy.context.scene).bounds[origin["rrb_scene_id"]] == (
+        display.bounds.get(origin["rrb_scene_id"], 0) + 1)
+    bpy.data.objects.remove(clone, do_unlink=True)
+    with cinematic_scene.panel_snapshot():
+        assert cinematic_scene.role_objects(origin, "PROP") == [prop_control]
+        assert cinematic_scene.panel_counts(bpy.context.scene).bounds == display.bounds
     for frame in (1, 12, 2):
         bpy.context.scene.frame_set(frame)
         check_layout(cinematic_ui.RRB_PT_Cinematic, "rrb.export_cinematic")

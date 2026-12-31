@@ -15,15 +15,16 @@ from .cinematic_protocol import IDENTITY_CFRAME, local_cframe
 from .cinematic_scene import (
     import_cinematic_scene, export_cinematic_animation, scene_origin, role_objects,
     add_camera, adopt_camera, missing_camera_ids, forget_missing_cameras,
-    rebase_scene, validate_blender_scene, _tag, _set_parent,
+    rebase_scene, studio_frame, validate_blender_scene, _tag, _set_parent,
     cached_scene, scene_collection, cinematic_origins, activate_scene, object_scene_id,
     actor_entries, actor_entry, set_actor_source, remember_actor_role,
-    panel_snapshot, clear_panel_cache, player_stand_in,
+    panel_snapshot, panel_counts, clear_panel_cache, invalidate_display, player_stand_in,
     expected_members, remember_member, remember_member_names, member_records, forget_missing_member,
 )
 from .matrix_codec import roblox_to_blender_matrix
 from .rig_import import decode_metadata, encode_metadata, import_rig
 from .cinematic_obj import replace_scene_geometry
+from .studio_obj_import import draw_obj_options, organized_path
 from .cinematic_archive import open_geometry, pack_geometry
 from .player_placeholder import player_placeholder_payload
 from . import cinematic_retarget as retarget
@@ -31,7 +32,8 @@ from . import cinematic_camera
 from . import cinematic_props
 from . import control_rig
 from . import cinematic_navigation
-from . import cinematic_lifecycle, cinematic_events, cinematic_sounds
+from . import cinematic_lifecycle, cinematic_events, cinematic_sounds, cinematic_lights, cinematic_audio_preview, cinematic_vfx
+from . import cinematic_vfx_groups as vfx_groups, cinematic_vfx_preview
 from . import registration
 from .ui_language import tr, message as ui_message, sync_language, localized_enum, register_class
 
@@ -53,7 +55,9 @@ def _scene_items(_settings, context):
     used = {0}
     items = [("NONE", tr("Нет сцены"), tr("Импортируйте сцену из Studio"), 0)]
     scene = getattr(context, "scene", None)
-    for origin in cinematic_origins(scene) if scene is not None else ():
+    with panel_snapshot():
+        origins = cinematic_origins(scene) if scene is not None else ()
+    for origin in origins:
         identifier = origin["rrb_scene_id"]
         number = (zlib.crc32(identifier.encode()) & 0x7fffffff) or 1
         while number in used:
@@ -95,6 +99,8 @@ def _save_ui(origin, context):
 def _load_ui(origin, context):
     global _switching
     settings = context.scene.rrb_cinematic_settings
+    settings.object_filter = ""
+    settings.object_page = 1
     saved = json.loads(origin.get("rrb_ui_settings", "{}"))
     _switching = True
     try:
@@ -657,6 +663,32 @@ def _selection_changed():
     # Run after Blender commits a click, before the next G/R/S. The existing
     # bridge timer also handles timeline scrubs and selection after undo.
     follow_prop_control(bpy.context)
+    context = bpy.context
+    scene = getattr(context, "scene", None)
+    if (not scene or _switching or scene.rrb_settings.workflow != "CINEMATIC"
+            or context.mode != "OBJECT" or (context.screen and context.screen.is_animation_playing)):
+        return
+    obj = context.view_layer.objects.active
+    if (not obj or not obj.get("rrb_scene_id") or obj.get("rrb_scene_id") != scene.get("rrb_active_cinematic")
+            or not obj.select_get() or len(getattr(context, "selected_objects", ())) != 1):
+        return
+    # Follow a deliberate selection only. Never change the render camera or
+    # override a later manual choice in the panel on a timer.
+    settings = scene.rrb_cinematic_settings
+    if obj.type == "CAMERA" and obj.get("rrb_scene_role") == "CAMERA" and obj != settings.camera:
+        settings.camera = obj
+        settings.camera_error = ""
+    elif obj.type == "ARMATURE" and cinematic_props.prop_object(obj):
+        settings.attachment_prop = obj
+
+
+@persistent
+def _sync_ik_selection(scene, graph):
+    # Pose selection can change without a message on ArmatureBones.active.
+    # Process it before the next transform, including a rapid Shift-click + R.
+    if (graph.mode == 'VIEWPORT' and graph.id_type_updated('ARMATURE')
+            and scene == getattr(bpy.context, "scene", None) and getattr(bpy.context, "mode", None) == 'POSE'):
+        control_rig.sync_active_pairs()
 
 
 def _look_part_items(settings, context):
@@ -729,6 +761,9 @@ def _camera_fov_set(settings, value):
 
 class RRB_CinematicSettings(bpy.types.PropertyGroup):
     cinematic: localized_enum(name=tr('Катсцена'), items=_scene_items, get=_scene_get, set=_scene_set)
+    object_filter: StringProperty(name=tr("Поиск по сцене"), options={"SKIP_SAVE", "TEXTEDIT_UPDATE"},
+                                  update=lambda self, context: setattr(self, "object_page", 1))
+    object_page: IntProperty(default=1, min=1, options={"SKIP_SAVE"})
     actor_edit_id: StringProperty(options={"SKIP_SAVE"})
     actor_source: PointerProperty(name=tr("Скелет Blender"), type=bpy.types.Object, poll=_rig_poll,
         update=_fill_actor_mapping, options={"SKIP_SAVE"})
@@ -747,7 +782,7 @@ class RRB_CinematicSettings(bpy.types.PropertyGroup):
     camera_view: localized_enum(name=tr('Вид'), items=cinematic_camera.STYLES,
         get=_camera_view_get, set=_camera_view_set, options=set(),
         description=tr('Смена вида сразу записывает ключ на текущем кадре. Свободный пролёт начинается из текущего положения привязанной камеры'))
-    camera_fov: FloatProperty(name=tr('Угол обзора (°)'), min=1.0, max=120.0,
+    camera_fov: FloatProperty(name="FieldOfView", min=1.0, max=120.0,
         get=_camera_fov_get, set=_camera_fov_set, options=set(),
         description=tr('Вертикальный угол в градусах → «Ключ угла обзора». Исходные ключи объектива сохраняются'))
     camera_error: StringProperty(options={"SKIP_SAVE"})
@@ -1007,7 +1042,8 @@ class RRB_OT_PropAttachment(bpy.types.Operator):
                 origin = scene_origin()
                 target = cinematic_props.attachment_target(origin, prop)
                 has_binding = any(cinematic_props._owned_constraint(c) for c in prop.constraints)
-                cinematic_props.attach(origin, prop, target, prop.rrb_prop_bone,
+                bone = prop.rrb_prop_bone or cinematic_props.default_bone(target)
+                cinematic_props.attach(origin, prop, target, bone,
                                        whole_scene=prop.rrb_prop_whole_scene and not has_binding)
                 _edit_prop_in_viewport(context, prop)
                 self.report({"INFO"}, tr("Предмет прикреплён без изменения его текущего положения"))
@@ -1183,6 +1219,49 @@ _EVENT_CHANNELS = (("S", "Сервер", "Одно игровое действи
                    ("C", "Камера", "Локально для зрителей камеры"))
 
 
+def _focus_sound(context, item):
+    """Reveal the cue in its native editor without changing the workspace."""
+    scene = context.scene
+    scene.frame_set(item["frame"])
+    if "_strip" in item:
+        editor = scene.sequence_editor
+        for strip in cinematic_sounds._strips(editor):
+            strip.select = strip == item["_strip"]
+        editor.active_strip = item["_strip"]
+        return
+    cinematic_events.focus_marker(context, item["_marker"])
+
+
+def _sound_marker_menu(self, context):
+    scene = context.scene
+    if (scene.rrb_settings.workflow != "CINEMATIC" or not scene.get("rrb_active_cinematic")
+            or context.space_data.mode not in {"TIMELINE", "DOPESHEET"}):
+        return
+    obj = context.active_object
+    if (obj and obj.select_get() and obj.get("rrb_scene_role") == "VFX"
+            and obj.get("rrb_scene_id") == scene.get("rrb_active_cinematic")
+            and len(vfx_groups.members(scene, obj)) > 1):
+        vfx_groups.button(self.layout, obj, "FIRE", tr("Запустить · {}", obj["rrb_vfx_group_name"]), "PLAY")
+    if (obj and obj.select_get() and obj.get("rrb_vfx_kind") == "ParticleEmitter"
+            and obj.get("rrb_scene_id") == scene.get("rrb_active_cinematic")):
+        self.layout.separator()
+        self.layout.operator("rrb.cinematic_vfx", text=tr("Выброс ×{} · {}", obj["rrb_vfx_count"], obj.name),
+                             translate=False, icon="PARTICLES").command = "BURST"
+    try:
+        entries = cinematic_sounds.rows(scene, scene_origin(scene))
+    except ValueError:
+        return
+    self.layout.separator()
+    layout = self.layout.column()
+    layout.operator_context = "INVOKE_DEFAULT"
+    layout.operator("rrb.timeline_sound", text=tr("Добавить звук Roblox"), translate=False, icon="SOUND").command = "ADD"
+    selected = [row for row in entries if "_marker" in row and row["_marker"].select]
+    if len(selected) == 1:
+        op = layout.operator("rrb.timeline_sound", text=tr("Изменить звук · {}", selected[0]["name"]),
+                             translate=False, icon="GREASEPENCIL")
+        op.command, op.key = "EDIT", selected[0]["_key"]
+
+
 class RRB_OT_TimelineSound(bpy.types.Operator):
     bl_idname = "rrb.timeline_sound"
     bl_label = "Звук на таймлайне"
@@ -1200,6 +1279,16 @@ class RRB_OT_TimelineSound(bpy.types.Operator):
     length: IntProperty(min=0, options={"SKIP_SAVE"})
     channel: localized_enum(items=(("VISUAL", *_EVENT_CHANNELS[1][1:]), ("CAMERA", *_EVENT_CHANNELS[2][1:])),
                             default="VISUAL", options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.command == "ADD":
+            return tr("Добавить звук")
+        if properties.command == "JUMP":
+            if properties.key.startswith("s:"):
+                return tr("Выделить клип в видеоредакторе и перейти к началу")
+            return tr("Выделить маркер в Dope Sheet и перейти к кадру звука")
+        return tr(cls._rrb_description)
 
     def _row(self, scene, origin):
         rows = [row for row in cinematic_sounds.rows(scene, origin) if row["_key"] == self.key]
@@ -1237,10 +1326,10 @@ class RRB_OT_TimelineSound(bpy.types.Operator):
         layout = self.layout
         def field(prop, label):
             layout.prop(self, prop, text=tr(label), translate=False)
-        field("title", "Название")
-        field("asset", "ID звука Roblox")
+        layout.prop(self, "title", text="Name", translate=False)
+        layout.prop(self, "asset", text="SoundId", translate=False)
         field("channel", "Канал")
-        field("volume", "Громкость")
+        layout.prop(self, "volume", text="Volume", translate=False)
         if self.key.startswith("s:"):
             layout.label(text=tr("Время и обрезка — в видеоредакторе Blender."), translate=False)
         else:
@@ -1248,7 +1337,7 @@ class RRB_OT_TimelineSound(bpy.types.Operator):
             if self.command == "ADD":
                 field("local_file", "Файл для Blender (необязательно)")
             if not self.local_file:
-                field("offset", "Начать с (сек.)")
+                layout.prop(self, "offset", text="TimePosition (s)", translate=False)
                 field("length", "Длина в кадрах (0 до конца)")
         layout.label(text=tr("В Studio передаётся ID. Файл остаётся на компьютере."), translate=False)
 
@@ -1260,7 +1349,9 @@ class RRB_OT_TimelineSound(bpy.types.Operator):
             if self.command == "DELETE":
                 cinematic_sounds.remove(scene, origin, row)
             elif self.command == "JUMP":
-                scene.frame_set(row["frame"])
+                _focus_sound(context, row)
+                if "_marker" in row and scene.tool_settings.lock_markers:
+                    self.report({"INFO"}, tr("Маркеры заблокированы в Blender."))
             elif self.command == "EXAMPLE":
                 from .builtin_assets import content_file
                 path = content_file("sounds/action_jump.mp3")
@@ -1274,8 +1365,14 @@ class RRB_OT_TimelineSound(bpy.types.Operator):
                     strip = scene.sequence_editor and scene.sequence_editor.active_strip
                     if not strip or self.key != "s:" + strip.name:
                         raise ValueError(tr("Выберите свободный звуковой клип в видеоредакторе."))
-                cinematic_sounds.add(scene, origin, self.title, self.asset, self.frame, self.volume,
-                                     self.channel, self.offset, self.length, self.local_file, strip, row)
+                created = cinematic_sounds.add(scene, origin, self.title, self.asset, self.frame, self.volume,
+                                               self.channel, self.offset, self.length, self.local_file, strip, row)
+                if self.command in {"ADD", "LINK"}:
+                    scene.rrb_sounds_open = True
+                    for index, cue in enumerate(cinematic_sounds.rows(scene, origin)):
+                        if cue.get("_marker", cue.get("_strip")) == (created or strip):
+                            scene.rrb_sound_page = 1 + index // 8
+                            break
         except (KeyError, ValueError, RuntimeError, OSError) as exc:
             self.report({'ERROR'}, ui_message(exc))
             return {'CANCELLED'}
@@ -1284,8 +1381,10 @@ class RRB_OT_TimelineSound(bpy.types.Operator):
 
 def _draw_sounds(layout, scene, origin):
     box = layout.box()
-    box.prop(scene, "rrb_sounds_open", text=tr("Звуки таймлайна"), translate=False, emboss=False,
-             icon="TRIA_DOWN" if scene.rrb_sounds_open else "TRIA_RIGHT")
+    line = box.row(align=True)
+    line.prop(scene, "rrb_sounds_open", text=tr("Звуки таймлайна"), translate=False, emboss=False,
+              icon="TRIA_DOWN" if scene.rrb_sounds_open else "TRIA_RIGHT")
+    line.operator("rrb.timeline_sound", text="", translate=False, icon="ADD").command = "ADD"
     if not scene.rrb_sounds_open:
         return
     try:
@@ -1293,9 +1392,6 @@ def _draw_sounds(layout, scene, origin):
     except ValueError as exc:
         box.label(text=str(exc), translate=False, icon="ERROR")
         return
-    line = box.row(align=True)
-    line.operator("rrb.timeline_sound", text=tr("Добавить звук"), translate=False, icon="ADD").command = "ADD"
-    line.operator("rrb.timeline_sound", text=tr("Пример · Прыжок"), translate=False).command = "EXAMPLE"
     active = scene.sequence_editor and scene.sequence_editor.active_strip
     if active and active.type == "SOUND" and not active.get("rrb_audio_scene"):
         box.operator("rrb.timeline_sound", text=tr("Привязать выбранный аудиоклип"), translate=False).command = "LINK"
@@ -1307,13 +1403,23 @@ def _draw_sounds(layout, scene, origin):
         row.alert = not item.get("_mute") and not scene.frame_start <= item["frame"] < item["end_frame"]
         scope = tr("Камера") if item["channel"] == "CAMERA" else tr("Зрители")
         icon = "HIDE_ON" if item.get("_mute") else "SOUND" if "_strip" in item else "MARKER"
+        if item.get("_marker") and item["_marker"].select:
+            icon = "MARKER_HLT"
         for action, label, symbol in (("JUMP", str(item["frame"]), icon),
                                       ("EDIT", item["name"] + " · " + scope, "GREASEPENCIL"),
                                       ("DELETE", "", "X")):
             op = row.operator("rrb.timeline_sound", text=label, icon=symbol, translate=False)
             op.command, op.key = action, item["_key"]
-    if entries:
-        box.label(text=tr("Клипы — в видеоредакторе. Маркеры — на таймлайне."), translate=False)
+        if scene.rrb_sound_options:
+            cinematic_audio_preview.button(row, item)
+    if any("_marker" in item for item in entries):
+        box.label(text=tr("Кадр → маркер в Dope Sheet → G"), translate=False, icon="MARKER")
+    box.label(text=tr("Для звука в Blender нужен файл."), translate=False, icon="INFO")
+    box.prop(scene, "rrb_sound_options", text=tr("Прослушивание"), translate=False, emboss=False,
+             icon="TRIA_DOWN" if scene.rrb_sound_options else "TRIA_RIGHT")
+    if scene.rrb_sound_options:
+        cinematic_audio_preview.draw(box, entries)
+        box.operator("rrb.timeline_sound", text=tr("Пример · Прыжок"), translate=False).command = "EXAMPLE"
 
 
 class RRB_OT_TimelineEvent(bpy.types.Operator):
@@ -1352,7 +1458,11 @@ class RRB_OT_TimelineEvent(bpy.types.Operator):
         self.layout.prop(self, "event_name", text=tr("Название"), translate=False)
         self.layout.prop(self, "frame", text=tr("Кадр"), translate=False)
         self.layout.prop(self, "channel", text=tr("Канал"), translate=False)
-        self.layout.label(text=tr("Одинаковое имя вызывает один обработчик в разные моменты."), translate=False)
+        if self.channel in {"V", "C"}:
+            self.layout.label(text=tr("В Studio откройте «События таймлайна»."), translate=False)
+            self.layout.label(text=tr("Выберите BindableEvent и нажмите «Связать»."), translate=False)
+        else:
+            self.layout.label(text=tr("Для этого события нужен серверный обработчик."), translate=False)
 
     def _find(self, scene, origin):
         matches = [row for row in cinematic_events.rows(scene, origin) if row[0].name == self.marker]
@@ -1449,6 +1559,67 @@ class RRB_OT_RenameCinematic(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class RRB_OT_AddSceneMedia(bpy.types.Operator):
+    bl_idname = "rrb.add_scene_media"
+    bl_label = "Добавить свет, звуки и VFX"
+    bl_options = {"UNDO"}
+
+    def execute(self, context):
+        global _pending
+        from .cinematic_scene import add_scene_media
+        if not _pending:
+            return {"CANCELLED"}
+        try:
+            counts = add_scene_media(scene_origin(), _pending, include_vfx_count=True)
+        except Exception as exc:
+            self.report({"ERROR"}, ui_message(exc))
+            return {"CANCELLED"}
+        self.report({"INFO"}, tr("Лампы {} · Мир {} · Звуки {} · VFX {}", *counts))
+        _pending = None
+        return {"FINISHED"}
+
+
+class RRB_OT_UpdateCinematic(bpy.types.Operator):
+    bl_idname = "rrb.update_cinematic"
+    bl_label = "Дополнить сцену из Studio"
+    bl_options = {"UNDO"}
+    refresh: BoolProperty(default=False, options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.refresh:
+            return tr("Добавить недостающее и обновить декорации, детали предметов и свободный свет. Риги и ключи сохранятся.")
+        return tr("Добавить недостающие объекты из Studio. Существующие объекты останутся на месте.")
+
+    def execute(self, context):
+        global _pending
+        from .cinematic_update import update_scene
+        if not _pending:
+            return {"CANCELLED"}
+        previous = context.object
+        mode = previous.mode if previous else "OBJECT"
+        try:
+            if context.screen and context.screen.is_animation_playing:
+                raise ValueError(tr("Остановите воспроизведение перед обновлением."))
+            if mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            packet = {k: v for k, v in _pending.items() if k != "_rrb_update_only"}
+            changes = update_scene(scene_origin(), packet, refresh=self.refresh, log=_log)
+        except Exception as exc:
+            self.report({"ERROR"}, ui_message(exc))
+            return {"CANCELLED"}
+        finally:
+            if mode != "OBJECT" and context.object == previous and previous.mode == "OBJECT":
+                bpy.ops.object.mode_set(mode=mode)
+        _pending = None
+        text = tr("Добавлено {} · Обновлено {} · Защищено {}", changes["added"], changes["updated"], changes["kept"])
+        if changes["ambiguous"]:
+            self.report({"WARNING"}, text + " · " + tr("Пропущено неоднозначных деталей: {}", changes["ambiguous"]))
+        else:
+            self.report({"INFO"}, text)
+        return {"FINISHED"}
+
+
 class RRB_OT_ImportCinematic(bpy.types.Operator):
     bl_idname = "rrb.import_cinematic"
     bl_label = "Импортировать сцену из Studio"
@@ -1457,7 +1628,9 @@ class RRB_OT_ImportCinematic(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _pending is not None or bool(context.scene.get("rrb_last_cinematic_source"))
+        if _pending is not None:
+            return not _pending.get("_rrb_update_only")
+        return bool(context.scene.get("rrb_last_cinematic_source"))
 
     def execute(self, context):
         global _pending
@@ -1470,7 +1643,9 @@ class RRB_OT_ImportCinematic(bpy.types.Operator):
                 _save_ui(scene_origin(), context)
             except ValueError:
                 pass
-            if not any((payload["actors"], payload["animated_props"], payload["cameras"], payload["environment"]["nodes"])):
+            if not any((payload["actors"], payload["animated_props"], payload["cameras"], payload["environment"]["nodes"],
+                        payload.get("lights"), payload.get("atmosphere"), payload.get("sounds"), payload.get("effects"),
+                        payload.get("terrain_obj"))):
                 raise ValueError(tr("Studio прислала пустую сцену. Добавьте риг, предмет, камеру или окружение."))
             origin = import_cinematic_scene(payload, stud_scale=context.scene.rrb_settings.stud_scale, log=_log)
             _load_ui(origin, context)
@@ -1482,15 +1657,21 @@ class RRB_OT_ImportCinematic(bpy.types.Operator):
         _pending = None
         meshes = sum(obj.type == "MESH" and obj.get("rrb_scene_id") == origin["rrb_scene_id"] for obj in context.scene.objects)
         prop_rigs = sum(a["role"] == "ANIMATED_PROP" for a in payload["actors"])
-        self.report({"INFO"}, tr('Импорт: персонажи {}, предметы {}, меши {}. Для предмета нажмите «Анимировать».', len(payload['actors']) - prop_rigs, len(payload['animated_props']) + prop_rigs, meshes))
+        self.report({"INFO"}, tr("Персонажи {} · Предметы {} · Меши {}", len(payload['actors']) - prop_rigs, len(payload['animated_props']) + prop_rigs, meshes))
         return {"FINISHED"}
 
 
 class RRB_OT_AnimateCinematicObject(bpy.types.Operator):
     bl_idname = "rrb.animate_cinematic_object"
     bl_label = "Анимировать"
-    bl_description = "Выбрать предмет; для модели с Motor6D открыть кости в Pose Mode, для обычного предмета — его контроллер"
-    object_name: StringProperty()
+    bl_description = "Выбрать объект катсцены и открыть его инструменты"
+    object_name: StringProperty(options={"SKIP_SAVE"})
+    actor_id: StringProperty(options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        obj = context.scene.objects.get(properties.object_name)
+        return (obj and (obj.get("rrb_light_source") or obj.get("rrb_vfx_source"))) or tr(cls._rrb_description)
 
     def execute(self, context):
         obj = context.scene.objects.get(self.object_name)
@@ -1498,12 +1679,21 @@ class RRB_OT_AnimateCinematicObject(bpy.types.Operator):
             self.report({"ERROR"}, tr("Объект удалён; импортируйте сцену заново"))
             return {"CANCELLED"}
         try:
+            origin = scene_origin(context.scene)
+            settings = context.scene.rrb_cinematic_settings
+            entry = actor_entry(origin, self.actor_id) if self.actor_id else None
+            if (entry and entry["source"] != obj) or (not entry and obj.get("rrb_scene_id") != origin["rrb_scene_id"]):
+                raise ValueError(tr("Выберите объект текущей катсцены."))
             if obj.type != "ARMATURE" and cinematic_props.prop_object(obj):
-                context.scene.rrb_cinematic_settings.attachment_prop = obj
                 _edit_prop_in_viewport(context, obj)
                 return {"FINISHED"}
             _finish_prop_edit(context)
             _focus_object(context, obj)
+            if obj.type == "CAMERA":
+                settings.camera = obj
+                settings.camera_error = ""
+            elif cinematic_props.prop_object(obj):
+                settings.attachment_prop = obj
         except (ValueError, RuntimeError, ReferenceError) as exc:
             self.report({"ERROR"}, ui_message(exc))
             return {"CANCELLED"}
@@ -1511,6 +1701,10 @@ class RRB_OT_AnimateCinematicObject(bpy.types.Operator):
             if not obj.data.bones:
                 self.report({"ERROR"}, tr("У предмета нет костей; повторите импорт сцены из Studio"))
                 return {"CANCELLED"}
+            if entry and (entry["foreign"] or entry["role"] != "ANIMATED_PROP"):
+                # Respect custom rigs, their hidden bones and their current IK/FK selection.
+                bpy.ops.object.mode_set(mode="POSE")
+                return {"FINISHED"}
             obj.show_in_front = True
             if control_rig.generated(obj) and control_rig.BODY in obj.pose.bones:
                 control_rig.select_control(obj, control_rig.BODY)
@@ -1591,6 +1785,8 @@ class RRB_OT_CinematicTool(bpy.types.Operator):
             if self.tool == "CAMERA":
                 transform = IDENTITY_CFRAME.copy()
                 transform[:3] = [0, 5, 12]
+                if "rrb_studio_rotation" in origin:
+                    transform = local_cframe([0, 0, 0, *origin["rrb_studio_rotation"]], transform)
                 camera = add_camera(origin, transform=transform)
                 settings = context.scene.rrb_cinematic_settings
                 settings.camera = camera
@@ -1606,11 +1802,12 @@ class RRB_OT_CinematicTool(bpy.types.Operator):
                     _attach_actor(origin, actor)
             elif self.tool == "PLAYER":
                 actor = import_rig(player_placeholder_payload(), stud_scale=origin["rrb_stud_scale"])
-                actor.matrix_world = origin.matrix_world @ actor.matrix_world
+                placement = studio_frame(origin)
+                actor.matrix_world = placement @ actor.matrix_world
                 for collection in actor.users_collection:
                     for mesh in collection.objects:
                         if mesh.type == "MESH":
-                            mesh.matrix_world = origin.matrix_world @ mesh.matrix_world
+                            mesh.matrix_world = placement @ mesh.matrix_world
                 bpy.context.view_layer.update()
                 _attach_actor(origin, actor, "PLAYER_PLACEHOLDER")
                 context.scene.rrb_cinematic_settings.player_rig = actor
@@ -1648,7 +1845,7 @@ class RRB_OT_CinematicTool(bpy.types.Operator):
                     target.objects.link(obj)
                     obj.hide_select = role == "ENVIRONMENT"
             elif self.tool in {"HIDE_ENV", "LOCK_ENV", "WIRE_ENV"}:
-                objects = role_objects(origin, "ENVIRONMENT")
+                objects = role_objects(origin, "ENVIRONMENT") + role_objects(origin, "TERRAIN")
                 if not objects:
                     raise ValueError(tr("В сцене нет окружения"))
                 hidden = not objects[0].hide_get()
@@ -1726,6 +1923,11 @@ class RRB_OT_AttachSceneOBJ(bpy.types.Operator, ImportHelper):
     bl_options = {"REGISTER", "UNDO"}
     filename_ext = ".obj"
     filter_glob: bpy.props.StringProperty(default="*.obj;*.rrbscene;*.zip", options={"HIDDEN"})
+    geometry_only: BoolProperty(default=False)
+    organize_files: BoolProperty(default=False, options={"SKIP_SAVE"})
+
+    def draw(self, context):
+        draw_obj_options(self)
 
     def execute(self, context):
         try:
@@ -1750,8 +1952,8 @@ class RRB_OT_AttachSceneOBJ(bpy.types.Operator, ImportHelper):
                             if result != {"FINISHED"}:
                                 return {"CANCELLED"}
                         origin = scene_origin()
-                count = replace_scene_geometry(str(obj_path), origin)
-                origin["rrb_exact_obj_path"] = self.filepath
+                count = replace_scene_geometry(str(obj_path), origin, geometry_only=self.geometry_only)
+                origin["rrb_exact_obj_path"] = organized_path(self)
         except Exception as exc:
             self.report({"ERROR"}, ui_message(exc))
             return {"CANCELLED"}
@@ -1822,6 +2024,262 @@ def _draw_member_records(layout, origin, settings):
             op.role, op.member_id, op.action = role, identifier, "FORGET"
 
 
+def _draw_prop_binding(binding, origin, settings, prop):
+    has_binding = any(cinematic_props._owned_constraint(c) for c in prop.constraints)
+    if has_binding:
+        binding.label(text=cinematic_props.active_label(prop), translate=False)
+    binding.prop(prop, "rrb_prop_target", text="Target", translate=False)
+    target = cinematic_props.attachment_target(origin, prop)
+    available = target and target["source"] and not target["error"]
+    if available:
+        binding.prop_search(prop, "rrb_prop_bone", target["source"].data, "bones", text="Bone / Body Part", translate=False)
+        if not has_binding:
+            binding.prop(prop, "rrb_prop_whole_scene", text="Entire Scene", translate=False)
+    elif target and target["error"]:
+        binding.label(text=ui_message(target["error"]), translate=False, icon="ERROR")
+    suggested = cinematic_props.default_bone(target) if available and not prop.rrb_prop_bone else ""
+    row = binding.row(align=True)
+    attach = row.row()
+    attach.enabled = bool(available and (prop.rrb_prop_bone or suggested))
+    label = tr("Прикрепить к {}", suggested) if suggested else tr("Прикрепить / сменить")
+    attach.operator("rrb.prop_attachment", text=label, translate=False).action = "ATTACH"
+    if round(getattr(prop, cinematic_props.STATE, 0)) == 1:
+        row.operator("rrb.prop_attachment", text=tr("Отпустить"), translate=False).action = "RELEASE"
+    if has_binding:
+        row.operator("rrb.cinematic_focus", text="", translate=False, icon="ACTION").target = "PROP_BINDING"
+    if settings.prop_error:
+        binding.label(text=settings.prop_error, translate=False, icon="ERROR")
+
+
+def _draw_animation_list(layout, origin, settings, selected):
+    # Read live objects without building a second persistent list in the .blend.
+    entries = actor_entries(origin)
+    stand_in = player_stand_in(entries)
+    rows = []
+    for entry in entries:
+        if stand_in and entry["id"] == stand_in[0]:
+            continue
+        obj = entry["source"]
+        icon = "OBJECT_ORIGIN" if entry["role"] == "ANIMATED_PROP" else "ARMATURE_DATA"
+        if entry["role"] == "PLAYER_PLACEHOLDER" or (stand_in and entry["id"] == stand_in[1]):
+            icon = "USER"
+        title = entry["name"] if entry["custom"] or not obj else obj.name
+        rows.append(("", obj, title, "ERROR" if entry["error"] else icon, entry))
+    for role, icon in (("PROP", "OBJECT_ORIGIN"), ("CAMERA", "CAMERA_DATA")):
+        for obj in role_objects(origin, role):
+            rows.append(("", obj, obj.name, icon, None))
+    effects = role_objects(origin, "VFX")
+    grouped, group_rows = {}, {}
+    for obj in effects:
+        if obj.get("rrb_vfx_group"):
+            grouped.setdefault(obj["rrb_vfx_group"], []).append(obj)
+    for obj in effects:
+        group = grouped.get(obj.get("rrb_vfx_group"), ())
+        if len(group) > 1 and not settings.object_filter.strip():
+            if obj != group[0]:
+                continue
+            obj = selected if selected in group else obj
+            group_rows[obj] = group
+            rows.append((f"VFX · {len(effects)}", obj, f'{obj["rrb_vfx_group_name"]} · {len(group)}', "GROUP", None))
+            continue
+        kind = obj.get("rrb_vfx_kind")
+        rows.append((f"VFX · {len(effects)}", obj, cinematic_vfx.display_name(obj), cinematic_vfx.ICONS.get(kind, "ERROR"), None))
+    for role, title in (("LIGHT", tr("Лампы")), ("ATMOSPHERE", tr("Мир"))):
+        objects = role_objects(origin, role)
+        for obj in objects:
+            rows.append((f"{title} · {len(objects)}", obj, cinematic_lights.display_name(obj),
+                         cinematic_lights.icon(obj), None))
+    if not rows:
+        return
+    header, box = layout.panel("RRB_animation_list", default_closed=False)
+    total = len(rows) + sum(len(items)-1 for items in group_rows.values())
+    header.label(text=tr("Анимируемые объекты · {}", total), translate=False, icon="OUTLINER")
+    if effects:
+        header.prop(bpy.context.scene, "rrb_show_vfx", text="VFX", translate=False, toggle=True)
+    if not box:
+        return
+    limit = 8
+    start = 0
+    if total > limit or settings.object_filter:
+        line = box.row(align=True)
+        line.prop(settings, "object_filter", text="", translate=False, icon="VIEWZOOM")
+        needle = settings.object_filter.strip().casefold()
+        def matches(row):
+            obj = row[1]
+            path = (obj.get("rrb_vfx_source") or obj.get("rrb_light_source") or "") if obj else ""
+            kind = (obj.get("rrb_vfx_kind") or obj.get("rrb_light_kind") or "") if obj else ""
+            name = obj.get("rrb_vfx_group_name", "") if obj else ""
+            return needle in " ".join((row[0], row[2], path, kind, name)).casefold()
+        rows = [row for row in rows if matches(row)]
+        pages = (len(rows) + limit - 1) // limit
+        if pages > 1:
+            page = min(settings.object_page, pages)
+            start = (page - 1) * limit
+            for step, icon in ((-1, "TRIA_LEFT"), (1, "TRIA_RIGHT")):
+                arrow = line.row(align=True)
+                arrow.enabled = 1 <= page + step <= pages
+                op = arrow.operator("wm.context_set_int", text="", translate=False, icon=icon)
+                op.data_path, op.value = "scene.rrb_cinematic_settings.object_page", page + step
+                if step < 0:
+                    line.label(text=f"{page}/{pages}", translate=False)
+        if not rows:
+            box.label(text=tr("Совпадений нет"), translate=False)
+    group = ""
+    column = box.column(align=True)
+    for category, obj, title, icon, entry in rows[start:start + limit]:
+        if category != group:
+            column.label(text=category, translate=False)
+            group = category
+        row = column.row(align=True)
+        if entry and entry["error"]:
+            row.operator("rrb.cinematic_actor_source", text=title, translate=False, icon=icon).actor_id = entry["id"]
+            continue
+        op = row.operator("rrb.animate_cinematic_object", text=title, translate=False, icon=icon, depress=obj == selected)
+        op.object_name = obj.name
+        if obj in group_rows:
+            vfx_groups.button(row, obj, "FIRE", "", "PLAY")
+        if entry:
+            op.actor_id = entry["id"]
+            if entry["role"] == "ANIMATED_PROP" and entry["original"]:
+                bind = row.operator("rrb.prop_attachment", text="", translate=False, icon="CONSTRAINT_BONE")
+                bind.action, bind.object_name = "OPEN", entry["original"].name
+
+
+def _draw_actor_setup(layout, origin):
+    participants = actor_entries(origin)
+    if participants:
+        stand_in = player_stand_in(participants)
+        visible = [entry for entry in participants if not stand_in or entry["id"] != stand_in[0]]
+        problem = any(entry["error"] for entry in visible)
+        header, actors_box = layout.panel("RRB_scene_cast", default_closed=not problem)
+        header.label(text=tr("Риги и кости") + f" · {len(visible)}", translate=False,
+                     icon="ERROR" if problem else "ARMATURE_DATA")
+        if actors_box:
+            for entry in visible:
+                card = actors_box.box()
+                role = tr("Игрок") if entry["role"] == "PLAYER_PLACEHOLDER" or (stand_in and entry["id"] == stand_in[1]) else (
+                    tr("Предмет") if entry["role"] == "ANIMATED_PROP" else tr("Персонаж"))
+                rig_type = tr("Меш с костями") if entry["rig_type"] == "Bone" else entry["rig_type"]
+                card.label(text=f"{entry['name']} · {rig_type} · {role}", translate=False)
+                source = entry["source"]
+                if entry["error"]:
+                    card.label(text=ui_message(entry["error"].splitlines()[0]), translate=False, icon="ERROR")
+                elif source:
+                    card.label(text=tr('{} · {} костей', source.name, len(set(entry['rig']['bone_name_by_part'].values()))), translate=False, icon="CHECKMARK")
+                    if entry["ignored"]:
+                        card.label(text=tr("Пропущено костей · {}", len(entry["ignored"])), translate=False)
+                    estimates = panel_counts(bpy.context.scene).estimates.get(source.as_pointer(), 0)
+                    if estimates:
+                        card.label(text=tr("Приблизительные веса · {}", estimates), translate=False, icon="INFO")
+                        card.label(text=tr("Проверьте сгибы в режиме позы."), translate=False)
+                row = card.row(align=True)
+                row.enabled = bool(entry["target"])
+                row.operator("rrb.cinematic_actor_source", text=tr("Источник и кости"), translate=False).actor_id = entry["id"]
+                if entry["custom"] or entry["ignored"] or entry["original"] is None:
+                    restore = row.operator("rrb.cinematic_actor_source", text=tr("Исходный риг"), translate=False)
+                    restore.actor_id, restore.restore_original = entry["id"], True
+
+
+def _draw_player(layout, settings):
+    header, player_box = layout.panel("RRB_scene_player", default_closed=not settings.mapping_error)
+    header.label(text=tr("Игрок"), translate=False)
+    if player_box:
+        player_box.prop(settings, "player_rig", text=tr("Риг игрока"), translate=False)
+        actor = settings.player_rig
+        if actor and (retarget.is_foreign(actor) or not actor.get("rrb_metadata_zlib_b64")):
+            player_box.prop(settings, "target_kind", text=tr("Скелет Roblox"), translate=False)
+            if settings.target_kind == "TEMPLATE":
+                player_box.prop(settings, "target_rig", text=tr("Целевой Roblox-риг"), translate=False)
+                player_box.label(text=tr("R15 / custom: импортированный Roblox-скелет"), translate=False)
+            missing = [item.part_name for item in settings.bones if item.bone not in actor.data.bones]
+            if missing:
+                player_box.label(text=tr('Нужно выбрать кости: {}', len(missing)), translate=False)
+            player_box.prop(settings, "show_bones", toggle=True, text=tr("Соответствие костей"), translate=False)
+            if settings.show_bones or missing:
+                for item in settings.bones:
+                    label = {"HumanoidRootPart":tr("Корень"), "Torso":tr("Туловище"), "Head":tr("Голова"),
+                             "Left Arm":tr("Левая рука"), "Right Arm":tr("Правая рука"),
+                             "Left Leg":tr("Левая нога"), "Right Leg":tr("Правая нога")}.get(item.part_name, item.part_name)
+                    player_box.prop_search(item, "bone", actor.data, "bones", text=label, translate=False)
+            player_box.label(text=tr("IK и контроллеры вашего рига сохраняются."), translate=False)
+        if settings.mapping_error:
+            for line in settings.mapping_error.splitlines()[:3]:
+                player_box.label(text=line, translate=False)
+        player_box.operator("rrb.use_cinematic_player", text=tr("Использовать риг игрока"), translate=False)
+        if actor:
+            player_box.prop(settings, "player_start", text=tr("Точка старта"), translate=False)
+            if settings.player_start and not cinematic_lifecycle.is_actor_member(actor, settings.player_start):
+                player_box.label(text=tr("Старт по выбранной опоре."), translate=False)
+            else:
+                player_box.label(text=tr("Старт по корню первого кадра."), translate=False)
+
+
+def _draw_camera(layout, context, origin, settings, selected):
+    name = "RRB_selected_camera" if selected else "RRB_scene_camera"
+    missing = missing_camera_ids(origin)
+    header, camera_box = layout.panel(name, default_closed=not selected and not missing and not settings.camera_error)
+    title = tr("Камера")
+    if settings.camera and settings.camera.name != title:
+        title += " · " + settings.camera.name
+    header.label(text=title, translate=False, icon="ERROR" if missing or settings.camera_error else "CAMERA_DATA")
+    if camera_box:
+        camera_box.prop(settings, "camera", text=tr("Камера"), translate=False)
+        row = camera_box.row(align=True)
+        row.operator("rrb.use_cinematic_camera", text=tr("Использовать"), translate=False)
+        row.operator("rrb.cinematic_tool", text=tr("Новая камера"), translate=False).tool = "CAMERA"
+        if missing:
+            camera_box.label(text=tr('Камер отсутствует — {}', len(missing)), translate=False, icon="ERROR")
+            camera_box.operator("rrb.cinematic_tool", text=tr("Убрать записи удалённых камер"), translate=False).tool = "FORGET_CAMERAS"
+        camera = settings.camera
+        if camera and camera.get("rrb_scene_id") == origin["rrb_scene_id"]:
+            camera_entry = _camera_entry(settings, context, origin)
+            camera_actor = camera_entry["source"] if camera_entry else None
+            camera_box.operator("rrb.cinematic_focus", text=tr("Каналы камеры"), translate=False, icon="ACTION").target = "CAMERA"
+            camera_box.prop(settings, "camera_target", text="Target", translate=False)
+            row = camera_box.row(align=True)
+            row.prop(settings, "camera_view", text="Camera mode", translate=False)
+            row.operator("rrb.key_camera_style", text=tr("Ключ вида"), translate=False)
+            camera_box.label(text=tr("Смена вида ставит ключ."), translate=False)
+            camera_box.operator("rrb.cinematic_camera_view", icon="VIEW_CAMERA", text=tr("Смотреть через камеру"), translate=False)
+            camera_box.operator("rrb.key_camera_pose", icon="KEY_HLT", text=tr("Ключ позы"), translate=False)
+            if "rrb_cinematic_fov" in camera:
+                camera_box.prop(camera, '["rrb_cinematic_fov"]', text="FieldOfView", translate=False)
+            else:
+                camera_box.prop(settings, "camera_fov", text="FieldOfView", translate=False)
+            camera_box.operator("rrb.key_camera_fov", icon="KEY_HLT", text=tr("Ключ угла обзора"), translate=False)
+            if camera.rrb_cinematic_camera_style == "FIRST_PERSON" and camera_actor:
+                camera_box.prop(settings, "camera_head_part", text="First Person Part", translate=False)
+                look = camera_box.box()
+                look.label(text=tr("Управление взглядом"), translate=False)
+                look.prop(settings, "look_kind", expand=True, text=tr("Управлять"), translate=False)
+                if settings.look_kind == "BONE":
+                    look.prop(settings, "look_control", text=tr("Риг кости"), translate=False)
+                    control = settings.look_control or camera_actor
+                    look.prop_search(settings, "look_bone", control.data, "bones", text=tr("Кость"), translate=False)
+                    look.operator("rrb.use_look_bone", icon="BONE_DATA", text=tr("Взять выделенную кость"), translate=False)
+                    look.label(text=tr("Пустой риг кости = цель камеры."), translate=False)
+                else:
+                    look.prop(settings, "look_part", text=tr("Часть тела"), translate=False)
+                    look.label(text=tr("Поворот через кость / контроллер части тела."), translate=False)
+            camera_box.operator("rrb.cinematic_look", text=tr("Управлять взглядом — Shift+ё"), translate=False)
+            camera_box.label(text=tr("Shift+ё работает только в виде из камеры."), translate=False)
+            camera_box.label(text=tr("ЛКМ / Enter — ключ, Esc — отмена."), translate=False)
+            if camera.rrb_cinematic_camera_style in cinematic_camera.OFFSETS:
+                if camera.rrb_cinematic_camera_style == "FOLLOW" and camera_actor:
+                    camera_box.prop(settings, "camera_follow_part", text="Follow Part", translate=False)
+                position, rotation = cinematic_camera.OFFSETS[camera.rrb_cinematic_camera_style]
+                camera_box.prop(camera, position, text="Offset", translate=False)
+                camera_box.prop(camera, rotation, text="Rotation", translate=False)
+                camera_box.label(text=tr("Смещение относительно выбранной части."), translate=False)
+            else:
+                camera_box.label(text=tr("Свободная: обычные ключи положения / поворота."), translate=False)
+            if settings.camera_error:
+                camera_box.label(text=settings.camera_error, translate=False, icon="ERROR")
+            if camera.rrb_cinematic_camera_style != "FREE" and not camera_entry:
+                camera_box.label(text=tr("Выберите участника для привязанной камеры."), translate=False)
+
+
+
 class RRB_PT_Cinematic(bpy.types.Panel):
     bl_label = ""
     bl_idname = "RRB_PT_cinematic"
@@ -1852,13 +2310,30 @@ class RRB_PT_Cinematic(bpy.types.Panel):
             row.operator("rrb.rename_cinematic", text="", translate=False, icon="GREASEPENCIL")
         if _pending:
             box = layout.box()
-            box.label(text=_pending["name"], translate=False, icon="IMPORT")
+            box.label(text=tr("Пакет из Studio · {}", _pending["name"]), translate=False, icon="IMPORT")
             prop_rigs = sum(a["role"] == "ANIMATED_PROP" for a in _pending["actors"])
             box.label(text=tr('Персонажи {}   ·   Предметы {}', len(_pending['actors']) - prop_rigs, len(_pending['animated_props']) + prop_rigs), translate=False)
             box.label(text=tr('Окружение {}   ·   {} кадр/с', len(_pending['environment']['nodes']), format(_pending['fps'], 'g')), translate=False)
+            media = ("lights", "atmosphere", "sounds", "effects")
+            if any(_pending.get(k) for k in media):
+                box.label(text=tr("Лампы {} · Мир {} · Звуки {} · VFX {}",
+                                  *(len(_pending.get(k, ())) for k in media)), translate=False)
             buttons = box.row(align=True)
             buttons.scale_y = 1.35
-            buttons.operator("rrb.import_cinematic", text=tr("Импортировать сцену"), translate=False, icon="IMPORT")
+            loaded = any(obj.get("rrb_scene_id") == _pending["scene_id"] for obj in cinematic_origins(context.scene))
+            if loaded and context.scene.get("rrb_active_cinematic") == _pending["scene_id"]:
+                buttons.operator("rrb.update_cinematic", text=tr("Дополнить"), translate=False, icon="ADD").refresh = False
+                buttons.operator("rrb.update_cinematic", text=tr("Обновить"), translate=False, icon="FILE_REFRESH").refresh = True
+                box.label(text=tr("Дополнить — только новые объекты."), translate=False)
+                box.label(text=tr("Обновить — ещё и свободные объекты."), translate=False)
+                box.label(text=tr("Ключи и привязки сохранятся."), translate=False, icon="KEY_HLT")
+                if any(_pending.get(key) for key in media):
+                    box.operator("rrb.add_scene_media", text=tr("Добавить свет, звуки и VFX"), translate=False, icon="IMPORT")
+            elif loaded or _pending.get("_rrb_update_only"):
+                buttons.label(text=tr("Выберите ту же катсцену, что и в Studio.") if loaded
+                              else tr("Откройте файл с этой катсценой."), translate=False, icon="INFO")
+            else:
+                buttons.operator("rrb.import_cinematic", text=tr("Импортировать сцену"), translate=False, icon="IMPORT")
             buttons.operator("rrb.discard_cinematic", text="", translate=False, icon="X")
         origin = None
         try:
@@ -1877,197 +2352,59 @@ class RRB_PT_Cinematic(bpy.types.Panel):
             layout.operator("rrb.cinematic_tool", text=tr("Сцена выделенного объекта"), translate=False).tool = "ACTIVATE"
             layout.prop(context.scene.rrb_settings, "stud_scale", text=tr("Масштаб stud"), translate=False)
             return
-        primary = layout.column()
-        if origin:
-            details = primary.box()
-            remaining = sum(obj.get("rrb_geometry_source") == "bounds" and obj.get("rrb_scene_id") == origin["rrb_scene_id"]
-                            for obj in context.scene.objects)
-            if remaining:
-                details.label(text=tr('Упрощённых деталей   ·   {}', remaining), translate=False, icon="INFO")
-            row = details.row(align=True)
-            row.operator("rrb.attach_scene_obj", text=tr("Подключить OBJ / пакет"), translate=False, icon="MESH_DATA")
-            row.operator("rrb.enable_material_preview", text="", translate=False, icon="MATERIAL")
-
-            props = role_objects(origin, "PROP") + [obj for obj in role_objects(origin, "ACTOR")
-                                                     if obj.get("rrb_actor_role") == "ANIMATED_PROP"]
-            if props:
-                box = primary.box()
-                box.label(text=tr("Подвижные предметы"), translate=False)
-                for obj in props:
-                    row = box.row(align=True)
-                    row.label(text=obj.name, translate=False, icon="ARMATURE_DATA" if obj.type == "ARMATURE" else "OBJECT_ORIGIN")
-                    row.operator("rrb.animate_cinematic_object", text=tr("Анимировать"), translate=False).object_name = obj.name
-                    op = row.operator("rrb.prop_attachment", text="", translate=False, icon="CONSTRAINT_BONE")
-                    op.action, op.object_name = "OPEN", obj.name
-                prop = settings.attachment_prop
-                if prop in props:
-                    binding = box.box()
-                    binding.label(text=tr('Привязка: {}', prop.name), translate=False)
-                    binding.prop(prop, "rrb_prop_target", text=tr("Целевой участник"), translate=False)
-                    target = cinematic_props.attachment_target(origin, prop)
-                    available = target and target["source"] and not target["error"]
-                    if available:
-                        binding.prop_search(prop, "rrb_prop_bone", target["source"].data, "bones", text=tr("Кость / часть тела"), translate=False)
-                        if not any(cinematic_props._owned_constraint(c) for c in prop.constraints):
-                            binding.prop(prop, "rrb_prop_whole_scene", text=tr("Всю сцену"), translate=False)
-                    elif target and target["error"]:
-                        binding.label(text=ui_message(target["error"]), translate=False, icon="ERROR")
-                    row = binding.row(align=True)
-                    attach_button = row.row()
-                    attach_button.enabled = bool(available and prop.rrb_prop_bone)
-                    attach_button.operator("rrb.prop_attachment", text=tr("Прикрепить / сменить"), translate=False).action = "ATTACH"
-                    release_button = row.row()
-                    release_button.enabled = round(getattr(prop, cinematic_props.STATE, 0)) == 1
-                    release_button.operator("rrb.prop_attachment", text=tr("Отпустить"), translate=False).action = "RELEASE"
-                    binding.label(text=cinematic_props.active_label(prop), translate=False)
-                    row = binding.row(align=True)
-                    row.operator("rrb.prop_attachment", text=tr("Ключ позы"), translate=False, icon="KEY_HLT").action = "KEY"
-                    if prop.get("rrb_scene_role") == "PROP":
-                        binding.label(text=tr("G — движение · R — поворот · S — размер · I — ключ"), translate=False)
-                        binding.prop(settings, "prop_scale", text=tr("Масштаб"), translate=False)
-                    else:
-                        binding.label(text=tr("G — переместить · R — повернуть · I — ключ"), translate=False)
-                    binding.operator("rrb.cinematic_focus", text=tr("Ключи привязки"), translate=False, icon="ACTION").target = "PROP_BINDING"
-                    binding.prop(settings, "prop_show_offsets", toggle=True, text=tr("Точные координаты"), translate=False)
-                    if settings.prop_show_offsets:
-                        binding.prop(settings, "prop_position", text=tr("Смещение (studs)"), translate=False)
-                        binding.prop(settings, "prop_rotation", text=tr("Поворот"), translate=False)
-                    if settings.prop_error:
-                        binding.label(text=settings.prop_error, translate=False, icon="ERROR")
-        if origin:
-            participants = actor_entries(origin)
-            if participants:
-                stand_in = player_stand_in(participants)
-                actors_box = primary.box()
-                actors_box.label(text=tr("Участники катсцены"), translate=False)
-                for entry in participants:
-                    if stand_in and entry["id"] == stand_in[0]:
-                        continue
-                    card = actors_box.box()
-                    role = tr("Игрок") if entry["role"] == "PLAYER_PLACEHOLDER" or (stand_in and entry["id"] == stand_in[1]) else (
-                        tr("Предмет") if entry["role"] == "ANIMATED_PROP" else tr("Персонаж"))
-                    rig_type = tr("Меш с костями") if entry["rig_type"] == "Bone" else entry["rig_type"]
-                    card.label(text=f"{entry['name']} · {rig_type} · {role}", translate=False)
-                    source = entry["source"]
-                    if entry["error"]:
-                        card.label(text=ui_message(entry["error"].splitlines()[0]), translate=False, icon="ERROR")
-                    elif source:
-                        card.label(text=tr('{} · {} костей', source.name, len(set(entry['rig']['bone_name_by_part'].values()))), translate=False, icon="CHECKMARK")
-                        if entry["ignored"]:
-                            card.label(text=tr("Пропущено костей · {}", len(entry["ignored"])), translate=False)
-                        estimates = sum(obj.get("rrb_weight_source") == "estimated" for obj in source.children)
-                        if estimates:
-                            card.label(text=tr("Приблизительные веса · {}", estimates), translate=False, icon="INFO")
-                            card.label(text=tr("Проверьте сгибы в режиме позы."), translate=False)
-                    row = card.row(align=True)
-                    row.enabled = bool(entry["target"])
-                    row.operator("rrb.cinematic_actor_source", text=tr("Источник и кости"), translate=False).actor_id = entry["id"]
-                    if entry["custom"] or entry["ignored"] or entry["original"] is None:
-                        restore = row.operator("rrb.cinematic_actor_source", text=tr("Исходный риг"), translate=False)
-                        restore.actor_id, restore.restore_original = entry["id"], True
-        header, player_box = layout.panel("RRB_scene_player", default_closed=False)
-        header.label(text=tr("Игрок"), translate=False)
-        if player_box:
-            player_box.prop(settings, "player_rig", text=tr("Риг игрока"), translate=False)
-            actor = settings.player_rig
-            if actor and (retarget.is_foreign(actor) or not actor.get("rrb_metadata_zlib_b64")):
-                player_box.prop(settings, "target_kind", text=tr("Скелет Roblox"), translate=False)
-                if settings.target_kind == "TEMPLATE":
-                    player_box.prop(settings, "target_rig", text=tr("Целевой Roblox-риг"), translate=False)
-                    player_box.label(text=tr("R15 / custom: импортированный Roblox-скелет"), translate=False)
-                missing = [item.part_name for item in settings.bones if item.bone not in actor.data.bones]
-                if missing:
-                    player_box.label(text=tr('Нужно выбрать кости: {}', len(missing)), translate=False)
-                player_box.prop(settings, "show_bones", toggle=True, text=tr("Соответствие костей"), translate=False)
-                if settings.show_bones or missing:
-                    for item in settings.bones:
-                        label = {"HumanoidRootPart":tr("Корень"), "Torso":tr("Туловище"), "Head":tr("Голова"),
-                                 "Left Arm":tr("Левая рука"), "Right Arm":tr("Правая рука"),
-                                 "Left Leg":tr("Левая нога"), "Right Leg":tr("Правая нога")}.get(item.part_name, item.part_name)
-                        player_box.prop_search(item, "bone", actor.data, "bones", text=label, translate=False)
-                player_box.label(text=tr("IK и контроллеры вашего рига сохраняются."), translate=False)
-            if settings.mapping_error:
-                for line in settings.mapping_error.splitlines()[:3]:
-                    player_box.label(text=line, translate=False)
-            player_box.operator("rrb.use_cinematic_player", text=tr("Использовать риг игрока"), translate=False)
-            if actor:
-                player_box.prop(settings, "player_start", text=tr("Точка старта"), translate=False)
-                if settings.player_start and not cinematic_lifecycle.is_actor_member(actor, settings.player_start):
-                    player_box.label(text=tr("Старт по выбранной опоре."), translate=False)
-                else:
-                    player_box.label(text=tr("Старт по корню первого кадра."), translate=False)
-        header, camera_box = layout.panel("RRB_scene_camera", default_closed=False)
-        header.label(text=tr("Камера"), translate=False)
-        if camera_box:
-            camera_box.prop(settings, "camera", text=tr("Камера"), translate=False)
-            row = camera_box.row(align=True)
-            row.operator("rrb.use_cinematic_camera", text=tr("Использовать"), translate=False)
-            row.operator("rrb.cinematic_tool", text=tr("Новая камера"), translate=False).tool = "CAMERA"
-            if origin and (missing := missing_camera_ids(origin)):
-                camera_box.label(text=tr('Камер отсутствует — {}', len(missing)), translate=False, icon="ERROR")
-                camera_box.operator("rrb.cinematic_tool", text=tr("Убрать записи удалённых камер"), translate=False).tool = "FORGET_CAMERAS"
-            camera = settings.camera
-            if origin and camera and camera.get("rrb_scene_id") == origin["rrb_scene_id"]:
-                camera_entry = _camera_entry(settings, context, origin)
-                camera_actor = camera_entry["source"] if camera_entry else None
-                camera_box.prop(settings, "camera_target", text=tr("Цель камеры"), translate=False)
-                row = camera_box.row(align=True)
-                row.prop(settings, "camera_view", text=tr("Вид"), translate=False)
-                row.operator("rrb.key_camera_style", text=tr("Ключ вида"), translate=False)
-                camera_box.label(text=tr("Смена вида ставит ключ."), translate=False)
-                camera_box.operator("rrb.cinematic_camera_view", icon="VIEW_CAMERA", text=tr("Смотреть через камеру"), translate=False)
-                if camera.rrb_cinematic_camera_style == "FIRST_PERSON" and camera_actor:
-                    camera_box.prop(settings, "camera_head_part", text=tr("Часть для первого лица"), translate=False)
-                    look = camera_box.box()
-                    look.label(text=tr("Управление взглядом"), translate=False)
-                    look.prop(settings, "look_kind", expand=True, text=tr("Управлять"), translate=False)
-                    if settings.look_kind == "BONE":
-                        look.prop(settings, "look_control", text=tr("Риг кости"), translate=False)
-                        control = settings.look_control or camera_actor
-                        look.prop_search(settings, "look_bone", control.data, "bones", text=tr("Кость"), translate=False)
-                        look.operator("rrb.use_look_bone", icon="BONE_DATA", text=tr("Взять выделенную кость"), translate=False)
-                        look.label(text=tr("Пустой риг кости = цель камеры."), translate=False)
-                    else:
-                        look.prop(settings, "look_part", text=tr("Часть тела"), translate=False)
-                        look.label(text=tr("Поворот через кость / контроллер части тела."), translate=False)
-                camera_box.operator("rrb.cinematic_look", text=tr("Управлять взглядом — Shift+ё"), translate=False)
-                camera_box.label(text=tr("Shift+ё работает только в виде из камеры."), translate=False)
-                camera_box.label(text=tr("ЛКМ / Enter — ключ, Esc — отмена."), translate=False)
-                if camera.rrb_cinematic_camera_style in cinematic_camera.OFFSETS:
-                    if camera.rrb_cinematic_camera_style == "FOLLOW" and camera_actor:
-                        camera_box.prop(settings, "camera_follow_part", text=tr("Часть для привязки"), translate=False)
-                    position, rotation = cinematic_camera.OFFSETS[camera.rrb_cinematic_camera_style]
-                    camera_box.prop(camera, position, text=tr("Смещение (studs)"), translate=False)
-                    camera_box.prop(camera, rotation, text=tr("Поворот"), translate=False)
-                    camera_box.label(text=tr("Смещение относительно выбранной части."), translate=False)
-                else:
-                    camera_box.label(text=tr("Свободная: обычные ключи положения / поворота."), translate=False)
-                camera_box.operator("rrb.key_camera_pose", icon="KEY_HLT", text=tr("Ключ позы"), translate=False)
-                if "rrb_cinematic_fov" in camera:
-                    camera_box.prop(camera, '["rrb_cinematic_fov"]', text=tr("Угол обзора (°)"), translate=False)
-                else:
-                    camera_box.prop(settings, "camera_fov", text=tr("Угол обзора (°)"), translate=False)
-                camera_box.operator("rrb.key_camera_fov", icon="KEY_HLT", text=tr("Ключ угла обзора"), translate=False)
-                camera_box.operator("rrb.cinematic_focus", text=tr("Каналы камеры"), translate=False, icon="ACTION").target = "CAMERA"
-                if settings.camera_error:
-                    camera_box.label(text=settings.camera_error, translate=False, icon="ERROR")
-                if camera.rrb_cinematic_camera_style != "FREE" and not camera_entry:
-                    camera_box.label(text=tr("Выберите участника для привязанной камеры."), translate=False)
-        primary = layout.column()
-
-        if origin:
-            _draw_events(primary, context.scene, origin)
-            _draw_sounds(primary, context.scene, origin)
-            records = primary.box()
-            expanded = context.scene.rrb_cinematic_members
-            records.prop(context.scene, "rrb_cinematic_members", text=tr("Записи сцены"), translate=False, emboss=False,
-                         icon="TRIA_DOWN" if expanded else "TRIA_RIGHT")
-            if expanded:
-                _draw_member_records(records, origin, settings)
-        send = primary.row()
-        send.scale_y = 1.35
+        active = context.active_object
+        if active and not active.select_get():
+            active = None
+        selected = active
+        if active and active.get("rrb_scene_id") != origin["rrb_scene_id"]:
+            active = None
+        light_selected = bool(active and active.get("rrb_scene_role") in {"LIGHT", "ATMOSPHERE"})
+        prop = settings.attachment_prop
+        focused = bool(active and prop and prop.get("rrb_scene_id") == origin["rrb_scene_id"] and (active == prop or
+                       (active.get("rrb_prop_segment_id") and active.get("rrb_binding_owner") == prop.get("rrb_scene_object_id"))))
+        _draw_animation_list(layout, origin, settings, prop if focused else selected)
+        _draw_sounds(layout, context.scene, origin)
+        send = layout.row()
+        send.scale_y = 1.15
         send.operator("rrb.export_cinematic", text=tr("Отправить анимацию в Studio"), translate=False, icon="EXPORT")
+        if light_selected:
+            cinematic_lights.draw(layout, context, origin)
+        elif active and active.get("rrb_scene_role") == "VFX":
+            cinematic_vfx.draw(layout, context.scene, active)
+            cinematic_vfx_preview.settings(layout, context.scene)
+        elif focused:
+            header, binding = layout.panel("RRB_selected_prop", default_closed=False)
+            header.label(text=prop.name, translate=False, icon="CONSTRAINT_BONE")
+            if binding:
+                _draw_prop_binding(binding, origin, settings, prop)
+
+        if active and active.type == "ARMATURE":
+            control_rig.draw(layout, active)
+        _draw_camera(layout, context, origin, settings, bool(active and active == settings.camera))
+        _draw_events(layout, context.scene, origin)
+        _draw_actor_setup(layout, origin)
+        _draw_player(layout, settings)
+
+        primary = layout.column()
+        details = primary.box()
+        remaining = panel_counts(context.scene).bounds.get(origin["rrb_scene_id"], 0)
+        if remaining:
+            details.label(text=tr('Упрощённых деталей   ·   {}', remaining), translate=False, icon="INFO")
+        if origin.get("rrb_terrain_expected") and not role_objects(origin, "TERRAIN"):
+            details.label(text=tr("Terrain · подключите точный OBJ"), translate=False, icon="INFO")
+        row = details.row(align=True)
+        row.operator("rrb.attach_scene_obj", text=tr("Подключить OBJ / пакет"), translate=False, icon="MESH_DATA")
+        row.operator("rrb.enable_material_preview", text="", translate=False, icon="MATERIAL")
+        records = primary.box()
+        expanded = context.scene.rrb_cinematic_members
+        records.prop(context.scene, "rrb_cinematic_members", text=tr("Записи сцены"), translate=False, emboss=False,
+                     icon="TRIA_DOWN" if expanded else "TRIA_RIGHT")
+        if expanded:
+            _draw_member_records(records, origin, settings)
         primary.operator("rrb.cinematic_tool", text=tr("Показать / скрыть окружение"), translate=False, icon="HIDE_OFF").tool = "HIDE_ENV"
+        overlay = getattr(context.space_data, "overlay", None)
+        if overlay and hasattr(overlay, "show_relationship_lines"):
+            primary.prop(overlay, "show_relationship_lines", text=tr("Линии связей в 3D-виде"), translate=False)
         layout.prop(context.scene, "rrb_cinematic_help", text=tr("? Как сделать катсцену"), translate=False, icon="QUESTION", toggle=True)
         if context.scene.rrb_cinematic_help:
             box = layout.box()
@@ -2083,10 +2420,10 @@ class RRB_PT_Cinematic(bpy.types.Panel):
                 tr("4. От первого лица: смещение / поворот ниже."),
                 tr("   Положение / поворот → Ключ позы."),
                 tr("   Угол обзора (°) → Ключ угла обзора."),
-                tr("   Анимируйте Empty предмета вместо меша."),
-                tr("   Предмет в руке: значок кости → прикрепить."),
+                tr("   Выберите предмет в 3D и укажите кость."),
+                tr("   Выберите лампу → Каналы света."),
                 tr("   Другая кость → Прикрепить / сменить."),
-                tr("   Клик по предмету → G / R / S → Ключ позы."),
+                tr("   Предмет → G / R / S → I для ключа."),
                 tr("5. Задайте FPS и начало / конец таймлайна."),
                 tr("6. Экспорт здесь → импорт / просмотр в Studio."),
                 tr("Окружение возвращаться как анимация не будет."),
@@ -2094,7 +2431,9 @@ class RRB_PT_Cinematic(bpy.types.Panel):
                 box.label(text=text, translate=False)
         layout.prop(context.scene, "rrb_cinematic_advanced", text=tr("Дополнительно"), translate=False, icon="PREFERENCES", toggle=True)
         if context.scene.rrb_cinematic_advanced:
+            from .addon import draw_connected
             advanced = layout.box()
+            draw_connected(advanced)
             if settings.attachment_prop:
                 advanced.operator("rrb.prop_attachment", text=tr("Удалить всю привязку предмета"), translate=False, icon="X").action = "REMOVE"
             advanced.prop(context.scene.rrb_settings, "stud_scale", text=tr("Масштаб stud"), translate=False)
@@ -2119,13 +2458,15 @@ class RRB_PT_Cinematic(bpy.types.Panel):
                 tools.operator("rrb.cinematic_tool", text=label, translate=False).tool = tool
 
 
-CLASSES = (RRB_OT_TimelineEvent, RRB_OT_TimelineSound, RRB_CinematicBoneBinding, RRB_CinematicSettings, RRB_OT_RenameCinematic, RRB_OT_CinematicActorSource,
+CLASSES = (*cinematic_lights.CLASSES, cinematic_vfx.RRB_OT_VFX, vfx_groups.RRB_OT_VFXGroup,
+           cinematic_vfx_preview.RRB_OT_VFXMotion, cinematic_audio_preview.RRB_OT_PreviewEffect,
+           RRB_OT_TimelineEvent, RRB_OT_TimelineSound, RRB_CinematicBoneBinding, RRB_CinematicSettings, RRB_OT_RenameCinematic, RRB_OT_CinematicActorSource,
            RRB_OT_UseCinematicPlayer, RRB_OT_UseCinematicCamera, RRB_OT_KeyCameraStyle,
            RRB_OT_KeyCameraPose, RRB_OT_KeyCameraFOV, RRB_OT_CinematicFocus, RRB_OT_CinematicMember,
            RRB_OT_PropAttachment, RRB_OT_UseLookBone, cinematic_navigation.RRB_OT_CinematicLook,
            cinematic_navigation.RRB_OT_CinematicCameraView,
            RRB_OT_AnimateCinematicObject,
-           RRB_OT_ImportCinematic, RRB_OT_ОтклонитьCinematic, RRB_OT_CinematicTool,
+           RRB_OT_AddSceneMedia, RRB_OT_UpdateCinematic, RRB_OT_ImportCinematic, RRB_OT_ОтклонитьCinematic, RRB_OT_CinematicTool,
            RRB_OT_ExportCinematic, RRB_OT_AttachSceneOBJ, RRB_OT_PackSceneOBJ, RRB_PT_Cinematic)
 
 
@@ -2137,32 +2478,52 @@ def register(state_provider, log):
     bpy.types.Scene.rrb_cinematic_settings = PointerProperty(type=RRB_CinematicSettings)
     cinematic_camera.register()
     cinematic_props.register()
+    cinematic_lights.register()
+    cinematic_vfx_preview.register()
+    cinematic_audio_preview.register(state_provider)
     bpy.types.Scene.rrb_cinematic_help = BoolProperty(default=False)
     bpy.types.Scene.rrb_cinematic_advanced = BoolProperty(default=False)
     bpy.types.Scene.rrb_cinematic_members = BoolProperty(default=False)
     bpy.types.Scene.rrb_events_open = BoolProperty(default=False)
     bpy.types.Scene.rrb_sounds_open = BoolProperty(default=False)
+    bpy.types.Scene.rrb_sound_options = BoolProperty(default=False, options={"SKIP_SAVE"})
+    bpy.types.DOPESHEET_MT_marker.append(_sound_marker_menu)
     bpy.types.Scene.rrb_sound_page = IntProperty(default=1, min=1, options={"SKIP_SAVE"})
     bpy.types.Scene.rrb_event_page = IntProperty(default=1, min=1, options={"SKIP_SAVE"})
     # addon_utils.enable runs inside RestrictBlend: no active Scene or data.
     # The existing main-thread timer performs scene access once context is ready.
     _ui_restore_pending = True
     bpy.app.handlers.load_post.append(_restore_after_load)
+    bpy.app.handlers.depsgraph_update_post.append(_sync_ik_selection)
+    for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        if invalidate_display not in handlers:
+            handlers.append(invalidate_display)
 
 
 def unregister():
     global _pending, _state_provider, _log, _ui_restore_pending, _prop_edit, _binding_focus
+    for handlers in (bpy.app.handlers.depsgraph_update_post, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        if invalidate_display in handlers:
+            handlers.remove(invalidate_display)
     bpy.msgbus.clear_by_owner(_selection_owner)
+    for handler in list(bpy.app.handlers.depsgraph_update_post):
+        if handler.__module__ == __name__ and handler.__name__ == "_sync_ik_selection":
+            bpy.app.handlers.depsgraph_update_post.remove(handler)
+    control_rig.sync_pairs(getattr(bpy.context, "active_object", None), clear=True)
     _binding_focus = None
     clear_panel_cache()
     for handler in list(bpy.app.handlers.load_post):
         if handler.__module__ == __name__ and handler.__name__ == "_restore_after_load":
             bpy.app.handlers.load_post.remove(handler)
     cinematic_navigation.unregister()
+    bpy.types.DOPESHEET_MT_marker.remove(_sound_marker_menu)
+    cinematic_audio_preview.unregister()
+    cinematic_vfx_preview.unregister()
+    cinematic_lights.unregister()
     cinematic_props.unregister()
     cinematic_camera.unregister()
     for name in ("rrb_cinematic_settings", "rrb_cinematic_help", "rrb_cinematic_advanced", "rrb_cinematic_members",
-                 "rrb_events_open", "rrb_event_page", "rrb_sounds_open", "rrb_sound_page"):
+                 "rrb_events_open", "rrb_event_page", "rrb_sounds_open", "rrb_sound_options", "rrb_sound_page"):
         if hasattr(bpy.types.Scene, name):
             delattr(bpy.types.Scene, name)
     registration.unregister_classes(CLASSES)

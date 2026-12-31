@@ -96,6 +96,14 @@ assert(not world.workspace:FindFirstChild("RRB_RigPreview") and tipA.LocalTransp
 assert(tipA:GetAttribute("RRB_PartId") == "duplicate-import-id")
 controller.Seek(2)
 assert(world.workspace.RRB_RigPreview.TestRig.Root.Right.Tip.CFrame.Position.Y == 11)
+controller.loop=false
+controller.Play()
+run.Heartbeat:Fire(5)
+assert(controller.state=="STOPPED" and tipA.LocalTransparencyModifier==.25)
+controller.Seek(1)
+world.workspace.RRB_RigPreview:Destroy()
+run.Heartbeat:Fire(.1)
+assert(controller.state=="STOPPED" and tipA.LocalTransparencyModifier==.25)
 controller.Destroy()
 assert(not world.workspace:FindFirstChild("RRB_RigPreview") and #failures == 0)
 

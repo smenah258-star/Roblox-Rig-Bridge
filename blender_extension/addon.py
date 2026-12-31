@@ -25,7 +25,7 @@ from .bridge_server import (
 from .camera_export import export_camera_animation
 from .geometry import geometry_source
 from .rig_import import decode_metadata, import_rig, repair_legacy_mesh_parents
-from .studio_obj_import import replace_proxies_from_studio_obj
+from .studio_obj_import import replace_proxies_from_studio_obj, draw_obj_options, organized_path
 from . import cinematic_ui, control_rig, control_rig_r15
 from .cinematic_scene import repair_prop_parents
 from . import registration
@@ -148,6 +148,8 @@ def _process_import_queue() -> float | None:
             _log("INFO", tr('Меши существующих ригов привязаны к скелетам: {}', count))
     state = _ensure_state()
     redraw = cinematic_ui.restore_ui(bpy.context)
+    # Box selection and undo don't always publish bone selection changes.
+    control_rig.sync_active_pairs()
     redraw = cinematic_ui.follow_prop_control(bpy.context) or redraw
     if cinematic_ui.process_queue() or redraw:
         manager = getattr(bpy.context, "window_manager", None)
@@ -466,6 +468,11 @@ class RRB_OT_AttachStudioOBJ(bpy.types.Operator, ImportHelper):
         default="*.obj",
         options={"HIDDEN"},
     )
+    geometry_only: BoolProperty(default=False)
+    organize_files: BoolProperty(default=False, options={"SKIP_SAVE"})
+
+    def draw(self, context):
+        draw_obj_options(self)
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -473,11 +480,9 @@ class RRB_OT_AttachStudioOBJ(bpy.types.Operator, ImportHelper):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         try:
-            count = replace_proxies_from_studio_obj(
-                _reference_rig(context),
-                self.filepath,
-                log=_log,
-            )
+            rig = _reference_rig(context)
+            count = replace_proxies_from_studio_obj(rig, self.filepath, log=_log, geometry_only=self.geometry_only)
+            rig["rrb_exact_obj_filepath"] = organized_path(self)
         except Exception as exc:
             _log("ERROR", tr('Ошибка подключения OBJ: {}', ui_message(exc)))
             traceback.print_exc()
@@ -645,6 +650,13 @@ class RRB_OT_ValidateActiveRig(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def draw_connected(layout):
+    if _LISTENER is not None:
+        status = layout.row(align=True)
+        status.label(text=tr('Порт {}   ·   v{}', _LISTENER.port, ADDON_VERSION), translate=False)
+        status.operator("rrb.stop_server", text=tr("Отключить"), translate=False)
+
+
 class RRB_PT_MainPanel(bpy.types.Panel):
     bl_label = "Roblox Rig Bridge"
     bl_idname = "RRB_PT_main_panel"
@@ -656,15 +668,21 @@ class RRB_PT_MainPanel(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.rrb_settings
         sync_language(settings)
-        language = layout.row(align=True)
-        language.label(text=tr("Язык"), translate=False)
-        language.prop(settings, "language", expand=True, text="", translate=False)
+        cinematic = settings.workflow == "CINEMATIC"
+        if not cinematic:
+            language = layout.row(align=True)
+            language.label(text=tr("Язык"), translate=False)
+            language.prop(settings, "language", expand=True, text="", translate=False)
         modes = layout.row(align=True)
         modes.scale_y = 1.25
         modes.prop(settings, "workflow", expand=True, text=tr("Режим"), translate=False)
+        if cinematic:
+            modes.prop(settings, "language", text="", translate=False)
+            if _LISTENER is not None and context.scene.get("rrb_active_cinematic"):
+                return
         server = layout.box()
-        status = server.row(align=True)
         if _LISTENER is None:
+            status = server.row(align=True)
             status.label(text=tr('Нет связи   ·   {}', ADDON_VERSION), translate=False)
             status.prop(settings, "port", text=tr("Порт"), translate=False)
             server.operator("rrb.start_server", text=tr("Подключить Studio"), translate=False)
@@ -675,12 +693,11 @@ class RRB_PT_MainPanel(bpy.types.Panel):
                 for line in textwrap.wrap(reason, width=34):
                     server.label(text=line, translate=False)
         else:
-            status.label(text=tr('Порт {}   ·   v{}', _LISTENER.port, ADDON_VERSION), translate=False)
-            status.operator("rrb.stop_server", text=tr("Отключить"), translate=False)
-        armature = _selected_armature(context)
-        control_rig.draw(layout, armature)
+            draw_connected(server)
         if settings.workflow == "CINEMATIC":
             return
+        armature = _selected_armature(context)
+        control_rig.draw(layout, armature)
 
         if _PENDING_RIG is not None:
             pending = layout.box()

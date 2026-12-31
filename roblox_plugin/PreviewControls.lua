@@ -144,8 +144,12 @@ return function(parent: GuiObject, options: any): any
 		local length = if controller then controller.duration else duration
 		local time = if controller then controller.time else 0
 		local progress = if length and length > 0 then math.clamp(time / length, 0, 1) else 0
-		clock.Text = if length then string.format(t("%.2f с / %.2f с", "%.2f s / %.2f s"), time, length)
+		local caption = if length then string.format(t("%.2f с / %.2f с", "%.2f s / %.2f s"), time, length)
 			else t("Импортируйте анимацию для просмотра.", "Import an animation to preview.")
+		local marker = controller and controller.EventLabel and controller.EventLabel()
+		clock.TextWrapped = not marker
+		clock.TextTruncate = if marker then Enum.TextTruncate.AtEnd else Enum.TextTruncate.None
+		clock.Text = if marker then caption.."  ·  F5 · "..marker else caption
 		playButton.Text = if controller and controller.state == "PLAYING" then t("Ⅱ Пауза", "Ⅱ Pause") else t("▶ Пуск", "▶ Play")
 		stopButton.Text = t("■ Стоп", "■ Stop")
 		loopButton.Text = if loop then t("Повтор: вкл", "Loop: on") else t("Повтор: выкл", "Loop: off")

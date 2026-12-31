@@ -37,6 +37,50 @@ def main():
     scene_with_events = valid_scene()
     scene_with_events.update({k: sample[k] for k in ("scene_version","events","fps","duration","frame_start","frame_end")})
     events.validate(scene_with_events)
+    terrain = valid_scene()
+    terrain.update(actors=[], animated_props=[], cameras=[], export_camera=False, terrain_obj=True)
+    terrain["environment"]["nodes"] = []
+    validator.validate(terrain)
+    events.validate(dict(scene_with_events, terrain_obj=True))
+    axes = [1, 0, 0, 0, 0, -1, 0, 1, 0]
+    validator.validate(dict(terrain, studio_rotation=axes))
+    events.validate(dict(scene_with_events, studio_rotation=axes))
+    assert not validator.is_valid(dict(terrain, studio_rotation=[0, 0, 0, *axes]))
+    assert not validator.is_valid(dict(terrain, terrain_obj=1))
+    textured = valid_scene()
+    textured["vfx_textures"] = [dict(id="fx1", width=2, height=2, rgba_base64="AAAAAAAAAAAAAAAAAAAAAA==")]
+    textured["effects"] = [dict(id="blast", kind="ParticleEmitter", name="Blast", rate=0, enabled=False,
+                                local_transform=[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+                                preview=dict(texture_ref="fx1", spin=[-30, 30], squash=[[0, 0, 0]],
+                                    flipbook=dict(columns=2, rows=2, mode="OneShot", fps=[0, 0])))]
+    validator.validate(textured)
+    events.validate(dict(textured, scene_version=3, events=[dict(sample["events"][0], frame=textured["frame_start"])]))
+    textured["effects"][0]["preview"]["flipbook"]["rows"] = 0
+    assert not validator.is_valid(textured)
+    vfx = ROOT / "artifacts/cinematic_vfx_roundtrip.json"
+    if vfx.is_file():
+        isolated = json.loads(vfx.read_text(encoding="utf-8"))
+        validator.validate(isolated)
+        bad = deepcopy(isolated)
+        next(item for item in bad["effects"] if item["kind"] == "ParticleEmitter")["bursts"][0]["count"] = 0
+        assert not validator.is_valid(bad)
+    grouped = ROOT / "artifacts/cinematic_vfx_groups_roundtrip.json"
+    if grouped.is_file():
+        take = json.loads(grouped.read_text(encoding="utf-8"))
+        validator.validate(take)
+        take["effects"][0]["group"]["duration"] = 0
+        assert not validator.is_valid(take)
+    lights = ROOT / "artifacts/cinematic_lights_roundtrip.json"
+    if lights.is_file():
+        shot = json.loads(lights.read_text(encoding="utf-8"))
+        validator.validate(shot)
+        isolated = dict(shot, actors=[], animated_props=[], cameras=[], export_camera=False)
+        isolated.pop("player_start", None)
+        validator.validate(isolated)
+        events.validate(dict(isolated, scene_version=3, events=[dict(sample["events"][0], frame=shot["frame_start"])]))
+        bad = deepcopy(isolated)
+        bad["lights"][0]["keyframes"][0]["range"] = -1
+        assert not validator.is_valid(bad)
     assert not validator.is_valid(sample)
     assert not events.is_valid({**sample, "events": []})
     character = valid_scene()

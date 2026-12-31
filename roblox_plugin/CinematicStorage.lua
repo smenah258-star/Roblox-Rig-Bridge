@@ -27,6 +27,11 @@ assert(ok and typeof(data) == "table", bridgeText("Не удалось проч�
 return data
 ]==]
 
+function Storage.IsLoader(item: ModuleScript): boolean
+	local count,bytes=item:GetAttribute("RRB_ChunkCount"),item:GetAttribute("RRB_JsonBytes")
+	return type(count)=="number" and type(bytes)=="number" and item.Source==string.format(LOADER,count,bytes)
+end
+
 function Storage.Create(json: string, language: string?): ModuleScript
 	local function bridgeText(ru: string, en: string): string
 		return if language == "ru" then ru else en

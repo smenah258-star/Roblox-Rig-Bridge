@@ -156,11 +156,27 @@ n=#world.messages
 event:FireServer()
 assert(#world.messages==n,"Stale result accepted a request")
 scene:SetAttribute("RRB_LastResult",result.Name)
+n=#world.messages
+remote:FireServer("play",data.scene_id,true,"Anchor",true)
+assert(#world.messages==n,"The Studio-only UI action started a published game session")
 run.studio=true
 config.Module.Anchor=attachment
 world.time+=1
-remote:FireServer("play",data.scene_id,true,"Anchor")
+local observer=make("Player","Observer",viewer.Parent)
+local oldAudience=config.Module.Audience
+config.Module.Audience={viewer,observer}
+remote:FireServer("play",data.scene_id,true,"Anchor",true)
 close(latest()[4],attachment.WorldCFrame)
+assert(#world.messages==n+2,"The F5 launch did not reach both players")
+for i=n+1,n+2 do
+	local msg=world.messages[i]
+	assert(msg[2]=="start" and (msg[8].StudioClean==true)==(msg[1]==viewer),"Only the F5 initiator should lose their UI")
+end
+bridge.Stop(viewer)
+config.Module.Audience=oldAudience
+world.time+=1
+remote:FireServer("play",data.scene_id,true,"Anchor")
+assert(latest()[2]=="start" and latest()[8].StudioClean==nil,"Normal F5 launch inherited the clean view")
 bridge.Stop(viewer)
 run.studio=false
 

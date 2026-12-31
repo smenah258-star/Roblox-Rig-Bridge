@@ -1,6 +1,6 @@
 # Roblox Rig Bridge 1.3.0 · Результаты измерений
 
-Сравнение с `v1.2.0` на коммите `b118cd2`. [Плагин Studio](dist/RobloxRigBridge-1.3.0.rbxmx) · [Расширение Blender](dist/roblox_rig_bridge-1.3.0.zip) · [SHA-256](dist/SHA256SUMS)
+Сравнение с `v1.2.0` на коммите `b118cd2`. [Плагин Studio](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/dist/RobloxRigBridge-1.3.0.rbxmx) · [Расширение Blender](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/dist/roblox_rig_bridge-1.3.0.zip) · [SHA-256](https://github.com/smenah258-star/Roblox-Rig-Bridge/blob/v1.3.0/dist/SHA256SUMS)
 
 **Основной выигрыш дают участки, на которых часть персонажей, предметов или камер неподвижна.** На исходной сцене объём сократился на 43,9%. При непрерывном движении 16 ригов экономия составила 13,9%. Устойчивого ускорения обновления плотной сцены не обнаружено.
 

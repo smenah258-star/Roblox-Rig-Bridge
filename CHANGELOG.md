@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.6.0 · Lighting & VFX Update
+
+[Release notes](RELEASE_NOTES.md) · [All changes](CHANGES_1.6.0.md) · [Все изменения](CHANGES_1.6.0.ru.md) · [First shot](FIRST_SHOT.md) · [Первый эффект](FIRST_SHOT.ru.md)
+
+> [!WARNING]
+> Version 1.6.0 may still have many bugs. Start with a small test scene and back up your files. В 1.6.0 ещё может быть много ошибок. Сохраните копии файлов и начните с небольшой сцены.
+
+- Keep BillboardGui and SurfaceGui effects attached to the active camera visible during **Play without UI**. Show timed event names alongside the Edit preview clock without running game scripts.
+- Preserve the pivot of animated models across replication in F5. Capture loose part offsets on import or when upgrading an existing result with **Save for in-game playback**. Apply them only to private display copies.
+- Link individual Viewers and Camera markers to local BindableEvents in Studio. Preserve links on retiming and prevent slow initial setup from swallowing early cues.
+- Keep Blender object properties and standard animation channel names in English in both interface languages.
+- Show current folder counts in Studio. Report automatically included lamps and effects separately on transfer and list the first six nested VFX paths in the log.
+- Speed up viewport navigation with the Roblox sidebar open. Reuse scene lookups and particle positions on a stationary frame while beams and trails continue to follow the view.
+- Keep the Studio horizon automatically when the reference model is tilted or turned. **Update** also corrects unmodified scene origins. Authored local tracks and gameplay placement keep their original coordinate system.
+- Include a bounded Terrain surface in Exact OBJ. Set the area around the shot or a selected point, preview the ground and water separately in Blender and refresh the meshes without duplicating them.
+
+- Load accessible Studio effect images into Blender automatically and pack them into the saved file. Preview flipbooks, spinning particles, additive blending, scrolling beams and textured trails. Keep procedural previews for unavailable images.
+- Scrub approximate particles, beams and trails directly in Blender. Refresh motion for constraints or IK when needed. The viewport toggle leaves exports unchanged.
+- Create an editable four-emitter impact in Studio. Trigger groups with one Blender marker, stagger layers, set counts and durations, or override a single burst. Returning takes preserve group markers and individual keys.
+- Animate ParticleEmitter, Beam and Trail timing in Blender. Place one-shot bursts with Timeline markers and animate rate, beam widths or trail lifetime with native keys. Studio keeps the original visual settings and attachment endpoints.
+- Move a newly imported light relative to its Attachment or Bone with G and R. Alt-G and Alt-R reset its local offset. A lamp can move independently of other effects on the same mount.
+
+- Select animated objects at the top of the cutscene panel. Use Blender transforms and keying for props. Studio and Blender distinguish lamps from global Lighting and Atmosphere.
+- Add and edit ID cues through the Dope Sheet marker menu. Click a cue's frame to select its marker or linked strip.
+- Preserve hard camera cuts on isolated adjacent keys and Constant interpolation in cutscenes and single-rig camera exports.
+- Resolve duplicate MTL names using part IDs when possible. Both OBJ importers offer options to retain Blender materials and move a flat export into its own folder.
+- The Blender cutscene panel follows the selected light, atmosphere, prop or camera. Organize light channels without inserting keyframes and key one field with **I**. The sound panel explains which app plays ID markers.
+
+- Choose **Play without UI** in the Studio F5 panel to hide the interface for your own preview. Press **F1** to restore it during playback, or let the shot finish.
+- Update saved cutscenes from older releases without mistaking a previous version of the timeline for user code. Preserve edited modules and nested content. Actor names no longer hide playback objects such as `Bindings` or `Play`.
+- Click **Rename** with an empty field to edit the current name. Confirm with **Enter** or **Save name**. Long names now leave room for the copy suffix.
+- R6 IK hands can stay in place or follow the torso. Select both ends to move and rotate a bent limb together. Use **Update R6 controls** on a rig generated with 1.5.0.
+- Studio now plays cutscene preview sounds through the plugin window in Edit mode. In-game audio still uses SoundService.
+- Toggle relationship lines in the current Blender viewport. Playing a cutscene from a paused Studio preview now preserves face decal transparency.
+- Choose **Add to or update in Blender** in Studio, then **Add missing** or **Update** on the matching Blender shot. Existing animation is preserved. Sources keep stable visual IDs between Studio sessions.
+- [Lighting and Sounds](LIGHTING.md) are separate Studio categories. Add imported lamps, existing Lighting and Atmosphere settings and sound markers to an open Blender cutscene while preserving its animation. Create lamps in Studio and animate their properties and attachments in Blender.
+- [Timeline audio](TIMELINE.md#hear-an-id-marker-in-blender) uses local files first. For missing files, Studio can play selected, loaded Sounds in sync with Blender. The bridge sends timing and cue metadata. Audio files, file paths and keys stay out of the cutscene package.
+- Studio detects a shifted cutscene model before updating or previewing it. Finishing a preview or losing its temporary copy restores the originals. Reloading the plugin recovers saved visibility values from surviving preview folders.
+
+### Русский
+
+- Панель кат-сцены в Blender показывает настройки выбранной лампы, атмосферы, предмета или камеры. Каналы света можно открыть без записи ключей. Для ключа одного параметра нажмите **I** над полем. В панели звука указано, где можно услышать маркер по ID.
+
+- В панели F5 появилась кнопка **Пуск без интерфейса**. Интерфейс скрывается только у вас. Нажмите **F1**, чтобы вернуть его во время просмотра, или дождитесь конца сцены.
+- При обновлении кат-сцены из старой версии плагин распознаёт прежние служебные модули и сохраняет ручные изменения. Имена персонажей больше не перекрывают служебные объекты `Bindings` и `Play`.
+- Нажмите **Переименовать** с пустым полем, введите новое имя и нажмите **Enter** или **Сохранить имя**. При дублировании длинного названия остаётся место для номера копии.
+- Кисти IK на R6 можно оставить на месте или двигать за торсом. Выделите обе рамки, чтобы переместить или повернуть согнутую конечность целиком. Для рига из 1.5.0 нажмите **Обновить контроллеры R6**.
+- В режиме редактирования Studio звук предпросмотра теперь воспроизводится через окно плагина. В игре по-прежнему используется SoundService.
+- В Blender можно скрыть пунктирные линии связей в текущем окне 3D. При запуске игры из приостановленного предпросмотра Studio сохраняется исходная прозрачность лица.
+- В Studio нажмите **Дополнить или обновить в Blender**. В той же сцене Blender можно добавить забытые объекты или заодно обновить статичные детали. Анимация сохраняется, идентификаторы деталей переживают перезапуск Studio.
+- В Studio появились категории [Освещение и Звуки](LIGHTING.ru.md). В уже открытую кат-сцену Blender можно добавить лампы, настройки Lighting и Atmosphere и звуковые маркеры с сохранением анимации. Лампы создаются в Studio, их параметры и привязки анимируются в Blender.
+- [Звук на таймлайне](TIMELINE.ru.md#как-услышать-маркер-по-id-в-blender) работает с локальными файлами. Если файла нет, Studio может воспроизвести выбранный загруженный Sound по таймлайну Blender. Мост передаёт время и параметры маркеров. Аудиофайлы, пути и ключи доступа в пакет сцены не попадают.
+- Studio обнаруживает сдвиг модели до обновления и предпросмотра. При завершении показа и удалении временной копии плагин возвращает видимость оригиналов. При перезагрузке он восстанавливает её из уцелевших временных папок.
+
 ## 1.5.0 · Automatic Control Rig & Timeline Sounds
 
 This release follows 1.3.0 directly.

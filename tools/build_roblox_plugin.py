@@ -8,7 +8,7 @@ import argparse
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_PATH = PROJECT_ROOT / "roblox_plugin" / "RobloxRigBridge.server.lua"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 OUTPUT_PATH = PROJECT_ROOT / "dist" / f"RobloxRigBridge-{VERSION}.rbxmx"
 
 
@@ -28,9 +28,9 @@ require(script.StudioCinematicTest)({
     if "]]>" in source:
         raise RuntimeError("Plugin source contains a CDATA terminator")
     modules = []
-    for name in ("MeshGeometry", "StudioOBJ", "RigRetarget", "RigPreview", "PlaybackSettings", "PreviewControls", "CinematicScene", "CinematicRuntime", "CinematicValidation",
+    for name in ("MeshGeometry", "StudioOBJ", "StudioTerrain", "RigRetarget", "RigPreview", "PlaybackSettings", "PreviewControls", "CinematicScene", "CinematicRuntime", "CinematicValidation",
                  "CinematicTimeline", "CinematicOrigin", "CinematicPlayer",
-                 "CinematicPreview", "CinematicUI", "CinematicSelection", "CinematicStorage",
+                 "CinematicPreview", "CinematicUI", "CinematicSelection", "CinematicStorage", "CinematicImpact",
                  "CinematicPlayback", "CinematicService", "CinematicPlacement", "CinematicInstall", "CinematicClient", "CinematicServer", "CinematicTrigger"):
         module_source = (SOURCE_PATH.parent / f"{name}.lua").read_text(encoding="utf-8")
         if "]]>" in module_source:

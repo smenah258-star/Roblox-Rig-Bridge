@@ -5,7 +5,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from blender_extension.cinematic_archive import pack_geometry, open_geometry, obj_assets
+from blender_extension.cinematic_archive import pack_geometry, open_geometry, obj_assets, organize_obj
 from cinematic_samples import valid_scene
 
 
@@ -38,6 +38,40 @@ class GeometryPackageTests(unittest.TestCase):
         with open_geometry(self.obj) as (obj, scene):
             self.assertEqual(self.obj, obj)
             self.assertIsNone(scene)
+
+    def test_organize_flat_export_preserves_neighbors_and_shared_textures(self):
+        self.obj.write_text('mtllib Room.mtl')
+        (self.root / "Room.mtl").write_text('newmtl wall\nmap_Kd RrbidWall.png\nmap_Bump shared.png')
+        (self.root / "Other.mtl").write_text('map_Kd shared.png')
+        for name in ("RrbidWall.png", "shared.png", "unrelated.png"):
+            (self.root / name).write_bytes(name.encode())
+        result = organize_obj(self.obj)
+        self.assertEqual(self.root / "Room_RRB/Room.obj", result)
+        self.assertEqual(result, organize_obj(result))
+        self.assertEqual(len(obj_assets(result)[1]), 4)
+        self.assertFalse((self.root / "RrbidWall.png").exists())
+        self.assertTrue((self.root / "shared.png").exists())
+        self.assertEqual((self.root / "unrelated.png").read_bytes(), b"unrelated.png")
+        self.assertFalse((result.parent / "unrelated.png").exists())
+
+    def test_organize_refuses_existing_folder_and_rolls_back_partial_move(self):
+        with self.assertRaises(ValueError):
+            organize_obj(self.obj)  # Subdirectory layout is already organized.
+        self.obj.write_text('mtllib Room.mtl')
+        (self.root / "Room.mtl").write_text('map_Kd wall.png')
+        (self.root / "wall.png").write_bytes(b"image")
+        original = Path.rename
+        def fail_last(src, dst):
+            if src == self.obj:
+                raise PermissionError("injected lock")
+            return original(src, dst)
+        with patch.object(Path, "rename", fail_last), self.assertRaises(PermissionError):
+            organize_obj(self.obj)
+        self.assertEqual(len(obj_assets(self.obj)[1]), 3)
+        (self.root / "Room_RRB").mkdir()
+        with self.assertRaises(ValueError):
+            organize_obj(self.obj)
+        self.assertEqual(len(obj_assets(self.obj)[1]), 3)
 
     def test_missing_material_is_readable_and_keeps_prior_output(self):
         package = self.root / "Room.rrbscene"

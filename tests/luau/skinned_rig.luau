@@ -270,6 +270,34 @@ world.services.HttpService.JSONEncode = function()
 end
 local large, base = materials({"surface_maps", "geometry_gzip"})
 world.services.HttpService.JSONEncode = encode
+do
+	local live=image("live-vfx")
+	local function request(texture,object)
+		local source=world.instance("ParticleEmitter","Fire",mesh)
+		source.Texture=texture
+		if object then source.TextureContent={Object=object} end
+		return {source=source,preview={}}
+	end
+	local requests={request("flame"),request("flame"),request("private"),request("",live),request("",live),request("")}
+	local scene={kind="cinematic_scene", actors={}, environment={nodes={}}, animated_props={}}
+	local previous=released
+	core.prepare(scene,{"vfx_tracks_v1"},requests)
+	assert(not scene.vfx_textures and not reads.flame)
+	core.prepare(scene,{"vfx_textures_v1"},requests)
+	assert(#scene.vfx_textures==2 and reads.flame==1 and reads["live-vfx"]==1 and released==previous+1)
+	assert(requests[1].preview.texture_ref==requests[2].preview.texture_ref and requests[1].preview.texture_ref=="fx1")
+	assert(requests[3].preview.texture_missing and not requests[3].preview.texture_ref)
+	assert(requests[4].preview.texture_ref==requests[5].preview.texture_ref and requests[4].preview.texture_ref=="fx2")
+	assert(not requests[6].preview.texture_missing and not requests[6].preview.texture_ref)
+	assert(not scene.vfx_textures[1].byte_count)
+	world.services.HttpService.JSONEncode=function() return setmetatable({}, {__len=function() return 30*1024*1024 end}) end
+	local full={kind="cinematic_scene", actors={}, environment={nodes={}}, animated_props={}}
+	local over=request("over")
+	core.prepare(full,{"vfx_textures_v1"},{over})
+	world.services.HttpService.JSONEncode=encode
+	assert(not full.vfx_textures and over.preview.texture_missing and not reads.over)
+	print("RRB_VFX_TEXTURES_STUDIO_OK")
+end
 assert(#base == 1 and large.texture_ref == "fallback" and reads.normal == 1 and reads.values == 1,
 	"extra maps must not rely on compression to fit an already large scene")
 print("RRB_SURFACE_STUDIO_OK: surface, deduplication, live content, fallback and legacy receiver")

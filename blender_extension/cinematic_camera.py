@@ -25,7 +25,7 @@ STYLES = [
     ("FOLLOW", "За персонажем", "Следовать части выбранного рига; настраивайте смещение и поворот ниже", 2),
 ]
 
-_CHANNELS = {
+_OLD_CHANNELS = {
     "location": "Положение",
     "rotation_euler": "Поворот",
     "rotation_quaternion": "Поворот",
@@ -39,8 +39,11 @@ _CHANNELS = {
     OFFSETS["FOLLOW"][1]: "Слежение · поворот",
     "lens": "Объектив (мм)",
 }
-_BRIDGE_GROUPS = set(_CHANNELS.values()) | {"Камера — поза", "Камера — вид", "Камера — угол обзора"}
+_CHANNELS = {path: EN[name] for path, name in _OLD_CHANNELS.items()}
+_CHANNELS.update({"location": "Location", FOV_PATH: "FieldOfView", "lens": "Lens"})
+_BRIDGE_GROUPS = set(_OLD_CHANNELS.values()) | {"Камера — поза", "Камера — вид", "Камера — угол обзора"}
 _BRIDGE_GROUPS.update(EN.get(label, label) for label in tuple(_BRIDGE_GROUPS))
+_BRIDGE_GROUPS.update(_CHANNELS.values())
 
 
 def _rotation_path(camera):
@@ -63,7 +66,8 @@ def _channel_bags(animation):
         yield action
 
 
-def _group_channels(owner, paths, *, prepare):
+def group_channels(owner, paths, *, prepare, labels=_CHANNELS, known_groups=_BRIDGE_GROUPS, title="Камера"):
+    """Organize editable channels in this owner's slot, preserving custom groups."""
     animation = owner.animation_data
     if owner.library or (animation and animation.use_tweak_mode):
         return
@@ -71,7 +75,7 @@ def _group_channels(owner, paths, *, prepare):
         if not prepare or (animation and animation.nla_tracks):
             return
         animation = owner.animation_data_create()
-        animation.action = bpy.data.actions.new(owner.name + " · " + tr("Камера"))
+        animation.action = bpy.data.actions.new(owner.name + " · " + tr(title))
     action = animation.action
     if action.library or (getattr(action, "slots", ()) and not animation.action_slot):
         return
@@ -82,11 +86,11 @@ def _group_channels(owner, paths, *, prepare):
         for curve in list(bag.fcurves):
             path = curve.data_path
             existing.add((path, curve.array_index))
-            if path not in _CHANNELS or path in driven:
+            if path not in labels or path in driven:
                 continue
             current = curve.group
-            name = tr(_CHANNELS[path])
-            if current and (current.name == name or current.name not in _BRIDGE_GROUPS
+            name = labels[path]
+            if current and (current.name == name or current.name not in known_groups
                             or current.lock or current.mute):
                 continue
             group = bag.groups.get(name)
@@ -104,7 +108,7 @@ def _group_channels(owner, paths, *, prepare):
             continue
         value = owner.path_resolve(path)
         width = len(value) if not isinstance(value, (str, int, float)) else 1
-        name = tr(_CHANNELS[path])
+        name = labels[path]
         for index in range(width):
             if (path, index) in existing:
                 continue
@@ -125,9 +129,9 @@ def organize_channels(camera, *, prepare=False):
     if "rrb_cinematic_fov" in camera:
         paths.append(FOV_PATH)
     paths.append(STYLE_PROPERTY)
-    _group_channels(camera, paths, prepare=prepare)
+    group_channels(camera, paths, prepare=prepare)
     if "rrb_cinematic_fov" not in camera:
-        _group_channels(camera.data, ["lens"], prepare=prepare)
+        group_channels(camera.data, ["lens"], prepare=prepare)
 
 
 def _changed(camera, context):
@@ -138,17 +142,17 @@ def _changed(camera, context):
 
 def register():
     bpy.types.Object.rrb_cinematic_camera_style = localized_enum(
-        name=tr('Режим камеры'), items=STYLES, default="FREE", update=_changed,
+        name="Camera mode", items=STYLES, default="FREE", update=_changed,
         description=tr('В панели выберите вид на нужном кадре: ключ записывается сразу. Переключение происходит точно на кадре ключа'),
     )
     for style, default in (("FIRST_PERSON", (0, .15, -.55)), ("FOLLOW", (0, 1.5, 3))):
         position, rotation = OFFSETS[style]
         setattr(bpy.types.Object, position, FloatVectorProperty(
-            name=tr('Смещение (studs)'), default=default, update=_changed,
+            name="Offset", default=default, update=_changed,
             description=tr('Относительно головы / корня: X — вправо, Y — вверх, Z — назад. Ключи: курсор + I'),
         ))
         setattr(bpy.types.Object, rotation, FloatVectorProperty(
-            name=tr('Поворот от головы / корня'), subtype="EULER", default=(0, 0, 0), update=_changed,
+            name="Rotation", subtype="EULER", default=(0, 0, 0), update=_changed,
             description=tr('Независимый поворот привязанной камеры. Ключи: курсор + I'),
         ))
 
@@ -197,7 +201,7 @@ def set_style(origin, camera, style, actor=None, head_bone="", root_bone="", *, 
         curves = style_curves(camera)
         if not any(key.co.x < bpy.context.scene.frame_current for curve in curves for key in curve.keyframe_points):
             setattr(camera, STYLE_PROPERTY, previous)
-            camera.keyframe_insert(STYLE_PROPERTY, frame=bpy.context.scene.frame_start, group=tr(_CHANNELS[STYLE_PROPERTY]))
+            camera.keyframe_insert(STYLE_PROPERTY, frame=bpy.context.scene.frame_start, group=_CHANNELS[STYLE_PROPERTY])
     setattr(camera, STYLE_PROPERTY, style)
     if style == "FREE" and previous != "FREE":
         parent = camera.parent.matrix_world if camera.parent else Matrix.Identity(4)
@@ -271,11 +275,11 @@ def key_pose(camera):
                 basis = camera.matrix_basis.copy()
                 camera.matrix_basis = Matrix(pending["native_basis"])
                 for path in paths:
-                    camera.keyframe_insert(path, frame=bpy.context.scene.frame_start, group=tr(_CHANNELS[path]))
+                    camera.keyframe_insert(path, frame=bpy.context.scene.frame_start, group=_CHANNELS[path])
                 camera.matrix_basis = basis
     _continuous_rotation(camera, paths[1], frame)
     for path in paths:
-        camera.keyframe_insert(path, frame=frame, group=tr(_CHANNELS[path]))
+        camera.keyframe_insert(path, frame=frame, group=_CHANNELS[path])
     organize_channels(camera)
     if PENDING_FREE in camera:
         del camera[PENDING_FREE]
@@ -335,7 +339,7 @@ def key_fov(camera):
     animation = owner.animation_data
     if animation and any(curve.data_path == path for curve in animation.drivers):
         raise ValueError(tr('Угол обзора управляется вашим драйвером; ключуйте его источник'))
-    owner.keyframe_insert(path, frame=bpy.context.scene.frame_current, group=tr('Камера — угол обзора'))
+    owner.keyframe_insert(path, frame=bpy.context.scene.frame_current, group=_CHANNELS[path])
     owner.update_tag()
     bpy.context.view_layer.update()
 
@@ -582,7 +586,7 @@ def key_style(origin, camera, actor=None, head_bone="", root_bone="", *, desired
             entry = target_entry(origin, camera)
         configure_selection(origin, camera, actor, head_bone, root_bone, entry)
     setattr(camera, STYLE_PROPERTY, desired)
-    camera.keyframe_insert(STYLE_PROPERTY, frame=bpy.context.scene.frame_current, group=tr(_CHANNELS[STYLE_PROPERTY]))
+    camera.keyframe_insert(STYLE_PROPERTY, frame=bpy.context.scene.frame_current, group=_CHANNELS[STYLE_PROPERTY])
     organize_channels(camera)
     constant_style_keys(camera)
     if desired == "FREE" and PENDING_FREE in camera:
@@ -632,6 +636,36 @@ def player_binding(camera):
 
 def validate(camera):
     player_binding(camera)
+
+
+def authored_cuts(camera, start, end):
+    """Find cuts in the author's keys, never in the per-frame export samples."""
+    paths = {"location", _rotation_path(camera), "delta_location", "delta_rotation_euler",
+             "delta_rotation_quaternion", FOV_PATH, *OFFSETS["FIRST_PERSON"], *OFFSETS["FOLLOW"]}
+    cuts = set()
+    for owner, channels in ((camera, paths), (camera.data, {"lens"})):
+        animation = owner.animation_data
+        if not animation or not animation.action or animation.use_tweak_mode or not animation.action_influence:
+            continue
+        for bag in _channel_bags(animation):
+            for curve in bag.fcurves:
+                if (curve.data_path not in channels or curve.mute or (curve.group and curve.group.mute)
+                        or not curve.is_valid):
+                    continue
+                keys = curve.keyframe_points
+                for i in range(1, len(keys)):
+                    a, b = keys[i - 1], keys[i]
+                    frame = round(b.co.x)
+                    if not start < frame <= end or abs(frame - b.co.x) > .0001 or a.co.y == b.co.y:
+                        continue
+                    # A single pair on adjacent frames is the common Blender
+                    # editing gesture for a cut. A run of baked keys is motion.
+                    pair = (abs(a.co.x - (frame - 1)) < .0001
+                            and (i < 2 or keys[i - 2].co.x < frame - 2.0001)
+                            and (i + 1 == len(keys) or keys[i + 1].co.x > frame + 1.0001))
+                    if pair or a.interpolation == "CONSTANT":
+                        cuts.add(frame)
+    return cuts
 
 
 def transition_frames(cameras, start, end):

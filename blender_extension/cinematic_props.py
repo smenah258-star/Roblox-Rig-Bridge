@@ -128,14 +128,14 @@ def _target_set(prop, number):
 
 def register():
     bpy.types.Object.rrb_prop_actor = PointerProperty(type=bpy.types.Object)
-    bpy.types.Object.rrb_prop_target = localized_enum(name=tr('Целевой участник'), items=_target_items,
+    bpy.types.Object.rrb_prop_target = localized_enum(name="Target", items=_target_items,
         get=_target_get, set=_target_set)
-    bpy.types.Object.rrb_prop_bone = StringProperty(name=tr('Кость / часть тела'))
-    bpy.types.Object.rrb_prop_whole_scene = BoolProperty(name=tr('Всю сцену'), default=False,
+    bpy.types.Object.rrb_prop_bone = StringProperty(name="Bone / Body Part")
+    bpy.types.Object.rrb_prop_whole_scene = BoolProperty(name="Entire Scene", default=False,
         description=tr('Включено: постоянная привязка. Выключено: прикрепить / отпустить на текущем кадре'))
-    bpy.types.Object.rrb_prop_attached = FloatProperty(name=tr('Состояние привязки'), min=0, max=2, default=0,
+    bpy.types.Object.rrb_prop_attached = FloatProperty(name="Attachment State", min=0, max=2, default=0,
         update=lambda obj, context: obj.update_tag())
-    bpy.types.Object.rrb_prop_segment = FloatProperty(name=tr('Участок привязки'), min=0, default=0,
+    bpy.types.Object.rrb_prop_segment = FloatProperty(name="Attachment Segment", min=0, default=0,
         update=lambda obj, context: obj.update_tag())
 
 
@@ -211,7 +211,7 @@ def _key_transform(obj, frame, *, include_scale=False):
         obj.rotation_mode, "rotation_euler")
     paths = ("location", rotation, "scale") if include_scale else ("location", rotation)
     for path in paths:
-        obj.keyframe_insert(path, frame=frame, group=tr('Предмет — положение'))
+        obj.keyframe_insert(path, frame=frame, group="Prop Transform")
     return paths
 
 
@@ -430,10 +430,10 @@ def _switch(prop, segment, state, *, whole_scene=False):
     for path, value in ((SEGMENT, segment), (STATE, state)):
         if not whole_scene and frame > start and not any(
                 c.data_path == path and any(k.co.x < frame for k in c.keyframe_points) for c in _curves(prop)):
-            prop.keyframe_insert(path, frame=start, group=tr('Предмет — привязка'))
+            prop.keyframe_insert(path, frame=start, group="Prop Attachment")
         setattr(prop, path, value)
         if not whole_scene:
-            prop.keyframe_insert(path, frame=frame, group=tr('Предмет — привязка'))
+            prop.keyframe_insert(path, frame=frame, group="Prop Attachment")
             _constant(prop, {path})
     prop.update_tag()
     bpy.context.view_layer.update()
@@ -608,9 +608,9 @@ def set_offset(origin, prop, *, position=None, rotation=None, size=None):
         if prop.get("rrb_scene_role") != "PROP" or not all(0 < v < float("inf") for v in size):
             raise ValueError(tr("Выберите обычный предмет и задайте положительный масштаб"))
         if frame > start and not any(f < frame for f in keyed_frames(control, paths={"scale"})):
-            control.keyframe_insert("scale", frame=start, group=tr("Предмет — положение"))
+            control.keyframe_insert("scale", frame=start, group="Prop Transform")
         control.scale = size
-        control.keyframe_insert("scale", frame=frame, group=tr("Предмет — положение"))
+        control.keyframe_insert("scale", frame=frame, group="Prop Transform")
         control.update_tag()
         prop.update_tag()
         bpy.context.view_layer.update()

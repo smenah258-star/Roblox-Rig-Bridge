@@ -17,6 +17,7 @@ return function(deps: any)
 		local selected = selection:Get()
 		local restore = #selected == 1 and selected[1] == state.model
 		state.model:Destroy()
+		for _,mesh in state.resources do mesh:Destroy() end
 		if restore then
 			local live = {}
 			for _, object in state.before do
@@ -47,13 +48,14 @@ return function(deps: any)
 		return part
 	end
 
-	function api.Start(entries: {any}, filename: string)
+	function api.Start(entries: {any}, filename: string, terrain: any?)
 		assert(not pending, t("Сначала завершите предыдущий экспорт OBJ.", "Finish the previous OBJ export first."))
-		assert(#entries > 0, t("Нет деталей для OBJ.", "No parts to export."))
+		assert(#entries > 0 or terrain, t("Нет деталей для OBJ.", "No parts to export."))
 		local model = deps.newModel()
 		model.Name, model.Archivable = "RRB_OBJ_Preview", false
 		model:SetAttribute("RRB_ReferenceHelper", true)
-		pending = {model = model, before = selection:Get()}
+		local state = {model = model, before = selection:Get(), resources = {}}
+		pending = state
 		local ok, problem = pcall(function()
 			local seen = {}
 			for _, entry in entries do
@@ -65,15 +67,33 @@ return function(deps: any)
 				local part = copyVisual(entry.source, model)
 				part.Name, part.CFrame = name, entry.frame
 			end
+			local chunks=0
+			if terrain then
+				local function active() return pending==state end
+				local function progress(percent: number)
+					if active() then deps.onChange(true,0,percent) end
+				end
+				progress(0)
+				chunks=deps.buildTerrain(terrain,model,state.resources,active,progress)
+				assert(active(),t("Экспорт OBJ отменён.","OBJ export cancelled."))
+				if chunks==0 then
+					local message=t("В области нет поверхности Terrain. Проверьте начало сцены и радиус.",
+						"No Terrain surface in this area. Check the scene origin and radius.")
+					assert(#entries>0,message)
+					deps.warn(message)
+				end
+			end
 			model.Parent = deps.workspace
 			selection:Set({model})
-			deps.onChange(true, #entries)
+			deps.onChange(true, #entries+chunks)
 			deps.export(filename)
 		end)
+		if pending~=state then return false end
 		if not ok then
 			api.Finish()
 			error(problem, 0)
 		end
+		return true
 	end
 
 	return api

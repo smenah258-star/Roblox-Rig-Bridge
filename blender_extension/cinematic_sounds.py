@@ -10,6 +10,8 @@ EXAMPLE = "rbxasset://sounds/action_jump.mp3"
 LAND = "rbxasset://sounds/action_jump_land.mp3"
 FIELDS = {"name", "asset_id", "channel", "frame", "end_frame", "volume", "offset"}
 
+EXTRA = {"source_id", "speed", "looped"}
+
 
 def asset_id(value):
     if not isinstance(value, str):
@@ -37,7 +39,7 @@ def validate(payload, errors):
     previous = payload["frame_start"]
     for i, cue in enumerate(tracks):
         label = f"sounds[{i}]"
-        if not isinstance(cue, dict) or set(cue) != FIELDS:
+        if not isinstance(cue, dict) or not FIELDS <= set(cue) <= FIELDS | EXTRA:
             errors.append(label + ": invalid sound fields")
             continue
         if not _valid_name(cue["name"]) or not cue["asset_id"] or asset_id(cue["asset_id"]) != cue["asset_id"]:
@@ -49,6 +51,11 @@ def validate(payload, errors):
             errors.append(label + ": invalid sound frame range or order")
         else:
             previous = start
+        speed = cue.get("speed", 1.)
+        if (type(speed) not in (int, float) or not 0 < speed <= 20
+                or type(cue.get("looped", False)) is not bool
+                or ("source_id" in cue and (not isinstance(cue["source_id"], str) or not 1 <= len(cue["source_id"]) <= 160))):
+            errors.append(label + ": invalid Studio sound settings")
         for key, limit in (("offset", 86400), ("volume", 10)):
             x = cue[key]
             if type(x) not in (int, float) or not 0 <= x <= limit or not math.isfinite(x):
@@ -139,7 +146,7 @@ def collect(scene, origin):
             raise ValueError(tr("Уберите ретайминг и сдвиг аудио у звука {}.", row["name"]))
         if not scene.frame_start <= row["frame"] < row["end_frame"] <= scene.frame_end:
             raise ValueError(tr("Звук {} вне диапазона катсцены.", row["name"]))
-        result.append({k: row[k] for k in sorted(FIELDS)})
+        result.append({k: row[k] for k in sorted(FIELDS | (EXTRA & row.keys()))})
     if result:
         errors = []
         validate(dict(sounds=result, frame_start=scene.frame_start, frame_end=scene.frame_end), errors)
@@ -164,6 +171,7 @@ def _marker(scene, origin, name, cue, marker=None):
     else:
         marker.name, marker.frame = title, cue["frame"]
     store[serial] = {k: cue[k] for k in ("asset_id", "volume", "offset", "channel", "length")}
+    store[serial].update({k: cue[k] for k in EXTRA if k in cue})
     return marker
 
 
@@ -223,6 +231,8 @@ def add(scene, origin, name, asset, frame, volume=1.0, channel="VISUAL", offset=
         raise ValueError(tr("В сцене больше {} звуков.", MAX_SOUNDS))
     cue = dict(name=name, asset_id=asset_id(asset), frame=frame, channel=channel,
                volume=volume, offset=offset, length=length)
+    if edit and asset_id(asset) == edit["asset_id"]:
+        cue.update({k: edit[k] for k in EXTRA if k in edit})
     if existing is not None:
         if (existing.type != "SOUND" or existing.get("rrb_audio_scene")
                 or not any(s == existing for s in _strips(scene.sequence_editor))):

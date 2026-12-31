@@ -1,6 +1,6 @@
 # Automatic Control Rig
 
-[Русский](CONTROLS.ru.md) · [Install both components](README.md#install-150) · [Add a sound](TIMELINE.md#timeline-sounds)
+[Русский](CONTROLS.ru.md) · [Install both components](README.md#install-160) · [Add a sound](TIMELINE.md#timeline-sounds)
 
 Try a short shot where a character picks up a sword. **IK** lets you place a hand or a foot at a target. **FK** lets you rotate a limb from the shoulder or hip. Each limb has its own switch.
 
@@ -25,20 +25,24 @@ Try a short shot where a character picks up a sword. **IK** lets you place a han
 
 **R6** has rigid one-piece limbs. Select the lower frame and press **R**, then **Z**, to twist the block around its length. The upper frame only moves. Shift-select both frames and use **G** to carry them together or **R** with **Median Point** to rotate around their midpoint.
 
-**R15** has separate elbows, knees, hands and feet. Turn the upper torso outline with **R**. In **IK Hands**, choose **Stay Put** to rest a hand on a table or **Follow Torso** to hold a sword in front of the chest. The switch keeps the current pose and can be keyed. It affects both IK hands and their poles. FK arms always follow the torso. If a target is out of reach the limb straightens.
+Press **I** with both frames selected to key the bend direction along with the two targets. Blender includes the `RRB.Pair` helper in the selection. For R6 controls created in 1.5.0, select the armature and click **Update R6 controls** once.
+
+**R15** has separate elbows, knees, hands and feet. Turn the upper torso outline with **R**.
+
+**R6 and R15.** In **IK Hands**, choose **Stay Put** to rest a hand on a table or **Follow Torso** to hold a sword in front of the chest. The switch keeps the current pose and can be keyed. It affects both IK hands and their poles. FK arms always follow the torso. If a target is out of reach the limb straightens.
 
 ## Pick up the sword
 
-1. Add the sword as a moving prop in Studio and import the scene in Blender. Open **Moving props** and click the bone icon next to **Animate**.
-2. At the pickup frame choose **Target participant** and **Bone / body part**. The right hand control `RRB.IK.Arm.R` resolves to `Right Arm` on R6 or `RightHand` on R15, so the sword stays attached through IK/FK changes.
-3. Leave **Whole scene** off for a pickup. Click **Attach / change**. Use **G** and **R** directly in the viewport to adjust the grip, then **Key pose**.
-4. To pass the sword, move to the handoff frame, select the other hand and click **Attach / change** again. To drop it, choose **Release** and animate its path. **Attachment keys** shows the timing.
+1. Add the sword as a moving prop in Studio and import the scene into Blender. Choose the sword in the viewport or in **Animated objects** to show its attachment controls.
+2. At the pickup frame choose **Target** and **Bone / Body Part**. The right hand control `RRB.IK.Arm.R` resolves to `Right Arm` on R6 or `RightHand` on R15, so the sword stays attached through IK/FK changes.
+3. Leave **Entire Scene** off for a pickup. Click **Attach / change**. Use **G** and **R** directly in the viewport to adjust the grip, then press **I** in the viewport.
+4. To pass the sword, move to the handoff frame, select the other hand and click **Attach / change** again. To drop it, choose **Release** and animate its path. The small action icon beside the attachment button shows the timing.
 
 ## Use a different rig
 
 Already have a custom IK/FK rig? Keep your original Blender file. In Cinematic Mode you can change the source of one actor without rebuilding the whole shot.
 
-1. In **Cutscene cast**, find the actor and click **Source and bones**.
+1. In **Rigs and bones**, find the actor and click **Source and bones**.
 2. Under **Blender armature**, choose the skeleton that moves the body parts. For example, if a control rig drives a second armature with the Roblox joints, choose that second armature.
 3. Check the suggested matches. Assign missing bones individually. Use **Skip** only for optional parts you intend to leave out. Each mapped part needs its own bone.
 4. Confirm, scrub the timeline and check the wrists, feet, prop and camera. Use **Original rig** to restore the imported source. Changing the source keeps the animation on its original armature.

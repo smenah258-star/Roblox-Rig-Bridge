@@ -714,6 +714,8 @@ def validate_camera_animation_payload(payload: Any) -> ValidationResult:
         else:
             previous_time = float(time_value)
         _cframe(keyframe.get("cframe"), f"{path}.cframe", result)
+        if "cut" in keyframe and not isinstance(keyframe["cut"], bool):
+            result.errors.append(f"{path}.cut: camera cuts must be boolean")
         fov = keyframe.get("field_of_view")
         if not _is_number(fov) or not 1.0 <= float(fov) <= 120.0:
             result.errors.append(

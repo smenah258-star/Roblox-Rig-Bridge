@@ -176,6 +176,13 @@ def export_camera_animation(
     if frame_end < frame_start:
         raise ValueError("Scene frame range is invalid")
     frames = sample_frames(frame_start, frame_end, int(sample_step), max_samples=MAX_SCENE_SAMPLES)
+    from .cinematic_camera import authored_cuts
+    cuts = authored_cuts(camera_object, frame_start, frame_end)
+    if cuts and sample_step > 1:
+        frames = sorted(set(frames) | cuts | {frame - 1 for frame in cuts})
+        if len(frames) > MAX_SCENE_SAMPLES:
+            from .ui_language import tr
+            raise ValueError(tr("На таймлайне больше {} отсчётов. Уменьшите диапазон или увеличьте шаг экспорта.", MAX_SCENE_SAMPLES))
 
     fps = float(scene.render.fps) / float(scene.render.fps_base)
     previous_frame = scene.frame_current
@@ -211,6 +218,7 @@ def export_camera_animation(
                     "frame": frame,
                     "cframe": _components(exported, stud_scale),
                     "field_of_view": round(field_of_view, 6),
+                    **({"cut": True} if frame in cuts else {}),
                 }
             )
     finally:

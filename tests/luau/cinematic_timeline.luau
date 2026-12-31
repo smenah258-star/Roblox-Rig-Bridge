@@ -94,6 +94,13 @@ close(alpha,0)
 a,b,alpha=Timeline.Interval(roundedCut,32/30-1e-6)
 check(a==roundedCut[1], "Timestamp tolerance advanced a real pre-cut sample")
 close(alpha,0)
+local adjacent={{time=118/30},{time=119/30,cut=true},{time=120/30}}
+for _,f in {118,118.25,118.5,118.999} do
+	a,b,alpha=Timeline.Interval(adjacent,f/30)
+	check(a==adjacent[1] and alpha==0, "Blended camera pose during an adjacent-frame cut")
+end
+a,b,alpha=Timeline.Interval(adjacent,119.5/30)
+check(a==adjacent[2] and math.abs(alpha-.5)<1e-6, "Smooth interpolation must resume after the cut")
 
 -- The injected session models visible participants and camera ownership.
 -- Production uses the same controller with disposable Studio clone geometry.
@@ -172,8 +179,11 @@ connected(4)
 close(preview.time,.6)
 preview.loop = false
 connected(8)
-close(preview.time,1)
-check(preview.state == "PAUSED", "End should display last frame")
+close(preview.time,0)
+check(preview.state == "STOPPED" and not visible and camera.cframe == 123, "Natural finish left originals hidden")
+preview.Seek(preview.duration)
+connected(3)
+check(preview.state == "PAUSED" and visible and preview.time==1, "Explicit last-frame seek should hold the pose")
 preview.Play()
 close(preview.time,0)
 failApply = true
@@ -185,6 +195,24 @@ preview.Play()
 check(preview.state == "STOPPED" and not visible and #errors == 2, "Partial Begin leaked preview")
 preview.Destroy()
 check(disconnected == 1, "Preview did not disconnect its clock")
+failBegin=false
+
+do
+	local clip=require("../../artifacts/cinematic_events_roundtrip")
+	local test=factory.New(clip,"virtual-frame",{})
+	check(not test.EventLabel(),"Stopped preview displayed an event")
+	local seconds=(27-clip.frame_start)/clip.fps
+	test.Seek(seconds)
+	check(test.EventLabel()=="Hit +1","Missing simultaneous event markers")
+	test.Seek(seconds+2/clip.fps)
+	check(not test.EventLabel(),"Scrubbing kept a previous event on screen")
+	test.Seek(0)
+	check(test.EventLabel()=="Grab","Rewinding lost frame zero")
+	test.Play()
+	connected(seconds+0.1)
+	check(test.EventLabel()=="Hit +1","Playing skipped a marker between UI refreshes")
+	test.Destroy()
+end
 
 local restoreErrors = {}
 local badCleanup = Timeline.New(1, {

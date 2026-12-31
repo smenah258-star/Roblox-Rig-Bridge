@@ -6,12 +6,10 @@ from mathutils import Matrix, Vector
 
 from . import control_rig as base
 from .control_rig import ROOT, MASTER, BODY, HEAD, TAG15, IK_NAME, _name, _local, _close
+from .control_rig import ARM_SPACE, CHEST_SPACE, FOLLOW, _set_rotation, switch_follow
 from .ui_language import tr
 
 CHEST = "RRB.Chest"
-ARM_SPACE = "RRB.ArmSpace"
-CHEST_SPACE = "RRB.ChestSpace"
-FOLLOW = "RRB • Follow Torso"
 CORE = {ROOT: None, "LowerTorso": ROOT, "UpperTorso": "LowerTorso", "Head": "UpperTorso"}
 HANDLES = {MASTER: ROOT, BODY: "LowerTorso", CHEST: "UpperTorso", HEAD: "Head"}
 CHAINS = {limb: (side + "Upper" + kind, side + "Lower" + kind,
@@ -127,19 +125,6 @@ def _pole_point(a, b, c, limb, side):
     return centre + bend * span
 
 
-def _arm_space(bones):
-    chest = bones[CHEST]
-    for name, parent in ((ARM_SPACE, MASTER), (CHEST_SPACE, CHEST)):
-        bone = bones.new(name)
-        bone.use_deform = False
-        bone.head, bone.tail, bone.roll = chest.head, chest.tail, chest.roll
-        bone.parent = bones[parent]
-    for limb in CHAINS:
-        if limb.endswith("Arm"):
-            for kind in ("IK", "Pole"):
-                bones[_name(kind, limb)].parent = bones[ARM_SPACE]
-
-
 def _offset_links(bones, limb, a, b, c, side):
     """Solve the two links in their hinge plane, keeping the real pivot offsets."""
     guide = bones[_name("Plane", limb)]
@@ -228,7 +213,7 @@ def _build(actor, names, scale, floor):
         copy("RRB.Tip." + parts[2], parts[2], goal.name)
         if side:
             _offset_links(bones, limb, a, b, c, side)
-    _arm_space(bones)
+    base._arm_space(bones, CHEST, "Pole")
     return controls
 
 
@@ -279,17 +264,11 @@ def _follow(actor, owner, target, kind="COPY_TRANSFORMS"):
     return constraint
 
 
-def _wire_spaces(actor):
-    switch = _follow(actor, ARM_SPACE, CHEST_SPACE)
-    switch.name = FOLLOW
-    switch.influence = 0
-
-
 def _wire(actor, names, controls, widgets):
     base._display(actor, controls, widgets, articulated=True)
     pose = actor.pose.bones
 
-    _wire_spaces(actor)
+    base._wire_spaces(actor)
     for part in CORE:
         _follow(actor, names[part], "RRB.Follow." + part)
     for limb, parts in CHAINS.items():
@@ -329,18 +308,6 @@ def _switch(actor, limb):
         except KeyError:
             pass
     raise ValueError(tr("Не найдены контроллеры R15. Проверьте имена костей."))
-
-
-def _set_rotation(p, local):
-    q = local.to_quaternion()
-    if p.rotation_mode == 'QUATERNION':
-        if q.dot(p.rotation_quaternion) < 0:
-            q.negate()
-        p.rotation_quaternion = q
-    elif p.rotation_mode == 'AXIS_ANGLE':
-        p.rotation_axis_angle = (q.angle, *q.axis)
-    else:
-        p.rotation_euler = q.to_euler(p.rotation_mode, p.rotation_euler)
 
 
 def _match(actor, names, limb, switch, use_ik, keyed):
@@ -427,48 +394,6 @@ def switch_mode(actor, limb, use_ik):
     if actor != bpy.context.active_object:
         base._activate(actor)
     base.select_control(actor, _name("IK", limb) if use_ik else _fk(CHAINS[limb][0]))
-
-
-def switch_follow(actor, follow):
-    """Switch both IK hands and their poles without editing any of their keys."""
-    if not actor or not actor.get(TAG15) or ARM_SPACE not in actor.pose.bones:
-        raise ValueError(tr("Не найдены контроллеры R15. Проверьте имена костей."))
-    pose = actor.pose.bones
-    space = pose[ARM_SPACE]
-    switch = space.constraints[FOLLOW]
-    scene, anim = bpy.context.scene, actor.animation_data
-    update = bpy.context.view_layer.update
-    update()
-    previous = switch.influence
-    if (previous >= .5) == follow:
-        return
-    keyed = scene.tool_settings.use_keyframe_insert_auto or bool(anim and anim.action)
-    if keyed and (scene.frame_subframe or (anim and (anim.use_tweak_mode or anim.nla_tracks))):
-        raise ValueError(tr("Для смены привязки рук выберите целый кадр вне NLA."))
-    # Only write the inactive parent. Both parents share the same rest frame.
-    target = pose[CHEST_SPACE] if follow else space
-    current = space.matrix.copy()
-    local = _local(target, current)
-    channels = ("location", base._rotation_channel(target))
-    saved = {target.name: {prop: tuple(getattr(target, prop)) for prop in channels}}
-    target.location = local.translation
-    _set_rotation(target, local)
-    switch.influence = float(follow)
-    update()
-    if not _close(space.matrix, current, .0001 * max(1., actor["rrb_stud_scale"])):
-        switch.influence = previous
-        for prop, value in saved[target.name].items():
-            setattr(target, prop, value)
-        update()
-        raise ValueError(tr("Не удалось сохранить положение кистей."))
-    if keyed:
-        base._key_switch(actor, switch, previous, [(target, prop) for prop in channels], saved)
-        paths = {target.path_from_id(prop) for prop in channels}
-        for curve in base._curves(actor):
-            if curve.data_path in paths:
-                for key in curve.keyframe_points:
-                    key.interpolation = 'CONSTANT'
-                curve.update()
 
 
 def generate(actor):
@@ -582,15 +507,7 @@ def draw(layout, actor):
             op = row.operator("rrb.switch_r15", text="IK" if use_ik else "FK",
                               translate=False, depress=active == use_ik)
             op.actor, op.limb, op.use_ik = actor.name, limb, use_ik
-    space = actor.pose.bones.get(ARM_SPACE)
-    if space and FOLLOW in space.constraints:
-        following = space.constraints[FOLLOW].influence >= .5
-        row = box.row(align=True)
-        row.label(text=tr("Кисти IK"), translate=False)
-        for state, title in ((False, tr("На месте")), (True, tr("За торсом"))):
-            op = row.operator(RRB_OT_ArmFollowR15.bl_idname, text=title,
-                              translate=False, depress=following == state)
-            op.actor, op.follow = actor.name, state
+    base._draw_follow(box, actor, RRB_OT_ArmFollowR15.bl_idname)
     poles = actor.data.collections_all.get(base.POLES)
     if poles:
         box.prop(poles, "is_visible", text=tr("Показать полюса IK"), translate=False)

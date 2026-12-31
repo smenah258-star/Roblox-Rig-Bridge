@@ -17,7 +17,7 @@ from blender_extension.cinematic_scene import (
     import_cinematic_scene, add_camera, adopt_camera, export_cinematic_animation,
     member_records, missing_camera_ids, remember_member_names, role_objects, validate_blender_scene, _vertical_fov,
 )
-from blender_extension.camera_export import _part_pose_builder
+from blender_extension.camera_export import _part_pose_builder, export_camera_animation
 from blender_extension.cinematic_navigation import LookSession
 from blender_extension.rig_import import import_rig, decode_metadata
 from blender_extension.player_placeholder import player_placeholder_payload
@@ -39,6 +39,35 @@ def curves(owner):
     action = owner.animation_data.action
     return [curve for layer in action.layers for strip in layer.strips for bag in strip.channelbags
             if bag.slot_handle == owner.animation_data.action_slot.handle for curve in bag.fcurves]
+
+
+def check_adjacent_cuts():
+    shot = valid_scene()
+    shot.update(scene_id="adjacent-cuts", actors=[], animated_props=[],
+                frame_start=105, frame_end=147, duration=42/30)
+    origin = import_cinematic_scene(shot)
+    scene = bpy.context.scene
+    camera, = role_objects(origin, "CAMERA")
+    for frame, value in ((105, -2), (118, 0), (119, 12), (129, 14), (130, 15), (131, 16)):
+        camera.location.x = value
+        camera.keyframe_insert("location", frame=frame)
+    for frame, angle in ((123, .2), (124, 1.2)):
+        camera.rotation_euler.z = angle
+        camera.keyframe_insert("rotation_euler", frame=frame)
+    for frame, fov in ((132, 45.), (133, 80.), (142, 90.)):
+        camera["rrb_cinematic_fov"] = fov
+        camera.keyframe_insert(camera_tools.FOV_PATH, frame=frame)
+    fov_curve = next(c for c in curves(camera) if c.data_path == camera_tools.FOV_PATH)
+    fov_curve.keyframe_points[1].interpolation = "CONSTANT"
+    scene.frame_set(115)
+    for step in (1, 7):
+        for data in (export_cinematic_animation(origin, sample_step=step)["cameras"][0],
+                     export_camera_animation(camera, mode="WORLD", armature_object=None, stud_scale=.28, sample_step=step)):
+            keys = data["keyframes"]
+            assert [k["frame"] for k in keys if k.get("cut")] == [119, 124, 133, 142]
+            assert {118, 123, 132, 141} <= {k["frame"] for k in keys}
+            assert scene.frame_current == 115
+    print("RRB_CUT_OK: isolated adjacent keys, constant FOV, dense motion, sparse sampling and both exports")
 
 
 def check_free_look():
@@ -92,10 +121,15 @@ def check_free_look():
 def check_channels(origin):
     camera = add_camera(origin, "Dope Sheet")
     scene = bpy.context.scene
-    scene.rrb_cinematic_settings.camera = camera
+    from blender_extension import cinematic_ui
+    original = scene.camera
+    scene.rrb_settings.workflow = "CINEMATIC"
+    scene.rrb_cinematic_settings.camera = None
+    cinematic_ui._selection_changed()
+    assert scene.rrb_cinematic_settings.camera == camera and scene.camera == original
     initial = curves(camera)
     assert all(not f.keyframe_points for f in initial)
-    assert {f.group.name for f in initial} == {"Положение", "Поворот", "Вид камеры", "Угол обзора (°)"}
+    assert {f.group.name for f in initial} == {"Location", "Rotation", "Camera mode", "FieldOfView"}
     # Recreate an older Action with all nine channels in the same group.
     camera.animation_data_clear()
     for frame in (1, 12.5, 28):
@@ -112,10 +146,10 @@ def check_channels(origin):
         assert bpy.ops.rrb.cinematic_focus(target="CAMERA") == {"FINISHED"}
         assert keyed() == before and len(curves(camera)) == 12
     groups = {f.data_path: f.group.name for f in curves(camera)}
-    assert groups["location"] == "Положение" and groups["rotation_euler"] == "Поворот"
-    assert groups["scale"] == "Масштаб" and groups['["other"]'] == "Keep"
-    assert groups[camera_tools.FOV_PATH] == "Угол обзора (°)"
-    assert groups[camera_tools.STYLE_PROPERTY] == "Вид камеры"
+    assert groups["location"] == "Location" and groups["rotation_euler"] == "Rotation"
+    assert groups["scale"] == "Scale" and groups['["other"]'] == "Keep"
+    assert groups[camera_tools.FOV_PATH] == "FieldOfView"
+    assert groups[camera_tools.STYLE_PROPERTY] == "Camera mode"
     for frame, value in ((2, 50.), (15, 80.)):
         scene.frame_set(frame)
         camera["rrb_cinematic_fov"] = value
@@ -189,7 +223,7 @@ def check_camera_replacement():
     assert props.keyed_frames(camera.data) - props.keyed_frames(camera) == {12.5}
     assert bpy.ops.rrb.cinematic_focus(target="CAMERA") == {"FINISHED"}
     assert bpy.context.view_layer.objects.active == camera
-    assert next(f for f in curves(data) if f.data_path == "lens").group.name == "Объектив (мм)"
+    assert next(f for f in curves(data) if f.data_path == "lens").group.name == "Lens"
     scene.frame_set(12, subframe=.5)
     assert (scene.frame_current, scene.frame_subframe) == (12, .5)
 
@@ -472,6 +506,7 @@ try:
         bpy.context.scene.frame_set(48)
         close(world(camera), before)
     check_camera_replacement()
+    check_adjacent_cuts()
     check_free_look()
     print("RRB_CINEMATIC_CAMERA_OK: camera keys, native lens, far rotated origin, reload and managed replacement records")
 finally:

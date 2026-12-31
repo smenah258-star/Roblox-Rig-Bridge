@@ -4,7 +4,7 @@
 	<Item class="Script" referent="RBX_ROBLOX_RIG_BRIDGE">
 		<Properties>
 			<ProtectedString name="Source"><![CDATA[--!strict
--- Roblox Rig Bridge 1.5.0
+-- Roblox Rig Bridge 1.6.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -192,13 +192,13 @@ function Runtime.Play(animationOrName: any, target: Instance?, options: any?): a
 	activePlayback = playback
 
 	local function applyFrame(elapsed: number)
-		while frameIndex < #frames - 1 and frames[frameIndex + 1].time <= elapsed do
+		while frameIndex < #frames and frames[frameIndex + 1].time <= elapsed + 1e-9 do
 			frameIndex += 1
 		end
 		local first = frames[frameIndex]
 		local second = frames[math.min(frameIndex + 1, #frames)]
 		local span = second.time - first.time
-		local alpha = if span > 1e-9 then math.clamp((elapsed - first.time) / span, 0, 1) else 0
+		local alpha = if span > 1e-9 and not second.cut then math.clamp((elapsed - first.time) / span, 0, 1) else 0
 		local relative = frameCFrame(first):Lerp(frameCFrame(second), alpha)
 		camera.CFrame = if data.mode == "WORLD"
 			then relative
@@ -1005,7 +1005,47 @@ local function newVisualBatch(warnings: {string}, cache: any)
 	return {read = read, textures = textures, clothing = clothing}
 end
 
-local function prepareGeometry(payload: any, capabilities: {string}): string
+-- Keep engine objects and credentials out of the packet. Reuse a single read (or
+-- denial) per source. Texture references are scoped to this send, like geometry.
+local function prepareVFXTextures(payload: any, requests: {any}): (number,number)
+	local textures,seen={},{}
+	local skipped=0
+	local room=MAX_BODY_BYTES-#HttpService:JSONEncode(payload)-4096-#requests*64
+	local function read(source: any)
+		local uri,candidates=imageSource(source,"Texture","TextureContent")
+		if not uri then return nil end
+		local key:any=uri
+		local ok,object=pcall(function() return candidates[1].content.Object end)
+		if ok and object then key=object
+		elseif uri=="" then key=source end
+		if seen[key]~=nil then return seen[key] end
+		seen[key]=false
+		if #textures>=32 or room<128 then return false end
+		local ref="fx"..tostring(#textures+1)
+		local texture=extractTexturePixels(source:GetFullName(),ref,candidates,{})
+		if not texture or texture.width>1024 or texture.height>1024 then return false end
+		local cost=#texture.rgba_base64+100
+		if cost>room then return false end
+		room-=cost
+		texture.byte_count=nil
+		table.insert(textures,texture)
+		seen[key]=ref
+		return ref
+	end
+	for _,request in requests do
+		local ok,ref=pcall(read,request.source)
+		if ok and ref then
+			request.preview.texture_ref=ref
+		elseif not ok or ref==false then
+			request.preview.texture_missing=true
+			skipped+=1
+		end
+	end
+	if #textures>0 then payload.vfx_textures=textures end
+	return #textures,skipped
+end
+
+local function prepareGeometry(payload: any, capabilities: {string}, vfxRequests: {any}?): string
 	local exact, proxy, reused, images, missingWeights = 0, 0, 0, 0, 0
 	local references = table.find(capabilities, "geometry_ref") ~= nil
 	local pending = {}
@@ -1068,7 +1108,17 @@ local function prepareGeometry(payload: any, capabilities: {string}): string
 			surfaceRequests[textures] = nil
 		end
 	end
+	local fallback=0
+	if vfxRequests and #vfxRequests>0 and table.find(capabilities,"vfx_textures_v1") then
+		local count,failed=prepareVFXTextures(payload,vfxRequests)
+		images+=count
+		fallback=failed
+	end
 	local summary = string.format(t("Меши %d  ·  Повторы %d  ·  Текстуры %d", "Meshes %d  ·  Reused %d  ·  Textures %d"), exact, reused, images)
+	if fallback>0 then
+		summary..=string.format(t("\nVFX с имитацией вместо текстуры из-за доступа или лимита · %d",
+			"\nVFX using simulation due to texture access or transfer limits · %d"),fallback)
+	end
 	if skipped > 0 then
 		summary ..= string.format(t("\nТекстур пропущено из-за доступа или лимита: %d",
 			"\nTextures skipped due to access or transfer limits: %d"), skipped)
@@ -1524,9 +1574,10 @@ local function cameraModuleSource(payload: any): string
 		table.insert(
 			lines,
 			string.format(
-				"\t\t{ time = %.12g, field_of_view = %.9g, cframe = { %s } },",
+				"\t\t{ time = %.12g, field_of_view = %.9g, %scframe = { %s } },",
 				keyframe.time,
 				keyframe.field_of_view,
+				if keyframe.cut == true then "cut = true, " else "",
 				table.concat(components, ", ")
 			)
 		)
@@ -1677,19 +1728,23 @@ local function pingBlender()
 	log("INFO", t("Blender подключён по адресу ", "Blender connected at ") .. ENDPOINT)
 end
 
-local objChanged: (boolean, number) -> () = function() end
+local objChanged: (boolean, number, number?) -> () = function() end
 local objSession: any = nil
-local function startOBJ(entries: {any}, filename: string)
+local function startOBJ(entries: {any}, filename: string, terrain: any?)
 	assert(game:GetService("RunService"):IsEdit(), t("Завершите тестовый запуск перед экспортом OBJ.", "Stop Play Test before exporting OBJ."))
 	if not objSession then
 		objSession = require(script.StudioOBJ)({
 			selection = Selection, workspace = workspace, token = studioObjectToken, t = t,
+			buildTerrain = function(config,model,resources,active,progress)
+				return require(script.StudioTerrain).Build(config,model,resources,active,t,log,progress)
+			end,
+			warn = function(message) log("WARNING",message) end,
 			newModel = function() return Instance.new("Model") end,
 			export = function(name: string) PluginManager():ExportSelection(name) end,
-			onChange = function(active: boolean, count: number) objChanged(active, count) end,
+			onChange = objChanged,
 		})
 	end
-	objSession.Start(entries, filename)
+	if not objSession.Start(entries, filename, terrain) then return end
 	log("INFO", t("После сохранения или отмены нажмите «Завершить OBJ».", "After saving or cancelling, click Finish OBJ."))
 end
 
@@ -1732,6 +1787,65 @@ end
 
 
 -- Optional child modules keep the old single-Script installation working.
+-- Only in the local F5 client. Some Studio builds leave the Roblox button
+-- visible after SetCore. Only touch the top bar when Studio grants access.
+local RunService = game:GetService("RunService")
+if RunService:IsStudio() and RunService:IsClient() and not RunService:IsEdit() then
+	local Players = game:GetService("Players")
+	local hidden: {[ScreenGui]: boolean} = {}
+	local barSignals: {RBXScriptConnection} = {}
+	local watching: RBXScriptConnection? = nil
+	local changed: RBXScriptConnection? = nil
+	local function restoreBar()
+		if watching then watching:Disconnect(); watching = nil end
+		for _,connection in barSignals do connection:Disconnect() end
+		table.clear(barSignals)
+		for bar,enabled in hidden do pcall(function() bar.Enabled = enabled end) end
+		table.clear(hidden)
+	end
+	local function hideBar(item: Instance)
+		if not watching or not item:IsA("ScreenGui") or string.lower(item.Name) ~= "topbarapp" then return end
+		if hidden[item] ~= nil then return end
+		local enabled = item.Enabled
+		if enabled then item.Enabled = false end
+		hidden[item] = enabled
+		table.insert(barSignals, item:GetPropertyChangedSignal("Enabled"):Connect(function()
+			if watching and hidden[item] ~= nil and item.Enabled then
+				pcall(function() item.Enabled = false end)
+			end
+		end))
+	end
+	local function bindPlayer()
+		if changed then changed:Disconnect(); changed = nil end
+		restoreBar()
+		local player = Players.LocalPlayer
+		if not player then return end
+		local function refresh()
+			if player:GetAttribute("RRB_StudioCleanView") ~= true then restoreBar(); return end
+			if watching then return end
+			pcall(function()
+				local core = game:GetService("CoreGui")
+				watching = core.DescendantAdded:Connect(function(item) pcall(hideBar, item) end)
+				-- TopBarApp can be a folder containing a ScreenGui of the same
+				-- name. A recursive FindFirstChild stops at the folder.
+				local ok, screens = pcall(function() return core:QueryDescendants("ScreenGui") end)
+				for _,item in (if ok then screens else core:GetDescendants()) do
+					pcall(hideBar, item)
+				end
+			end)
+		end
+		changed = player:GetAttributeChangedSignal("RRB_StudioCleanView"):Connect(refresh)
+		refresh()
+	end
+	local playerChanged = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(bindPlayer)
+	plugin.Unloading:Connect(function()
+		playerChanged:Disconnect()
+		if changed then changed:Disconnect() end
+		restoreBar()
+	end)
+	bindPlayer()
+end
+
 local cinematic: any = nil
 local playbackSources: any = nil
 local cinematicModule = script:FindFirstChild("CinematicScene")
@@ -1740,6 +1854,11 @@ local cinematicValidation = script:FindFirstChild("CinematicValidation")
 local cinematicTimeline = script:FindFirstChild("CinematicTimeline")
 local cinematicPreview = script:FindFirstChild("CinematicPreview")
 local cinematicPlayer = script:FindFirstChild("CinematicPlayer")
+local widgetInfo = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 384, 660, 320, 420)
+local widget = plugin:CreateDockWidgetPluginGuiAsync("RobloxRigBridge_Main_v1", widgetInfo)
+widget.Title = "Roblox Rig Bridge"
+widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
 if cinematicModule and cinematicModule:IsA("ModuleScript")
 	and cinematicRuntime and cinematicRuntime:IsA("ModuleScript")
 	and cinematicValidation and cinematicValidation:IsA("ModuleScript")
@@ -1750,8 +1869,10 @@ if cinematicModule and cinematicModule:IsA("ModuleScript")
 	end
 	local previewFactory = require(cinematicPreview)({
 		runtime = require(cinematicRuntime), timeline = require(cinematicTimeline),
+		soundParent = widget,
 		validation = require(cinematicValidation), player = require(cinematicPlayer), locale = locale,
 		bindRig = playback.BindRig,
+		cloneSources = playback.CloneSources, stageEffects = playback.StageEffects,
 		newMask = playback.NewVisibilityMask, placement = require(script.CinematicPlacement),
 	})
 	playbackSources = {
@@ -1772,6 +1893,7 @@ if cinematicModule and cinematicModule:IsA("ModuleScript")
 		validateCinematic = require(cinematicValidation).Animation,
 		normalizeCinematic = require(cinematicValidation).Normalize,
 		createPreview = previewFactory.New,
+		previewSounds = function(clip,sources) return require(cinematicTimeline).Sounds(clip,widget,sources) end,
 		openScript = function(settings) plugin:OpenScript(settings) end,
 		request = request, endpoint = ENDPOINT, log = log,
 		locale = locale,
@@ -1787,10 +1909,6 @@ end
 local refreshToolbar: () -> ()
 local toolbar: PluginToolbar
 local panelButton: PluginToolbarButton
-local widgetInfo = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 384, 660, 320, 420)
-local widget = plugin:CreateDockWidgetPluginGuiAsync("RobloxRigBridge_Main_v1", widgetInfo)
-widget.Title = "Roblox Rig Bridge"
-widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
 local COLORS = {
 	background = Color3.fromRGB(19, 21, 29),
@@ -1928,7 +2046,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.5.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.6.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd
@@ -2424,15 +2542,23 @@ do
 	help.LayoutOrder = 2
 	local done = makeButton(notice, "Завершить OBJ", "Finish OBJ", COLORS.accent)
 	done.LayoutOrder = 3
+	local cancel = makeButton(notice, "Отменить сборку Terrain", "Cancel Terrain export", COLORS.cardHover)
+	cancel.LayoutOrder = 4
+	cancel.Activated:Connect(function()
+		objSession.Finish()
+		log("INFO", t("Экспорт Terrain отменён.", "Terrain export cancelled."))
+	end)
 	done.Activated:Connect(function()
 		objSession.Finish()
 		log("INFO", t("Временная копия убрана. Подключите сохранённый .obj в Blender.", "Temporary copy removed. Attach the saved .obj in Blender."))
 	end)
-	objChanged = function(active, count)
+	objChanged = function(active, count, progress)
 		notice.Visible, scroll.Visible = active, not active
+		cancel.Visible, done.Visible, help.Visible = progress~=nil, progress==nil, progress==nil
 		if active then
 			widget.Enabled = true
-			countLabel.Text = string.format(t("Деталей в копии  ·  %d", "Parts in copy  ·  %d"), count)
+			countLabel.Text = if progress then t("Сборка Terrain · ","Building Terrain · ")..progress.."%"
+				else string.format(t("Деталей в копии  ·  %d", "Parts in copy  ·  %d"), count)
 		else
 			refreshPanel()
 		end
@@ -2714,6 +2840,7 @@ return function(deps: any)
 		local selected = selection:Get()
 		local restore = #selected == 1 and selected[1] == state.model
 		state.model:Destroy()
+		for _,mesh in state.resources do mesh:Destroy() end
 		if restore then
 			local live = {}
 			for _, object in state.before do
@@ -2744,13 +2871,14 @@ return function(deps: any)
 		return part
 	end
 
-	function api.Start(entries: {any}, filename: string)
+	function api.Start(entries: {any}, filename: string, terrain: any?)
 		assert(not pending, t("Сначала завершите предыдущий экспорт OBJ.", "Finish the previous OBJ export first."))
-		assert(#entries > 0, t("Нет деталей для OBJ.", "No parts to export."))
+		assert(#entries > 0 or terrain, t("Нет деталей для OBJ.", "No parts to export."))
 		local model = deps.newModel()
 		model.Name, model.Archivable = "RRB_OBJ_Preview", false
 		model:SetAttribute("RRB_ReferenceHelper", true)
-		pending = {model = model, before = selection:Get()}
+		local state = {model = model, before = selection:Get(), resources = {}}
+		pending = state
 		local ok, problem = pcall(function()
 			local seen = {}
 			for _, entry in entries do
@@ -2762,19 +2890,276 @@ return function(deps: any)
 				local part = copyVisual(entry.source, model)
 				part.Name, part.CFrame = name, entry.frame
 			end
+			local chunks=0
+			if terrain then
+				local function active() return pending==state end
+				local function progress(percent: number)
+					if active() then deps.onChange(true,0,percent) end
+				end
+				progress(0)
+				chunks=deps.buildTerrain(terrain,model,state.resources,active,progress)
+				assert(active(),t("Экспорт OBJ отменён.","OBJ export cancelled."))
+				if chunks==0 then
+					local message=t("В области нет поверхности Terrain. Проверьте начало сцены и радиус.",
+						"No Terrain surface in this area. Check the scene origin and radius.")
+					assert(#entries>0,message)
+					deps.warn(message)
+				end
+			end
 			model.Parent = deps.workspace
 			selection:Set({model})
-			deps.onChange(true, #entries)
+			deps.onChange(true, #entries+chunks)
 			deps.export(filename)
 		end)
+		if pending~=state then return false end
 		if not ok then
 			api.Finish()
 			error(problem, 0)
 		end
+		return true
 	end
 
 	return api
 end
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX_StudioTerrain"><Properties><string name="Name">StudioTerrain</string><ProtectedString name="Source"><![CDATA[--!nonstrict
+-- One dual vertex per surface cell. Read a one-sample halo around each tile:
+-- boundaries between tiles share vertices, and cropping never caps the map.
+local TerrainOBJ = {}
+local STEP, TILE, MAX_TRIANGLES = 4, 32, 300000
+local edges = {
+	{1,2}, {3,4}, {5,6}, {7,8}, {1,3}, {2,4}, {5,7}, {6,8}, {1,5}, {2,6}, {3,7}, {4,8},
+}
+local dx, dy, dz = {0,1,0,1,0,1,0,1}, {0,0,1,1,0,0,1,1}, {0,0,0,0,1,1,1,1}
+
+-- read() and project() are the only queries against the live world.
+function TerrainOBJ.Sample(center, radius, env)
+	assert(radius==32 or (type(radius)=="number" and radius>=64 and radius<=256 and radius%64==0), "Invalid Terrain radius")
+	local count = 2*radius/STEP
+	local stride = count+2
+	local function first(v) return math.round(v/STEP) - count/2 end
+	local x0,y0,z0 = first(center.X),first(center.Y),first(center.Z)
+	local caches, batches = {{},{}}, {}
+	local triangles, vertices = 0, 0
+	local function triangle(material, a,b,c)
+		local cross = (b-a):Cross(c-a)
+		if cross:Dot(cross) < 1e-12 then return end
+		triangles += 1
+		if triangles > MAX_TRIANGLES then error(env.tooLarge,0) end
+		local list = batches[material]
+		if not list then list = {} batches[material] = list end
+		local n = #list
+		list[n+1],list[n+2],list[n+3] = a,b,c
+	end
+
+	local function sampleTile(tx,ty,tz, size)
+		local ox,oy,oz = x0+tx-1,y0+ty-1,z0+tz-1
+		local solid,material,water = env.read(ox,oy,oz,size+2)
+		local d = table.create(8)
+		local function vertex(x,y,z,wet)
+			local key = ((tx+x)*stride+ty+y)*stride+tz+z
+			local cache = caches[if wet then 2 else 1]
+			if cache[key] then return cache[key] end
+			for i=1,8 do
+				local u,v,w = x+dx[i],y+dy[i],z+dz[i]
+				d[i] = solid[u][v][w]
+				if wet then d[i] = math.min(1,d[i]+water[u][v][w]) end
+			end
+			local sx,sy,sz,n = 0,0,0,0
+			for _,edge in edges do
+				local i,j = edge[1],edge[2]
+				local a,b = d[i],d[j]
+				if (a>=.5) ~= (b>=.5) then
+					-- Occupancy is a volume fraction, sampled at voxel centres.
+					local f = math.clamp(a+b-.5,.005,.995)
+					if a<.5 then f=1-f end
+					sx += dx[i]+(dx[j]-dx[i])*f
+					sy += dy[i]+(dy[j]-dy[i])*f
+					sz += dz[i]+(dz[j]-dz[i])*f
+					n += 1
+				end
+			end
+			local p = env.vector((ox+x-.5+sx/n)*STEP,(oy+y-.5+sy/n)*STEP,(oz+z-.5+sz/n)*STEP)
+			-- Estimate outward normal from opposite faces of the cell. A short
+			-- probe along it also works under overhangs and inside caves.
+			local normal = env.vector(
+				d[1]+d[3]+d[5]+d[7]-d[2]-d[4]-d[6]-d[8],
+				d[1]+d[2]+d[5]+d[6]-d[3]-d[4]-d[7]-d[8],
+				d[1]+d[2]+d[3]+d[4]-d[5]-d[6]-d[7]-d[8])
+			if normal.Magnitude > 1e-4 then
+				normal = normal.Unit
+				local hit = env.project(p,normal,wet)
+				if hit and (hit-p).Magnitude<=2.5 then p=hit end
+			end
+			cache[key] = p
+			vertices += 1
+			return p
+		end
+		local function face(x,y,z,axis,positive,mat,wet)
+			local a = vertex(x,y,z,wet)
+			local b,c,e
+			if axis==1 then
+				b,c,e = vertex(x,y-1,z,wet),vertex(x,y-1,z-1,wet),vertex(x,y,z-1,wet)
+			elseif axis==2 then
+				b,c,e = vertex(x,y,z-1,wet),vertex(x-1,y,z-1,wet),vertex(x-1,y,z,wet)
+			else
+				b,c,e = vertex(x-1,y,z,wet),vertex(x-1,y-1,z,wet),vertex(x,y-1,z,wet)
+			end
+			if not positive then b,e=e,b end
+			if (c-a).Magnitude > (e-b).Magnitude then a,b,c,e=b,c,e,a end
+			triangle(mat,a,b,c)
+			triangle(mat,a,c,e)
+		end
+		for x=2,size+1 do
+			for y=2,size+1 do
+				local line,across,above = solid[x][y],solid[x+1][y],solid[x][y+1]
+				local wet,over = water[x][y],water[x][y+1]
+				for z=2,size+1 do
+					local inside = line[z]>=.5
+					if inside ~= (across[z]>=.5) then
+						face(x,y,z,1,inside, material[if inside then x else x+1][y][z],false)
+					end
+					if inside ~= (above[z]>=.5) then
+						face(x,y,z,2,inside, material[x][if inside then y else y+1][z],false)
+					end
+					if inside ~= (line[z+1]>=.5) then
+						face(x,y,z,3,inside, material[x][y][if inside then z else z+1],false)
+					end
+					-- Only the free surface. Never duplicate a lake bed as water.
+					if wet[z]>0 and line[z]+wet[z]>=.5 and above[z]+over[z]<.5 then
+						face(x,y,z,2,true,env.water,true)
+					end
+				end
+			end
+			env.checkpoint()
+		end
+	end
+
+	local done,total=0,math.ceil(count/TILE)^3
+	for x=0,count-1,TILE do
+		for y=0,count-1,TILE do
+			for z=0,count-1,TILE do
+				sampleTile(x,y,z,math.min(TILE,count-x,count-y,count-z))
+				done+=1
+				if env.progress then env.progress(math.floor(75*done/total)) end
+			end
+		end
+	end
+	return batches, triangles, vertices
+end
+
+local LIMIT = 18000*3
+local function byte(x) return math.round(math.clamp(x,0,1)*255) end
+function TerrainOBJ.Token(id,i,total,count,mat,color,alpha)
+	-- Keep the header short enough for Blender's object-name limit, even
+	-- with Studio's numeric suffix. No dependency on MTL names or textures.
+	local hash=0
+	for n=1,#id do hash=(hash*33+id:byte(n))%4294967296 end
+	return string.format("RRBT%08X%04d%04d%05d%02X%02X%02X%02X%sZT",
+		hash,i,total,count,byte(color.R),byte(color.G),byte(color.B),byte(alpha),mat.Name)
+end
+
+function TerrainOBJ.Emit(batches,config,host)
+	local total,index=0,0
+	local materials={}
+	for mat,points in batches do
+		total+=math.ceil(#points/LIMIT)
+		table.insert(materials,mat)
+	end
+	table.sort(materials,function(a,b) return a.Name<b.Name end)
+	for _,mat in materials do
+		local points=batches[mat]
+		local color,alpha=host.color(mat)
+		for first=1,#points,LIMIT do
+			index+=1
+			local last=math.min(first+LIMIT-1,#points)
+			local low,high=points[first],points[first]
+			for i=first,last do
+				low,high=low:Min(points[i]), high:Max(points[i])
+			end
+			local center=(low+high)*.5
+			local mesh=host.create()
+			local ids={}
+			local function vertex(p)
+				if not ids[p] then ids[p]=mesh:AddVertex(p-center) end
+				return ids[p]
+			end
+			for i=first,last,3 do
+				mesh:AddTriangle(vertex(points[i]),vertex(points[i+1]),vertex(points[i+2]))
+				if (i-first)%3072==0 then host.checkpoint() end
+			end
+			local token=TerrainOBJ.Token(config.sceneId,index,total,(last-first+1)/3,mat,color,alpha)
+			host.attach(mesh,center,color,token)
+			if host.progress then host.progress(75+math.floor(25*index/total)) end
+		end
+		batches[mat]=nil
+	end
+	return total
+end
+
+function TerrainOBJ.Build(config,model,resources,active,t,log,progress)
+	local terrain=workspace.Terrain
+	local water=Enum.Material.Water
+	local assets=game:GetService("AssetService")
+	local last=os.clock()
+	local function check() assert(active(),t("Экспорт OBJ отменён.","OBJ export cancelled.")) end
+	local function checkpoint()
+		if os.clock()-last>.025 then task.wait() last=os.clock() end
+		check()
+	end
+	local params=RaycastParams.new()
+	params.FilterType=Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances={terrain}
+	local function project(p,n,wet)
+		params.IgnoreWater=not wet
+		local hit=workspace:Raycast(p+n*2.5,n*(-5),params)
+		if hit and hit.Instance==terrain and (hit.Material==water)==wet and hit.Normal:Dot(n)>.1 then
+			return hit.Position
+		end
+	end
+	local function read(x,y,z,size)
+		local low=Vector3.new(x,y,z)*STEP
+		local region=Region3.new(low,low+Vector3.one*(size*STEP))
+		local data=terrain:ReadVoxelChannels(region,STEP,{"SolidMaterial","SolidOccupancy","LiquidOccupancy"})
+		return data.SolidOccupancy,data.SolidMaterial,data.LiquidOccupancy
+	end
+	local smaller=t("Уменьшите радиус Terrain и повторите экспорт.","Reduce the Terrain radius and retry.")
+	log("INFO",t("Сборка Terrain · радиус ","Building Terrain · radius ")..config.radius)
+	local batches,triangles=TerrainOBJ.Sample(config.center or config.origin.Position,config.radius,{
+		vector=Vector3.new,water=water,read=read,project=project,checkpoint=checkpoint,progress=progress,
+		tooLarge=t("Terrain превышает 300 000 треугольников. ","Terrain exceeds 300,000 triangles. ")..smaller,
+	})
+	if triangles==0 then return 0 end
+	local count=TerrainOBJ.Emit(batches,config,{
+		checkpoint=checkpoint,progress=progress,
+		color=function(mat)
+			if mat==water then return terrain.WaterColor,math.clamp(1-terrain.WaterTransparency,.12,.8) end
+			return terrain:GetMaterialColor(mat),1
+		end,
+		create=function()
+			check()
+			local mesh=assets:CreateEditableMesh()
+			assert(mesh,t("Не хватило памяти для Terrain. ","Insufficient memory for Terrain. ")..smaller)
+			table.insert(resources,mesh)
+			return mesh
+		end,
+		attach=function(mesh,center,color,token)
+			local part=assets:CreateMeshPartAsync(Content.fromObject(mesh),{
+				CollisionFidelity=Enum.CollisionFidelity.Box, RenderFidelity=Enum.RenderFidelity.Precise,
+			})
+			if not active() then part:Destroy() check() end
+			part.Parent=model
+			part.Name,part.Color,part.Material=token,color,Enum.Material.SmoothPlastic
+			part.Anchored,part.CanCollide,part.CanTouch,part.CanQuery=true,false,false,false
+			part.CastShadow=false
+			part.CFrame=config.origin:ToObjectSpace(CFrame.new(center))
+		end,
+	})
+	log("INFO",string.format(t("Terrain · %d треугольников · %d фрагментов","Terrain · %d triangles · %d chunks"),triangles,count))
+	return count
+end
+
+return TerrainOBJ
 ]]></ProtectedString></Properties></Item>
 <Item class="ModuleScript" referent="RBX_RigRetarget"><Properties><string name="Name">RigRetarget</string><ProtectedString name="Source"><![CDATA[-- Fit a baked Blender pose to the selected Model's Motor6D rest skeleton.
 local Retarget = {}
@@ -3170,7 +3555,7 @@ function RigPreview.New(model: Model, sequence: KeyframeSequence, onError: ((str
 	controller.loop = sequence.Loop
 	local connection = runService.Heartbeat:Connect(function(delta)
 		if controller.active then
-			if not runService:IsEdit() or not hasSource() then controller.Stop(); return end
+			if not runService:IsEdit() or not hasSource() or not active.Folder.Parent then controller.Stop(); return end
 			local ok, problem = pcall(active.EnforceVisibility)
 			if not ok then
 				controller.Stop()
@@ -3178,7 +3563,9 @@ function RigPreview.New(model: Model, sequence: KeyframeSequence, onError: ((str
 				return
 			end
 		end
+		local playing=controller.state=="PLAYING"
 		controller.Tick(delta)
+		if playing and controller.state=="PAUSED" and controller.time>=controller.duration then controller.Stop() end
 	end)
 	function controller.Destroy()
 		connection:Disconnect()
@@ -3563,8 +3950,12 @@ return function(parent: GuiObject, options: any): any
 		local length = if controller then controller.duration else duration
 		local time = if controller then controller.time else 0
 		local progress = if length and length > 0 then math.clamp(time / length, 0, 1) else 0
-		clock.Text = if length then string.format(t("%.2f с / %.2f с", "%.2f s / %.2f s"), time, length)
+		local caption = if length then string.format(t("%.2f с / %.2f с", "%.2f s / %.2f s"), time, length)
 			else t("Импортируйте анимацию для просмотра.", "Import an animation to preview.")
+		local marker = controller and controller.EventLabel and controller.EventLabel()
+		clock.TextWrapped = not marker
+		clock.TextTruncate = if marker then Enum.TextTruncate.AtEnd else Enum.TextTruncate.None
+		clock.Text = if marker then caption.."  ·  F5 · "..marker else caption
 		playButton.Text = if controller and controller.state == "PLAYING" then t("Ⅱ Пауза", "Ⅱ Pause") else t("▶ Пуск", "▶ Play")
 		stopButton.Text = t("■ Стоп", "■ Stop")
 		loopButton.Text = if loop then t("Повтор: вкл", "Loop: on") else t("Повтор: выкл", "Loop: off")
@@ -3653,6 +4044,8 @@ end
 local HttpService = game:GetService("HttpService")
 local Selection = game:GetService("Selection")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local EnvironmentFields = require(script.Parent.CinematicValidation).AtmosphereFields
+local roles = {"Actors","AnimatedProps","Environment","Lights","Sounds","VFX"}
 local Origin = require(script.Parent.CinematicOrigin)
 local SceneSelection = require(script.Parent.CinematicSelection)
 local Storage = require(script.Parent.CinematicStorage)
@@ -3667,6 +4060,9 @@ return function(deps: any): any
 	local function roleName(role: string): string
 		if role == "Actors" then return t("Персонажи", "Actors") end
 		if role == "AnimatedProps" then return t("Предметы", "Moving props") end
+		if role == "Lights" then return t("Освещение","Lighting") end
+		if role == "Sounds" then return t("Звуки","Sounds") end
+		if role == "VFX" then return t("Эффекты","VFX") end
 		return t("Окружение", "Environment")
 	end
 	local activeScene: Model? = nil
@@ -3676,9 +4072,11 @@ return function(deps: any): any
 	local previewSource: Instance? = nil
 	local previewScene: Model? = nil
 	local lastVisualObjects: { [string]: Instance } = {}
-	local visualIds: any = setmetatable({}, {__mode = "k"})
+	-- Keep a copied Part from stealing the ID of its source when Explorer reorders siblings.
+	local visualOwners: any = setmetatable({}, {__mode = "v"})
 	local lastLocalFrames: { [string]: CFrame } = {}
 	local lastExportScene: Model? = nil
+	local lastSceneOrigin: CFrame? = nil
 	local function guid(): string
 		return HttpService:GenerateGUID(false)
 	end
@@ -3728,7 +4126,7 @@ return function(deps: any): any
 		assert(activeScene and activeScene.Parent, t("Создайте катсцену или выберите её в проводнике Studio.", "Create a cutscene or select one in Explorer."))
 		if upgradeScene then upgradeScene(activeScene) end
 		local missingIds = {}
-		for _, role in {"Actors", "AnimatedProps", "Environment"} do
+		for _, role in roles do
 			for _, entry in SceneSelection.Entries(activeScene, role) do
 				if not hasId(entry.link:GetAttribute("RRB_ObjectId")) then table.insert(missingIds, entry) end
 			end
@@ -3762,7 +4160,7 @@ return function(deps: any): any
 			if existing.object == object then
 				local id = existing.link:GetAttribute("RRB_ObjectId")
 				local duplicate = false
-				for _, otherRole in {"Actors", "AnimatedProps", "Environment"} do
+				for _, otherRole in roles do
 					for _, other in refs(scene, otherRole) do
 						if other.link ~= existing.link and other.link:GetAttribute("RRB_ObjectId") == id then
 							duplicate = true
@@ -3839,8 +4237,66 @@ return function(deps: any): any
 		end
 		return byActor, byRig
 	end
-	function api.VirtualOrigin(save: boolean?): CFrame
+	-- A tagged Model may contain real actors and buildings in addition to
+	-- ObjectValues. Do not select all that geometry just to change a UI entry.
+	local function selectSceneMetadata(scene: Model)
+		if scene:FindFirstChildWhichIsA("BasePart",true) then Selection:Set({})
+		else Selection:Set({scene}) end
+	end
+
+	local function sameFrame(a: CFrame,b: CFrame): boolean
+		local x,y={a:GetComponents()},{b:GetComponents()}
+		for i=1,12 do
+			if math.abs(x[i]-y[i])>(if i<=3 then .01 else .0001) then return false end
+		end
+		return true
+	end
+	local function displaced(scene: Model): boolean
+		local saved=scene:GetAttribute("RRB_VirtualOrigin")
+		if not saved or not scene:GetAttribute("RRB_OriginReferenceId") or not (scene:GetAttribute("RRB_LastResult") or scene:GetAttribute("RRB_SentToBlender"))
+			or sameFrame(saved,scene:GetPivot()) then return false end
+		for _,group in {"Actors","AnimatedProps","Environment"} do
+			for _,entry in refs(scene,group) do
+				if entry.object and entry.object:IsDescendantOf(scene) then return true end
+			end
+		end
+		return false
+	end
+	local function checkLocation(scene: Model)
+		assert(not displaced(scene),t("Модель катсцены перемещена. Верните её на место или подтвердите новое положение.",
+			"The cutscene model moved. Restore its position or confirm the new location."))
+	end
+
+	function api.ConfirmLocation(expected: Model,restore: boolean)
+		api.StopPreview()
+		local scene=getScene()
+		assert(scene==expected and displaced(scene) and game:GetService("RunService"):IsEdit(),t("Сцена изменилась.","The scene changed."))
+		local saved=scene:GetAttribute("RRB_VirtualOrigin")
+		local current=scene:GetPivot()
+		local anchor,ref=Origin.Resolve(scene,{refs(scene,"Environment"),refs(scene,"AnimatedProps"),refs(scene,"Actors")})
+		assert(ref and ref.link:GetAttribute("RRB_ObjectId")==scene:GetAttribute("RRB_OriginReferenceId") and sameFrame(anchor,current),
+			t("Опора перемещена отдельно. Проверьте Pivot и положение объектов.","Reference moved separately. Check the pivot and source objects."))
+		for _,group in {"Actors","AnimatedProps","Environment"} do
+			for _,entry in refs(scene,group) do
+				assert(entry.object and entry.object:IsDescendantOf(scene),
+					t("Часть объектов вне модели. Проверьте привязки.","Some sources are outside the scene model. Check the references."))
+			end
+		end
+		recording(t("Положение катсцены","Cutscene location"),function()
+			if restore then
+				scene:PivotTo(saved)
+				assert(sameFrame(scene:GetPivot(),saved),t("Не удалось вернуть сцену.","Could not restore the cutscene."))
+			else scene:SetAttribute("RRB_VirtualOrigin",current) end
+		end)
+	end
+
+	function api.VirtualOrigin(save: boolean?, updating: boolean?): CFrame
 		local scene = getScene()
+		checkLocation(scene)
+		if save and scene:GetAttribute("RRB_VirtualOrigin") and (scene:GetAttribute("RRB_SentToBlender")
+			or ((updating or scene:GetAttribute("RRB_LastResult")) and scene:GetAttribute("RRB_OriginReferenceId"))) then
+			return Origin.PlaybackFrame(scene)
+		end
 		local frame, reference = Origin.Resolve(scene, {refs(scene,"Environment"), refs(scene,"AnimatedProps"), refs(scene,"Actors")})
 		if save then
 			recording(t("Сохранить виртуальное начало сцены", "Save the cutscene origin"), function()
@@ -3857,7 +4313,7 @@ return function(deps: any): any
 		local ok, scene = pcall(getScene)
 		if not ok then scene = api.CreateScene() end
 		activeScene = scene
-		Selection:Set({scene})
+		selectSceneMetadata(scene)
 		return scene
 	end
 	local function outputFor(scene)
@@ -3870,15 +4326,39 @@ return function(deps: any): any
 		end
 		return nil
 	end
+	-- Explorer edits can happen outside the plugin. Count only direct entries
+	-- and live links here, never descendants or a previous export.
+	function api.FolderCounts(scene: Model): any
+		local counts = {actors=0, props=0, environment=0, sounds=0, lamps=0, globals=0, effects=0}
+		for _, role in roles do
+			for _, entry in refs(scene,role) do
+				local item = entry.object
+				if not item or not item.Parent then continue end
+				if role=="Actors" then counts.actors+=1
+				elseif role=="AnimatedProps" then counts.props+=1
+				elseif role=="Environment" then counts.environment+=1
+				elseif role=="Sounds" and item:IsA("Sound") then counts.sounds+=1
+				elseif role=="VFX" and SceneSelection.IsEffect(item) then counts.effects+=1
+				elseif role=="Lights" then
+					if item:IsA("Light") then counts.lamps+=1
+					elseif item:IsA("Lighting") or item:IsA("Atmosphere") then counts.globals+=1 end
+				end
+			end
+		end
+		return counts
+	end
 	function api.Info(): any
 		local ok, scene = pcall(getScene)
 		if not ok then return nil end
 		local output = outputFor(scene)
-		local duration = output and output:GetAttribute("Duration")
-		return {scene=scene, data=output and output:FindFirstChild("SceneData"),
-			count=output and output:GetAttribute("RRB_EventCount"), actors=#refs(scene,"Actors"), props=#refs(scene,"AnimatedProps"),
-			soundCount=output and output:GetAttribute("RRB_SoundCount"),
-			environment=#refs(scene,"Environment"), duration=duration}
+		local info = api.FolderCounts(scene)
+		info.scene, info.displaced = scene, displaced(scene)
+		info.lights = info.lamps + info.globals
+		info.duration = output and output:GetAttribute("Duration")
+		info.data = output and output:FindFirstChild("SceneData")
+		info.count = output and output:GetAttribute("RRB_EventCount")
+		info.soundCount = output and output:GetAttribute("RRB_SoundCount")
+		return info
 	end
 	function api.Scenes(): any
 		local result={}
@@ -3891,11 +4371,12 @@ return function(deps: any): any
 	function api.SelectScene(scene: Model)
 		assert(scene and scene.Parent and scene:GetAttribute("RRB_CinematicScene"),t("Выберите существующую катсцену", "Select an existing cutscene."))
 		api.StopPreview(); previewData=nil; previewScene=nil; previewSource=nil
-		activeScene=scene; Selection:Set({scene})
+		activeScene=scene; selectSceneMetadata(scene)
 	end
 	local function sceneName(value: string, current: any?): string
 		value=string.match(value,"^%s*(.-)%s*$") or ""
-		assert(#value>0 and #value<=160 and not string.find(value,"%c"),t("Имя сцены: от 1 до 160 байт, без управляющих символов", "The cutscene name must contain 1 to 160 bytes without control characters."))
+		assert(#value>0,t("Введите название катсцены.", "Enter a cutscene name."))
+		assert(#value<=160 and utf8.len(value) and not string.find(value,"%c"),t("Допустимо до 160 байт без управляющих символов.", "Use up to 160 bytes without control characters."))
 		for _, scene in api.Scenes() do assert(scene==current or string.lower(scene.Name)~=string.lower(value),t("Сцена с таким именем уже существует", "A cutscene with that name already exists.")) end
 		return value
 	end
@@ -3932,10 +4413,11 @@ return function(deps: any): any
 		return false
 	end
 	local function safeContents(item)
-		if item:IsA("ModuleScript") and item:GetAttribute("RRB_Generated") then
+		if item:IsA("ModuleScript") then
+			if item.Name=="SceneData" and not Storage.IsLoader(item) then return false end
 			local source=({PlaybackAdapter=deps.runtimeSource,CinematicValidation=deps.validationSource,
 				CinematicTimeline=deps.timelineSource})[item.Name]
-			if source and item.Source~=source then return false end
+			if source and not Install.Unchanged(item,source) then return false end
 		end
 		for _,child in item:GetDescendants() do
 			if item:IsA("KeyframeSequence") and (child:IsA("Keyframe") or child:IsA("Pose") or child:IsA("NumberPose")) then continue end
@@ -3962,16 +4444,75 @@ return function(deps: any): any
 	end
 
 	function api.EventList()
-		local data=readScene(getScene())
-		return data.events or {},data.frame_start,data.fps,data.sounds
+		local scene=getScene()
+		local data=readScene(scene)
+		return data.events or {},data.frame_start,data.fps,data.sounds,outputFor(scene):FindFirstChild("Bindings")
+	end
+
+	local function addCueLink(bindings, event, target)
+		local name=SceneSelection.CueKey(event)
+		assert(not bindings:FindFirstChild(name),t("Занято имя привязки события: ","Event binding name in use: ")..name)
+		local link=Instance.new("ObjectValue")
+		link.Name,link.Value=name,target
+		link:SetAttribute("RRB_Generated",true)
+		link:SetAttribute("RRB_LocalCue",event.channel)
+		link:SetAttribute("RRB_CueName",event.name)
+		link.Parent=bindings
+	end
+
+	function api.EventTarget(bindings, event)
+		local link=SceneSelection.CueLink(bindings,event)
+		if not link then return nil end
+		local target=link.Value
+		if not target or not target.Parent then return t("Цель удалена","Missing target") end
+		return target.Parent.Name.."."..target.Name
+	end
+
+	function api.LinkEvent(event, remove)
+		editable()
+		local events,_,_,_,bindings=api.EventList()
+		assert(bindings and table.find(events,event) and (event.channel=="VISUAL" or event.channel=="CAMERA"),
+			t("Заново откройте список событий зрителей или камеры.","Reopen the list of viewer or camera events."))
+		local link=SceneSelection.CueLink(bindings,event)
+		if remove then
+			assert(link and #link:GetChildren()==0,t("Проверьте привязку события.","Check the event binding."))
+			recording(t("Отвязать событие","Unlink event"),function() link:Destroy() end)
+			return
+		end
+		local items=Selection:Get()
+		local selected=if #items==1 then items[1] else nil
+		local target=nil
+		if selected and selected:IsA("BindableEvent") then target=selected
+		elseif selected then
+			for _,child in selected:GetChildren() do
+				if child.Name==event.name and child:IsA("BindableEvent") then
+					assert(not target,t("Выберите конкретный BindableEvent.","Select the exact BindableEvent."))
+					target=child
+				end
+			end
+		end
+		assert(target and (target:IsDescendantOf(workspace) or target:IsDescendantOf(ReplicatedStorage)),
+			t("Выберите BindableEvent или объект с дочерним BindableEvent «","Select a BindableEvent or an object with a child BindableEvent named “")
+			..event.name..t("» в Workspace или ReplicatedStorage.","” in Workspace or ReplicatedStorage."))
+		recording(t("Связать событие","Link event"),function()
+			addCueLink(bindings,event,target)
+		end)
+		deps.log("INFO",event.name.." → "..target:GetFullName()..t(" · Проверка в F5"," · Test in F5"))
 	end
 	function api.TestScene()
 		editable()
 		local scene=getScene()
+		checkLocation(scene)
 		assert(outputFor(scene),t("Сначала импортируйте анимацию","Import an animation first"))
 		local root=ReplicatedStorage:FindFirstChild("RobloxRigBridge")
 		root:SetAttribute("RRB_TestSceneId",scene:GetAttribute("RRB_SceneId"))
-		deps.log("INFO",t("Нажмите F5, затем «Пуск» на панели катсцен в игре. Выбрана сцена ","Press F5, then Play in the in-game cutscene panel. Selected ")..scene.Name)
+		local scripts=game:GetService("StarterPlayer"):FindFirstChild("StarterPlayerScripts")
+		local client=scripts and scripts:FindFirstChild("RobloxRigBridgePlayback")
+		if not client or not client:IsA("LocalScript") or client.Source~=deps.playbackSources.CinematicClient then
+			deps.log("INFO",t("Для кнопки «Пуск без интерфейса» нажмите «Сохранить для игры» перед F5. Выбрана сцена ","For Play without UI, click Save for in-game playback before F5. Selected ")..scene.Name)
+			return
+		end
+		deps.log("INFO",t("Нажмите F5, затем «Пуск» или «Пуск без интерфейса». F1 вернёт интерфейс. Выбрана сцена ","Press F5, then Play or Play without UI. F1 restores the UI. Selected ")..scene.Name)
 	end
 
 	-- Called only after the replacement package, bindings and scripts are complete.
@@ -3989,7 +4530,8 @@ return function(deps: any): any
 					t("Конфликт с пользовательским объектом: Play","Name conflict with user content: Play"))
 				keepPlay=true
 			elseif owned(child) then
-				assert(safeContents(child),t("Сначала перенесите пользовательские данные из ","Move custom content out of ")..child:GetFullName())
+				assert(safeContents(child),t("Обновление отменено. Проверьте изменённый код или вложенные объекты в ",
+					"Update cancelled. Check for changed code or nested objects in ")..child:GetFullName())
 				table.insert(previous,child)
 			elseif staged:FindFirstChild(child.Name) then
 				error(t("Конфликт с пользовательским объектом: ","Name conflict with user content: ")..child.Name)
@@ -4001,7 +4543,7 @@ return function(deps: any): any
 			table.insert(installed,child)
 			child.Parent=output
 		end
-		for _,key in {"FPS","Duration","RRB_Language","RRB_EventCount","RRB_SoundCount","RRB_SceneName"} do
+		for _,key in {"FPS","Duration","RRB_Language","RRB_EventCount","RRB_SoundCount","RRB_VFXCount","RRB_SceneName"} do
 			table.insert(attrs,{key,output:GetAttribute(key)})
 			output:SetAttribute(key,staged:GetAttribute(key))
 		end
@@ -4030,16 +4572,25 @@ return function(deps: any): any
 		if api.PreviewStopped then api.PreviewStopped() end
 	end
 	function api.Preview(): any
+		api.StopAudition()
 		local scene = getScene()
+		checkLocation(scene)
 		local data=readScene(scene)
 		if not preview then
 			local models, byRig = actorModels(scene)
-			local bindings = {Actors={}, Props={}, Settings=api.PlaybackSettings(scene)}
+			local bindings = {Actors={}, Props={}, Environment={}, Media=SceneSelection.Media(scene,data), Settings=api.PlaybackSettings(scene)}
+			if data.lights or data.effects then
+				for _, entry in refs(scene,"Environment") do
+					if entry.object then table.insert(bindings.Environment,entry.object) end
+				end
+			end
 			for _, actor in data.actors do
 				bindings.Actors[actor.id] = models[actor.id] or byRig[actor.animation.rig_id] or nil
 			end
 			for _, entry in refs(scene,"AnimatedProps") do bindings.Props[entry.link:GetAttribute("RRB_ObjectId")] = entry.object end
-			preview = deps.createPreview(data, api.VirtualOrigin(false), bindings, function(message: string) deps.log("ERROR",message) end)
+			-- Preview an imported take in the same frame as original-position game
+			-- playback. Moving a reference after export must not move the take.
+			preview = deps.createPreview(data, Origin.PlaybackFrame(scene), bindings, function(message: string) deps.log("ERROR",message) end)
 		end
 		return preview
 	end
@@ -4048,9 +4599,9 @@ return function(deps: any): any
 		api.StopPreview()
 		if not name then
 			local used={}
-			for _, scene in api.Scenes() do used[scene.Name]=true end
+			for _, scene in api.Scenes() do used[string.lower(scene.Name)]=true end
 			local index=1
-			repeat name=t("Катсцена ", "Cutscene ")..tostring(index); index+=1 until not used[name]
+			repeat name=t("Катсцена ", "Cutscene ")..tostring(index); index+=1 until not used[string.lower(name)]
 		end
 		name=sceneName(name)
 		return recording(t("Создать катсцену", "Create cutscene"), function()
@@ -4063,7 +4614,7 @@ return function(deps: any): any
 			scene:SetAttribute("FrameStart", 0)
 			scene:SetAttribute("FrameEnd", 120)
 			scene:SetAttribute("EnvironmentMode", "INCLUDE_DESCENDANTS")
-			for _, role in { "Actors", "Environment", "AnimatedProps" } do
+			for _, role in roles do
 				folder(scene, role)
 			end
 			scene.WorldPivot = CFrame.identity
@@ -4075,13 +4626,333 @@ return function(deps: any): any
 			return scene
 		end)
 	end
+	-- Media entries are references to exact existing instances. A selected
+	-- folder or model is expanded once without importing its geometry.
+	local function mediaSelection(role: string, selected: {Instance})
+		local objects,seen,groups={},{},{}
+		local function add(object: Instance)
+			if seen[object] then return end
+			if role=="Sounds" then
+				if not object:IsA("Sound") then return end
+			elseif role=="VFX" then
+				if not SceneSelection.IsEffect(object) then return end
+			elseif object:IsA("Light") then
+				local host=object.Parent
+				if not host or not (host:IsA("BasePart") or host:IsA("Attachment")) then return end
+			elseif object:IsA("Atmosphere") then
+				if not object.Parent or not object.Parent:IsA("Lighting") then return end
+			elseif not object:IsA("Lighting") then return end
+			seen[object]=true
+			table.insert(objects,object)
+		end
+		for _,object in selected do
+			add(object)
+			if object:IsA("Folder") or object:IsA("Model") or object:IsA("BasePart") or object:IsA("Attachment") or object:IsA("Lighting") or object:IsA("SoundService") then
+				for _,child in object:GetDescendants() do
+					add(child)
+					if role=="VFX" and seen[child] then groups[child]=object end
+				end
+			end
+		end
+		assert(#objects>0,if role=="Sounds" then t("Выберите Sound или папку со звуками.","Select a Sound or a folder of sounds.")
+			elseif role=="VFX" then t("Выберите ParticleEmitter, Beam, Trail или объект с эффектами.","Select a ParticleEmitter, Beam, Trail or their parent.")
+			else t("Выберите лампу, объект с лампами, Lighting или Atmosphere.","Select a lamp, its parent, Lighting or Atmosphere."))
+		return objects,groups
+	end
+
+	local function soundId(sound: any)
+		local raw=sound.SoundId or ""
+		if raw=="rbxasset://sounds/action_jump.mp3" or raw=="rbxasset://sounds/action_jump_land.mp3" then return raw end
+		local number=raw:match("^rbxassetid://([1-9]%d*)$") or raw:match("^([1-9]%d*)$") or raw:match("[?&]id=([1-9]%d*)")
+		return if number and #number<=19 then "rbxassetid://"..number else nil
+	end
+
+	-- Poll only while an editor has explicitly linked local Sound objects.
+	-- No remote asset is accepted from an audition packet.
+	local audition: any=nil
+	local owner: any=nil
+	local token,epoch,last,nextPoll="",0,0,0
+	local currentTime,waiting=0,false
+	local function audioState(state: string)
+		if api.AudioState then api.AudioState(state) end
+	end
+	function api.StopAudition()
+		if audition then audition.Clear() end
+		epoch+=1
+		audition,owner,token=nil,nil,""
+		audioState("idle")
+	end
+	function api.AuditionStep(enabled:boolean)
+		if not enabled or not activeScene or not activeScene.Parent or (preview and preview.active) then
+			if owner then api.StopAudition() end
+			return
+		end
+		local scene=activeScene
+		if owner~=scene then api.StopAudition(); owner=scene; nextPoll=0 end
+		local now=os.clock()
+		if audition then
+			if now-last>1.25 then api.StopAudition(); return end
+			audition.Update(currentTime+now-last,1,true,true)
+		end
+		if waiting or now<nextPoll then return end
+		local sources={}
+		for _,entry in refs(scene,"Sounds") do
+			local item=entry.object
+			local id=item and item:IsA("Sound") and soundId(item)
+			if id then sources[id]=item end
+		end
+		if not next(sources) then api.StopAudition(); return end
+		local requestId=epoch
+		waiting=true
+		task.spawn(function()
+			local ok,response=pcall(function()
+				return deps.request({Url=deps.endpoint.."/v1/cinematics/audition?scene_id="..HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId"))
+					.."&session="..HttpService:UrlEncode(token),Method="GET"})
+			end)
+			waiting=false
+			if epoch~=requestId or scene~=activeScene then return end
+			local received=os.clock()
+			nextPoll=received+(if ok then .22 else 2)
+			if not ok or type(response)~="table" then audioState("offline")
+			elseif not response.playing then audioState("idle") end
+			if not ok or type(response)~="table" or response.playing~=true or received-now>1.25 then
+				if audition then audition.Clear(); audition=nil; token="" end
+				return
+			end
+			local valid=pcall(function()
+				local position=response.time+math.min(.12,math.max(0,response.age or 0))
+				if response.session~=token then
+					if audition then audition.Clear() end
+					local clip=response.clip
+					assert(type(response.session)=="string" and #response.session>0 and #response.session<=48 and #clip.sounds<=256
+						and clip.fps>0 and clip.fps<=240 and type(clip.frame_start)=="number")
+					local filtered={}
+					local missing=false
+					for _,cue in clip.sounds do
+						if sources[cue.asset_id] and cue.volume>=0 and cue.volume<=10 and cue.end_frame>cue.frame
+							and cue.offset>=0 and (cue.speed or 1)>0 and (cue.speed or 1)<=20 and type(cue.name)=="string" then
+							table.insert(filtered,cue)
+							if not sources[cue.asset_id].IsLoaded then missing=true end
+						else missing=true end
+					end
+					if missing then deps.log("WARNING",t("Проверьте доступ к звукам и добавьте их в «Звуки» этой катсцены.",
+						"Check sound access and add the matching Sounds to this cutscene.")) end
+					clip.sounds=filtered
+					audition=deps.previewSounds(clip,sources)
+					token=response.session
+					audioState(if missing then "missing" else "playing")
+				else
+					-- A one-frame polling jitter is not a backwards timeline seek.
+					-- Keep playing rather than restarting every active sound.
+					local estimate=currentTime+received-last
+					if math.abs(position-estimate)<.08 then position=estimate end
+				end
+				currentTime=position
+				last=received
+			end)
+			if not valid then api.StopAudition() end
+		end)
+	end
+
+	local function collectSounds(scene: any,payload: any)
+		local entries=refs(scene,"Sounds")
+		if #entries==0 then return end
+		local cues,bySource,legacy={}, {}, {}
+		for _,cue in payload.sounds or {} do
+			local item=table.clone(cue)
+			table.insert(cues,item)
+			if item.source_id then bySource[item.source_id]=true
+			else
+				local bucket=legacy[item.asset_id] or {}
+				legacy[item.asset_id]=bucket
+				table.insert(bucket,item)
+			end
+		end
+		for _,entry in entries do
+			local object=entry.object
+			local asset=object and soundId(object)
+			local id=entry.link:GetAttribute("RRB_ObjectId")
+			assert(asset,t("Звук без ID · ","Missing sound ID · ")..entry.link.Name)
+			if bySource[id] then continue end
+			local existing=legacy[asset] and table.remove(legacy[asset],1)
+			if existing then existing.source_id=id; continue end
+			local name=object.Name:gsub("%c"," "):gsub("%[RS:","RS ")
+			if not name:match("%S") then name="Sound" end
+			if #name>36 then name=name:sub(1,36); while not utf8.len(name) do name=name:sub(1,-2) end end
+			assert(payload.frame_end>payload.frame_start,t("Для звука нужен диапазон кадров.","A sound needs a frame range."))
+			local speed=object.PlaybackSpeed or 1
+			assert(speed>0 and speed<=20,name.." · PlaybackSpeed")
+			table.insert(cues,{name=name,source_id=id,asset_id=asset,frame=payload.frame_start,end_frame=payload.frame_end,
+				volume=object.Volume,channel="VISUAL",offset=object.TimePosition or 0,looped=object.Looped==true,speed=speed})
+		end
+		assert(#cues<=256,t("Максимум 256 звуков","Up to 256 sounds"))
+		table.sort(cues,function(a,b) return a.frame<b.frame end)
+		payload.sounds=cues
+	end
+
+	local function atmosphereRecord(item: any,link: any)
+		local kind=item.ClassName
+		local values={}
+		for name,rule in (EnvironmentFields :: any)[kind] do
+			local ok,v=pcall(function() return item[name] end)
+			if not ok or v==nil then continue end -- optional fields vary across Studio builds
+			values[name]=if rule=="color" then {v.R,v.G,v.B} else v
+		end
+		local id=link:GetAttribute("RRB_ObjectId")
+		if kind=="Atmosphere" then
+			id=item:GetAttribute("RRB_AtmosphereId")
+			if not hasId(id) then id=guid(); item:SetAttribute("RRB_AtmosphereId",id) end
+		end
+		return {kind=kind,name=if item.Name=="" then kind else item.Name,id=id,values=values}
+	end
+
+	-- A visual cue only. No Explosion instance, scripts, damage or automatic playback.
+	function api.AddImpact()
+		api.StopPreview()
+		local scene = getScene()
+		local selected = Selection:Get()
+		local target = selected[1]
+		assert(#selected==1 and (target:IsA("BasePart") or target:IsA("Attachment"))
+			and target:IsDescendantOf(workspace), t("Выберите одну деталь или Attachment в Workspace.",
+				"Select a single part or Attachment in Workspace."))
+		local preset = require(script.Parent.CinematicImpact)
+		local function numbers(points: any)
+			local keys = {}
+			for _,p in points do table.insert(keys,NumberSequenceKeypoint.new(p[1],p[2],p[3])) end
+			return NumberSequence.new(keys)
+		end
+		local base = t("Взрыв","Impact")
+		local used = {}
+		for _,entry in refs(scene,"VFX") do
+			local name = entry.link:GetAttribute("RRB_VFXName")
+			if hasId(name) then used[name]=true end
+		end
+		local label,number = base,1
+		while used[label] do
+			number+=1
+			label=base.." "..tostring(number)
+		end
+		recording(t("Добавить взрыв","Add impact"),function()
+			local mount: Instance = target
+			local id = guid()
+			if target:IsA("BasePart") then
+				mount = Instance.new("Attachment")
+				mount.Name = label
+				mount:SetAttribute("RRB_VFXGroupId",id)
+				mount.Parent = target
+			end
+			for _,item in preset do
+				local fx=Instance.new("ParticleEmitter")
+				fx.Name=item.name
+				fx.Enabled=false
+				fx.Rate=0
+				fx.LockedToPart=false
+				fx.VelocityInheritance=0
+				fx.Texture="rbxasset://textures/particles/"..item.texture..".dds"
+				fx.Lifetime=NumberRange.new(item.life[1],item.life[2])
+				fx.Speed=NumberRange.new(item.speed[1],item.speed[2])
+				fx.SpreadAngle=Vector2.new(item.spread,item.spread)
+				fx.Acceleration=Vector3.new(0,item.acceleration,0)
+				fx.Drag=item.drag
+				fx.LightEmission=item.glow
+				fx.LightInfluence=0
+				local colors = {}
+				for _,p in item.color do
+					table.insert(colors,ColorSequenceKeypoint.new(p[1],Color3.new(p[2],p[3],p[4])))
+				end
+				fx.Color=ColorSequence.new(colors)
+				fx.Size=numbers(item.size)
+				fx.Transparency=numbers(item.alpha)
+				fx:SetAttribute("EmitCount",item.count)
+				fx:SetAttribute("EmitDelay",item.delay)
+				fx.Parent=mount
+				local link=newLink(scene,"VFX",fx)
+				link:SetAttribute("RRB_VFXGroup",id)
+				link:SetAttribute("RRB_VFXName",label)
+			end
+			Selection:Set({mount})
+		end)
+		lastExportScene=nil
+	end
+
+	local terrainRadii = {32,64,128,192,256}
+	function api.TerrainOptions(scene: Model): (boolean, number)
+		local radius=scene:GetAttribute("RRB_TerrainRadius")
+		return scene:GetAttribute("RRB_TerrainOBJ")==true, if table.find(terrainRadii,radius) then radius else 128
+	end
+	function api.ConfigureTerrain(resize: boolean)
+		api.StopPreview()
+		local scene=getScene()
+		local enabled,radius=api.TerrainOptions(scene)
+		recording("Terrain · OBJ", function()
+			if resize then
+				local i=table.find(terrainRadii,radius) or 3
+				scene:SetAttribute("RRB_TerrainRadius",terrainRadii[i%#terrainRadii+1])
+			else
+				scene:SetAttribute("RRB_TerrainOBJ",not enabled)
+			end
+		end)
+	end
+
+	function api.TerrainCenter()
+		api.StopPreview()
+		local scene=getScene()
+		local center: Vector3?=nil
+		if not scene:GetAttribute("RRB_TerrainCenter") then
+			local selected=Selection:Get()
+			assert(#selected==1 and not selected[1]:IsA("Terrain") and selected[1]~=scene,
+				t("Выберите одну деталь, модель, Attachment или камеру в центре участка.",
+					"Select one part, model, Attachment or camera at the centre of the area."))
+			center=worldTransform(selected[1]).Position
+		end
+		recording(t("Центр Terrain","Terrain centre"),function() scene:SetAttribute("RRB_TerrainCenter",center) end)
+	end
+
 	function api.AddSelection(role: string)
 		api.StopPreview()
-		assert(table.find({"Actors", "AnimatedProps", "Environment"}, role), t("Выберите «Персонаж», «Предмет» или «Окружение»", "Choose Actor, Moving prop, or Environment."))
+		assert(table.find(roles, role), t("Выберите категорию катсцены.", "Choose a cutscene category."))
 		local scene = getScene()
 		local selected = Selection:Get()
 		assert(#selected > 0, t("Выберите объекты для добавления", "Select objects to add."))
+		if role=="Sounds" or role=="Lights" or role=="VFX" then
+			api.StopAudition()
+			local media,groups=mediaSelection(role,selected)
+			recording(t("Добавить · ","Add · ")..roleName(role),function()
+				local ids,member={},{}
+				if role=="VFX" then
+					for _,entry in refs(scene,role) do
+						local key=entry.link:GetAttribute("RRB_VFXGroup")
+						if hasId(key) then member[key]=entry.object end
+					end
+				end
+				for _,item in media do
+					local link=newLink(scene,role,item)
+					local parent=groups[item]
+					if parent then
+						if not ids[parent] then
+							-- Duplicate in Studio copies attributes. A second blast site needs its own cue.
+							local key=parent:GetAttribute("RRB_VFXGroupId")
+							if not hasId(key) or (member[key] and not member[key]:IsDescendantOf(parent)) then
+								key=guid()
+								parent:SetAttribute("RRB_VFXGroupId",key)
+							end
+							ids[parent],member[key]=key,item
+						end
+						link:SetAttribute("RRB_VFXGroup",ids[parent])
+						link:SetAttribute("RRB_VFXName",parent.Name)
+					end
+				end
+			end)
+			lastExportScene=nil
+			return
+		end
+		local terrain=false
 		for _, object in selected do
+			if object:IsA("Terrain") then
+				assert(role=="Environment",t("Добавьте Terrain через «Окружение».","Add Terrain under Environment."))
+				terrain=true
+				continue
+			end
 			assert(object ~= scene and object:GetAttribute("RRB_ReferenceHelper") ~= true,
 				t("Выберите исходную геометрию в рабочей области", "Select the source geometry in Workspace."))
 			assert(not scene:IsDescendantOf(object) and not (object.Parent == scene and object:IsA("Folder")),
@@ -4098,7 +4969,9 @@ return function(deps: any): any
 			end
 		end
 		recording(t("Добавить в катсцену: ", "Add to cutscene: ") .. roleName(role), function()
+			if terrain then scene:SetAttribute("RRB_TerrainOBJ",true) end
 			for _, object in selected do
+				if object:IsA("Terrain") then continue end
 				local actorRole = if role == "Actors" then "ACTOR" else if role == "AnimatedProps" then "ANIMATED_PROP" else nil
 				for _, group in {"Actors", "AnimatedProps", "Environment"} do
 					for _, entry in refs(scene, group) do
@@ -4240,8 +5113,19 @@ return function(deps: any): any
 				end
 			end
 		end
-		if visualCount == 0 then
-			table.insert(errors, t("В сцене нет геометрии. Добавьте предмет, окружение или персонажа.", "The cutscene has no geometry. Add a moving prop, scenery, or an actor."))
+		local mediaCount=0
+		for _,role in {"Lights","Sounds","VFX"} do
+			for _,entry in refs(scene,role) do
+				local item=entry.object
+				if not item or not item.Parent or (role=="Sounds" and (not item:IsA("Sound") or not soundId(item)))
+					or (role=="VFX" and not SceneSelection.IsEffect(item))
+					or (role=="Lights" and not (item:IsA("Light") or item:IsA("Lighting") or item:IsA("Atmosphere"))) then
+					table.insert(errors,roleName(role).." · "..entry.link.Name..t(" · Проверьте ссылку и ID."," · Check the reference and ID."))
+				else mediaCount+=1 end
+			end
+		end
+		if visualCount == 0 and mediaCount == 0 and not api.TerrainOptions(scene) then
+			table.insert(errors, t("Добавьте персонажа, предмет, окружение, эффект, освещение или звук.", "Add an actor, moving prop, scenery, VFX, lighting or sound."))
 		end
 		check(function()
 			for _, entry in refs(scene, "Environment") do
@@ -4260,9 +5144,15 @@ return function(deps: any): any
 		local nodes = collectVisual(scene, sources, blocked)
 		local ids, included = {}, {}
 		for _, object in nodes do
-			visualIds[object] = visualIds[object] or guid()
-			ids[object], included[object] = visualIds[object], true
-			lastVisualObjects[ids[object]] = object
+			local id=object:GetAttribute("RRB_VisualId")
+			local owner=if hasId(id) then visualOwners[id] else nil
+			if not hasId(id) or not id:match("^vis%-[%w%-]+$") or lastVisualObjects[id]
+				or (owner and owner~=object and owner.Parent and owner:GetAttribute("RRB_VisualId")==id) then
+				id="vis-"..guid()
+				object:SetAttribute("RRB_VisualId",id)
+			end
+			ids[object], included[object] = id, true
+			lastVisualObjects[id],visualOwners[id] = object,object
 		end
 		local result, warnings = {}, {}
 		local batch = deps.newVisualBatch(warnings, cache)
@@ -4284,14 +5174,233 @@ return function(deps: any): any
 		return { nodes = result, textures = batch.textures, warnings = warnings }
 	end
 
-	function api.Serialize(): any
+	-- Only emit lights on participating parts. A nested part may belong to a
+	-- different prop, so descend through attachments/bones, not arbitrary models.
+	local function lightsFor(payload: any, origin: CFrame, mounts: any)
+		local used, visited, tracks, emitted = {}, {}, {}, {}
+		local function visit(host: any, actor: any?, partId: string?, only: any?)
+			if not only and visited[host] then return end
+			if not only then
+				visited[host]=true
+				mounts[host]={target=actor,part=partId}
+			end
+			for _,light in (if only then {only} else host:GetChildren()) do
+				if emitted[light] then continue end
+				if light:IsA("Attachment") then
+					local bone=if light:IsA("Bone") and actor then light:GetAttribute("RRB_PartId") else nil
+					visit(light,actor,bone or partId)
+					continue
+				end
+				if not (light:IsA("PointLight") or light:IsA("SpotLight") or light:IsA("SurfaceLight")) then continue end
+				emitted[light]=true
+				assert(#tracks<128,t("В катсцене больше 128 источников света","More than 128 lights in the cutscene"))
+				local id=light:GetAttribute("RRB_LightId")
+				if not hasId(id) or used[id] then
+					id=guid()
+					light:SetAttribute("RRB_LightId",id)
+				end
+				used[id]=true
+				local socket=host:IsA("Attachment")
+				local pose=if socket then host.WorldCFrame else host.CFrame
+				local c=light.Color
+				local item: any={id=id,name=if light.Name~="" then light.Name else light.ClassName,kind=light.ClassName,
+					source_path=host:GetFullName(),
+					mount=host.ClassName,
+					target_id=actor,part_id=partId,enabled=light.Enabled,shadows=light.Shadows,
+					color={c.R,c.G,c.B},range=light.Range,brightness=light.Brightness}
+				if not light:IsA("PointLight") then
+					item.angle=light.Angle
+					local size=if socket then Vector3.new(1,1,1) else host.Size
+					local w,h,d=size.X,size.Y,size.Z
+					local pitch,yaw=0,0
+					local face=light.Face
+					if face==Enum.NormalId.Top or face==Enum.NormalId.Bottom then
+						pitch=if face==Enum.NormalId.Top then math.pi/2 else -math.pi/2
+						h,d=d,h
+					elseif face==Enum.NormalId.Right or face==Enum.NormalId.Left then
+						yaw=if face==Enum.NormalId.Right then -math.pi/2 else math.pi/2
+						w,d=d,w
+					elseif face==Enum.NormalId.Back then yaw=math.pi end
+					pose=pose*CFrame.Angles(pitch,yaw,0)
+					if not socket then pose=pose*CFrame.new(0,0,-d/2) end
+					if light:IsA("SurfaceLight") then
+						item.width,item.height=w,h
+						if socket then item.on_attachment=true end
+					end
+				end
+				item.local_transform=components(origin:ToObjectSpace(pose))
+				table.insert(tracks,item)
+				payload.lights=tracks
+			end
+		end
+		return visit
+	end
+
+	-- Rendering hints are local to the Blender preview. The game keeps the Studio originals.
+	local function previewSequence(sequence: any, color: boolean?)
+		if not sequence or not sequence.Keypoints then return nil end
+		local result={}
+		for _,point in sequence.Keypoints do
+			local value=point.Value
+			table.insert(result,if color then {point.Time,value.R,value.G,value.B}
+				else {point.Time,value,point.Envelope or 0})
+		end
+		return result
+	end
+	local function previewEffect(item: any, origin: CFrame, mounts: any)
+		local p:any={color=previewSequence(item.Color,true),alpha=previewSequence(item.Transparency),
+			glow=item.LightEmission}
+		if item:IsA("ParticleEmitter") then
+			p.size=previewSequence(item.Size)
+			p.direction=item.EmissionDirection and item.EmissionDirection.Name
+			p.speed=item.Speed and {item.Speed.Min,item.Speed.Max}
+			p.life=item.Lifetime and {item.Lifetime.Min,item.Lifetime.Max}
+			local spread,acc=item.SpreadAngle,item.Acceleration
+			p.spread=spread and {spread.X,spread.Y}
+			p.acceleration=acc and {acc.X,acc.Y,acc.Z}
+			p.drag,p.locked,p.inherit,p.clock=item.Drag,item.LockedToPart,item.VelocityInheritance,item.TimeScale
+		else
+			local point=item.Attachment1
+			local mount=mounts[point]
+			p.endpoint={local_transform=components(origin:ToObjectSpace(point.WorldCFrame)),
+				target_id=mount and mount.target,part_id=mount and mount.part}
+			if item:IsA("Beam") then p.curve={item.CurveSize0 or 0,item.CurveSize1 or 0}
+			else p.width=previewSequence(item.WidthScale) end
+		end
+		return if next(p) then p else nil
+	end
+
+	local function textureSettings(item: any, preview: any)
+		local function pair(value: any)
+			return value and {value.Min,value.Max}
+		end
+		if not item:IsA("Trail") then preview.offset=item.ZOffset end
+		if item:IsA("ParticleEmitter") then
+			preview.rotation=pair(item.Rotation)
+			preview.spin=pair(item.RotSpeed)
+			preview.squash=previewSequence(item.Squash)
+			preview.orientation=item.Orientation and item.Orientation.Name
+			local layout=item.FlipbookLayout and item.FlipbookLayout.Name
+			if layout and layout~="None" then
+				local x,y=layout:match("^Grid(%d+)x(%d+)$")
+				local cols,rows=tonumber(x),tonumber(y)
+				if layout=="Custom" then cols,rows=item.FlipbookSizeX,item.FlipbookSizeY end
+				if cols and rows and cols>=1 and rows>=1 and cols<=1024 and rows<=1024 then
+					preview.flipbook={columns=cols,rows=rows,mode=item.FlipbookMode.Name,
+						fps=pair(item.FlipbookFramerate),random_start=item.FlipbookStartRandom}
+				end
+			end
+		else
+			preview.texture_mode=item.TextureMode and item.TextureMode.Name
+			preview.texture_length=item.TextureLength
+			preview.face_camera=item.FaceCamera
+			if item:IsA("Beam") then preview.texture_speed=item.TextureSpeed end
+		end
+		preview.light_influence=item.LightInfluence
+		preview.brightness=item.Brightness
+	end
+
+	local function collectEffects(scene: Model, payload: any, origin: CFrame, mounts: any, previous: any, requests: {any}?)
+		local used, seen, effects = {}, {}, {}
+		local owners, links = {}, {}
+		for _,entry in refs(scene,"VFX") do links[entry.object]=entry.link end
+		local function groupFor(item: any, host: any, count: number?)
+			local link=links[item]
+			local explicit=link and link:GetAttribute("RRB_VFXGroup")
+			local groupId=explicit or host:GetAttribute("RRB_VFXGroupId")
+			if not hasId(groupId) or (not explicit and owners[groupId] and owners[groupId]~=host) then
+				groupId=guid()
+				host:SetAttribute("RRB_VFXGroupId",groupId)
+			end
+			if not explicit then owners[groupId]=host end
+			local name=if explicit then link:GetAttribute("RRB_VFXName") else host.Name
+			local function frames(key: string, fallback: number)
+				local seconds=item:GetAttribute(key)
+				if type(seconds)=="number" and seconds>=0 and seconds<=60 then
+					return math.min(10000,math.round(seconds*payload.fps))
+				end
+				return fallback
+			end
+			return {id=groupId,name=if hasId(name) then name else "VFX",include=true,
+				count=count or 10,delay=frames("EmitDelay",0),duration=math.max(1,frames("EmitDuration",3))}
+		end
+		local function add(item: any, explicit: boolean)
+			if seen[item] or not SceneSelection.IsEffect(item) then return end
+			local particle = item:IsA("ParticleEmitter")
+			local host = if particle then item.Parent else item.Attachment0
+			if not host or not (host:IsA("Attachment") or host:IsA("BasePart")) or (not particle and not item.Attachment1) then
+				local message = item:GetFullName()..(if particle then " · Part / Attachment" else " · Attachment0 / Attachment1")
+				if explicit then error(message,0) end
+				deps.log("WARNING",message,payload.correlation_id)
+				return
+			end
+			seen[item]=true
+			assert(#effects<256,t("В катсцене больше 256 эффектов.","More than 256 effects in this cutscene."))
+			local id=item:GetAttribute("RRB_VFXId")
+			if not hasId(id) or used[id] then
+				id=guid()
+				item:SetAttribute("RRB_VFXId",id)
+			end
+			used[id]=true
+			local mount=mounts[host]
+			local record:any={id=id,kind=item.ClassName,name=if item.Name~="" then item.Name else item.ClassName,
+				source_path=item:GetFullName(),enabled=item.Enabled,
+				target_id=mount and mount.target,part_id=mount and mount.part,
+				local_transform=components(origin:ToObjectSpace(worldTransform(host)))}
+			if particle then
+				record.rate=item.Rate
+				local count=item:GetAttribute("EmitCount")
+				if type(count)=="number" and count%1==0 and count>=1 and count<=1000 then
+					record.emit_count=count
+				end
+			elseif item:IsA("Beam") then record.width0,record.width1=item.Width0,item.Width1
+			else record.lifetime=item.Lifetime end
+			record.preview=previewEffect(item,origin,mounts)
+			if requests then
+				local preview=record.preview or {}
+				-- Optional properties vary between Studio versions. Keep timing usable in all cases.
+				pcall(textureSettings,item,preview)
+				record.preview=preview
+				table.insert(requests,{source=item,preview=preview})
+			end
+			local take=previous[id]
+			if take and take.kind==record.kind then
+				record.keyframes,record.bursts=take.keyframes,take.bursts
+				record.group=take.group
+				if take.group and not (links[item] and links[item]:GetAttribute("RRB_VFXGroup")) then
+					owners[take.group.id]=host
+				end
+			end
+			record.group=record.group or groupFor(item,host,record.emit_count)
+			table.insert(effects,record)
+		end
+		for _,role in {"Actors","AnimatedProps","Environment"} do
+			for _,entry in refs(scene,role) do
+				for _,item in entry.object:GetDescendants() do
+					if not SceneSelection.IsEffect(item) then continue end
+					-- Respect filtered scenery, including Beams stored in a folder.
+					if role~="Environment" or mounts[item.Parent] or
+						(not item:IsA("ParticleEmitter") and (mounts[item.Attachment0] or mounts[item.Attachment1])) then
+						add(item,false)
+					end
+				end
+			end
+		end
+		-- A manually added duplicate must not take over its owner's animated ID.
+		for _,entry in refs(scene,"VFX") do add(entry.object,true) end
+		if #effects>0 then payload.effects=effects end
+	end
+
+	function api.Serialize(updating: boolean?, vfxRequests: {any}?): any
+		api.StopPreview() -- read actual source light flags, never the preview mask
 		local validation = api.Validate()
 		assert(#validation.errors == 0, table.concat(validation.errors, "\n"))
 		local scene = getScene()
 		lastVisualObjects = {}
 		lastLocalFrames = {}
 		lastExportScene = nil
-		local origin = api.VirtualOrigin(true)
+		local origin = api.VirtualOrigin(true,updating)
+		lastSceneOrigin = origin
 		local correlation = guid()
 		local startFrame, endFrame, fps = scene:GetAttribute("FrameStart"), scene:GetAttribute("FrameEnd"), scene:GetAttribute("FPS")
 		local payload: any = {
@@ -4299,11 +5408,18 @@ return function(deps: any): any
 			correlation_id = correlation, scene_id = scene:GetAttribute("RRB_SceneId"), name = scene.Name,
 			fps = fps, frame_start = startFrame, frame_end = endFrame, duration = (endFrame-startFrame)/fps,
 			origin = { id = scene:GetAttribute("RRB_SceneId") .. ":origin", name = "SceneOrigin", cframe = components(CFrame.identity) },
+			-- The reference model can be tilted. Let Blender recover Studio's axes
+			-- without baking a world position into local tracks or Exact OBJ.
+			studio_rotation = { select(4, origin:GetComponents()) },
 			actors = {}, animated_props = {}, cameras = {}, export_camera = false,
 		}
+		if api.TerrainOptions(scene) then payload.terrain_obj=true end
 		local saved=outputFor(scene)
-		if saved and ((saved:GetAttribute("RRB_EventCount") or 0)>0 or (saved:GetAttribute("RRB_SoundCount") or 0)>0) then
+		local previousEffects={}
+		if saved and ((saved:GetAttribute("RRB_EventCount") or 0)>0 or (saved:GetAttribute("RRB_SoundCount") or 0)>0
+			or (saved:GetAttribute("RRB_VFXCount") or 0)>0) then
 			local data=readScene(scene)
+			for _,track in data.effects or {} do previousEffects[track.id]=track end
 			payload.events=data.events
 			payload.sounds=data.sounds
 			payload.scene_version=data.scene_version
@@ -4311,12 +5427,18 @@ return function(deps: any): any
 			payload.frame_start,payload.frame_end=data.frame_start,data.frame_end
 		end
 		local blocked = {}
+		local mounts={}
+		local addLights=lightsFor(payload,origin,mounts)
 		local identityScope = {rigIds = {}, partIds = {}, meshCache = {}}
 		for _, entry in api.RigEntries(scene) do
 			local graph = deps.inspectRig(entry.object)
 			local rig = deps.serializeRig(entry.object, graph, correlation, origin, identityScope)
 			for _, part in rig.parts do lastLocalFrames[part.id] = CFrame.new(table.unpack(part.cframe)) end
 			rig.coordinate_space = "SCENE_LOCAL"
+			for _,part in graph.parts or {} do
+				local owner=(graph.visualOwner and graph.visualOwner[part]) or part
+				addLights(part,entry.link:GetAttribute("RRB_ObjectId"),owner:GetAttribute("RRB_PartId") or rig.root_part_id)
+			end
 			table.insert(payload.actors, { id = entry.link:GetAttribute("RRB_ObjectId"), name = entry.object.Name,
 				role = if entry.link.Parent == scene:FindFirstChild("AnimatedProps") then "ANIMATED_PROP" else (entry.link:GetAttribute("RRB_ActorRole") or "ACTOR"), rig_type = if graph.bones and #graph.bones > 0 then "SKINNED" else "MOTOR6D", rig = rig })
 			table.insert(blocked, entry.object)
@@ -4334,14 +5456,41 @@ return function(deps: any): any
 			prop.id, prop.name = entry.link:GetAttribute("RRB_ObjectId"), entry.object.Name
 			prop.local_transform = components(origin:ToObjectSpace(worldTransform(entry.object)))
 			table.insert(payload.animated_props, prop)
+			for _,node in prop.nodes do
+				local part=lastVisualObjects[node.id]
+				if part and part:IsA("BasePart") then addLights(part,prop.id,nil) end
+			end
 		end
+		for _,node in payload.environment.nodes do
+			local part=lastVisualObjects[node.id]
+			if part and part:IsA("BasePart") then addLights(part,nil,nil) end
+		end
+		local globals,ids={},{}
+		for _,entry in refs(scene,"Lights") do
+			local item=entry.object
+			if item:IsA("Light") then
+				local parent=item.Parent
+				assert(parent and (parent:IsA("BasePart") or parent:IsA("Attachment")),item.Name.." · Part / Attachment")
+				addLights(parent,nil,nil,item)
+			else
+				assert(item:IsA("Lighting") or (item:IsA("Atmosphere") and item.Parent:IsA("Lighting")),item.Name.." · Lighting")
+				local track=atmosphereRecord(item,entry.link)
+				if ids[track.id] and item:IsA("Atmosphere") then track.id=guid(); item:SetAttribute("RRB_AtmosphereId",track.id) end
+				ids[track.id]=true
+				table.insert(globals,track)
+			end
+		end
+		if #globals>0 then payload.atmosphere=globals end
+		collectSounds(scene,payload)
+		collectEffects(scene,payload,origin,mounts,previousEffects,vfxRequests)
 		local meshCount = 0
 		for _, object in lastVisualObjects do if object:IsA("BasePart") then meshCount += 1 end end
-		assert(#payload.actors > 0 or meshCount > 0,
+		assert(#payload.actors > 0 or meshCount > 0 or payload.lights or payload.atmosphere or payload.sounds or payload.effects or payload.terrain_obj,
 			t("Фильтр окружения исключил всю геометрию. Включите «С потомками» или добавьте предмет.", "The environment scope excluded all geometry. Include descendants or add a moving prop."))
 		return payload
 	end
-	function api.Export()
+	function api.Export(updating: boolean?)
+		local exportedScene=getScene()
 		local health = deps.request({ Url = deps.endpoint .. "/v1/health", Method = "GET" })
 		local capabilities = health.capabilities or {}
 		assert(table.find(capabilities, "cinematic_scene_v2") and table.find(capabilities, "cinematic_retarget")
@@ -4349,9 +5498,33 @@ return function(deps: any): any
 			string.format(t("Версия Blender-расширения %s устарела. Обновите Rig Bridge и перезапустите Blender. Если порт 32191 занят, закройте старый экземпляр Blender.",
 				"Blender extension version %s is out of date. Update Rig Bridge and restart Blender. If port 32191 is busy, close the older Blender instance."),
 				tostring(health.addon_version or t("неизвестна", "unknown"))))
-		local payload = api.Serialize()
+		assert(not updating or table.find(capabilities,"scene_update_v1"),
+			t("Для дополнения сцены обновите расширение Blender.","Update the Blender extension to extend an existing scene."))
+		assert(exportedScene==getScene(),t("Сцена изменилась","The selection changed"))
+		assert(not api.TerrainOptions(exportedScene) or table.find(capabilities,"terrain_obj_v1"),
+			t("Установите сборку Blender 1.6.0 с Terrain и перезапустите Blender.",
+				"Install the Blender 1.6.0 build with Terrain and restart Blender."))
+		local requests=if table.find(capabilities,"vfx_textures_v1") then {} else nil
+		local payload = api.Serialize(updating,requests)
+		-- Capture the source breakdown before the HTTP request can yield.
+		-- An effect linked explicitly and found on a prop counts only once.
+		local linked, nested = {}, {}
+		for _, entry in refs(exportedScene,"VFX") do
+			local id = entry.object:GetAttribute("RRB_VFXId")
+			if id then linked[id] = true end
+		end
+		for _, effect in payload.effects or {} do
+			if not linked[effect.id] then table.insert(nested,effect.source_path) end
+		end
+		local extraLamps = #(payload.lights or {}) - api.FolderCounts(exportedScene).lamps
 		assert(not payload.events or table.find(capabilities,"timeline_events_v1"),
 			t("Для событий обновите расширение Blender до 1.2.0","Update the Blender extension to 1.2.0 for timeline events"))
+		assert((not payload.atmosphere and #refs(getScene(),"Sounds")==0) or table.find(capabilities,"studio_media_v1"),
+			t("Обновите расширение Blender для освещения и звуков Studio.","Update Blender for Studio lighting and sounds."))
+		assert(not payload.lights or table.find(capabilities,"light_tracks_v1"),
+			t("Для света обновите расширение Blender до версии 1.6.0","Update Blender extension to 1.6.0 for light tracks"))
+		assert(not payload.effects or table.find(capabilities,"vfx_tracks_v1"),
+			t("Для эффектов установите сборку Blender 1.6.0 с VFX.","Install the 1.6.0 Blender build with VFX support."))
 		assert(not payload.sounds or table.find(capabilities,"sound_tracks_v1"),
 			t("Для звуков обновите расширение Blender до 1.5.0","Update the Blender extension to 1.5.0 for sounds"))
 		for _, actor in payload.actors do
@@ -4360,11 +5533,13 @@ return function(deps: any): any
 			end
 			for _, warning in actor.rig.warnings or {} do deps.log("WARNING", warning, payload.correlation_id) end
 		end
-		local exportedScene = getScene()
-		local summary = deps.prepareGeometry(payload, capabilities)
+		local summary = deps.prepareGeometry(payload, capabilities,requests)
 		local body = HttpService:JSONEncode(payload)
+		local headers={["Content-Type"]="application/json"}
+		if updating then headers["X-RRB-Scene-Update"]="1" end
 		deps.request({ Url = deps.endpoint .. "/v1/scenes", Method = "POST",
-			Headers = { ["Content-Type"] = "application/json" }, Body = body }, capabilities)
+			Headers = headers, Body = body }, capabilities)
+		if not exportedScene:GetAttribute("RRB_SentToBlender") then exportedScene:SetAttribute("RRB_SentToBlender",true) end
 		lastExportScene = exportedScene
 		for _, warning in payload.environment.warnings do deps.log("WARNING", warning, payload.correlation_id) end
 		for _, prop in payload.animated_props do
@@ -4372,9 +5547,23 @@ return function(deps: any): any
 		end
 		local propRigs = 0
 		for _, actor in payload.actors do if actor.role == "ANIMATED_PROP" then propRigs += 1 end end
+		if #nested > 0 then
+			local limit = math.min(6,#nested)
+			deps.log("INFO",t("VFX внутри объектов","VFX inside objects").."\n"..table.concat(nested,"\n",1,limit)
+				..(if #nested>limit then "\n… +"..(#nested-limit) else ""),payload.correlation_id)
+		end
+		local function breakdown(total: number, automatic: number): string
+			return if automatic>0 then string.format(t(" (из папки %d, из объектов %d)"," (%d from folder, %d from objects)"),
+				total-automatic,automatic) else ""
+		end
 		deps.log("INFO", string.format(t("Отправлено в Blender  ·  Персонажи %d  ·  Предметы %d  ·  Окружение %d",
 			"Sent to Blender  ·  Actors %d  ·  Props %d  ·  Scenery %d"),
-			#payload.actors-propRigs, #payload.animated_props+propRigs, #payload.environment.nodes) .. "\n" .. summary, payload.correlation_id)
+			#payload.actors-propRigs, #payload.animated_props+propRigs, #payload.environment.nodes)
+			.. (if payload.lights then t("  ·  Лампы ","  ·  Lamps ")..#payload.lights..breakdown(#payload.lights,extraLamps) else "")
+			.. (if payload.atmosphere then t("  ·  Мир ","  ·  World ")..#payload.atmosphere else "")
+			.. (if payload.effects then "  ·  VFX "..#payload.effects..breakdown(#payload.effects,#nested) else "")
+			.. (if payload.sounds then t("  ·  Звуки ","  ·  Sounds ")..#payload.sounds else "") .. "\n" .. summary
+			.. (if updating then t("\nВ Blender выберите «Дополнить» или «Обновить».","\nChoose Add missing or Update in Blender.") else ""), payload.correlation_id)
 	end
 
 	function api.ExportExactOBJ()
@@ -4394,9 +5583,28 @@ return function(deps: any): any
 				table.insert(entries, {source = part, id = id, frame = lastLocalFrames[id]})
 			end
 		end
-		deps.startOBJ(entries, "RobloxRigBridgeSceneExact.obj")
+		local terrain,radius=api.TerrainOptions(scene)
+		deps.startOBJ(entries, "RobloxRigBridgeSceneExact.obj", if terrain then {
+			origin=lastSceneOrigin, sceneId=scene:GetAttribute("RRB_SceneId"), radius=radius,
+			center=scene:GetAttribute("RRB_TerrainCenter"),
+		} else nil)
 	end
 
+
+	-- Physics may have moved loose parts by the time the first viewer starts.
+	-- Keep their edit-time offsets on the generated binding only. Static props
+	-- and old exports without visual IDs do not need extra instances or data.
+	local function capturePropRest(link, object)
+		local basis=nil
+		for _,part in object:GetDescendants() do
+			if not part:IsA("BasePart") or part.Anchored then continue end
+			local key=SceneSelection.PropRestKey(part)
+			if not key then continue end
+			basis=basis or worldTransform(object)
+			link:SetAttribute(key,basis:ToObjectSpace(part.CFrame))
+		end
+		if basis then link:SetAttribute("RRB_RestPivot",basis) end
+	end
 
 	function api.ImportAnimation(payload: any, destination: Model?, copyFrom: Model?): Instance
 		api.StopPreview()
@@ -4405,6 +5613,7 @@ return function(deps: any): any
 		assert(payload.protocol_version == 1 and (payload.scene_version == 2 or payload.scene_version == 3) and payload.kind == "cinematic_animation"
 			and payload.coordinate_space == "SCENE_LOCAL", t("Формат данных катсцены не поддерживается", "Unsupported cutscene metadata format."))
 		local scene = destination or getScene()
+		checkLocation(scene)
 		unique(scene)
 		assert(payload.scene_id == scene:GetAttribute("RRB_SceneId"), t("Анимация относится к другой катсцене", "This animation belongs to a different cutscene."))
 		local importedName=sceneName(scene:GetAttribute("RRB_StudioName") or payload.name,scene)
@@ -4470,6 +5679,12 @@ return function(deps: any): any
 				resultFolder:SetAttribute("RRB_Language", language)
 				local data = Storage.Create(HttpService:JSONEncode(payload), language)
 				data.Parent = resultFolder
+				-- Runtime lookups use exact child names. Keep the actor name in
+				-- SceneData, disambiguating only the Explorer sequence.
+				local names: {[string]: boolean} = {
+					SceneData=true, Bindings=true, Play=true,
+					PlaybackAdapter=true, CinematicValidation=true, CinematicTimeline=true,
+				}
 				for _, actor in payload.actors do
 					local model = resolved[actor.id]
 					local staging: Model? = nil
@@ -4499,7 +5714,13 @@ return function(deps: any): any
 					end
 					local sequence = deps.createKeyframeSequence(model, actor.animation, resultFolder, poseTrees[actor.id])
 					if staging then staging:Destroy() end
-					sequence.Name = actor.name
+					local name, index = actor.name, 1
+					while names[name] do
+						index += 1
+						name = actor.name .. "_" .. index
+					end
+					names[name] = true
+					sequence.Name = name
 					sequence:SetAttribute("RRB_ActorId", actor.id)
 					sequence:SetAttribute("RRB_Role", actor.role)
 					sequence:SetAttribute("FPS", payload.fps)
@@ -4520,6 +5741,13 @@ return function(deps: any): any
 				end
 				for _, prop in payload.animated_props do
 					local link=Instance.new("ObjectValue"); link.Name=prop.id; link.Value=propsById[prop.id]; link.Parent=links
+					capturePropRest(link,propsById[prop.id])
+				end
+				local prior=existing or (copyFrom and outputFor(copyFrom))
+				local oldBindings=prior and prior:FindFirstChild("Bindings")
+				for _,event in payload.events or {} do
+					local old=SceneSelection.CueLink(oldBindings,event)
+					if old then addCueLink(links,event,old.Value) end
 				end
 				local event=Instance.new("RemoteEvent"); event.Name="Play"; event.Parent=resultFolder
 				local config
@@ -4532,9 +5760,15 @@ return function(deps: any): any
 						end
 					end
 				end
-				for _,item in resultFolder:GetChildren() do item:SetAttribute("RRB_Generated",true) end
+				for _,item in resultFolder:GetChildren() do
+					item:SetAttribute("RRB_Generated",true)
+					if item:IsA("ModuleScript") and item~=data then
+						item:SetAttribute("RRB_SourceHash",Install.SourceHash(item.Source))
+					end
+				end
 				resultFolder:SetAttribute("RRB_EventCount",if payload.events then #payload.events else 0)
 				resultFolder:SetAttribute("RRB_SoundCount",if payload.sounds then #payload.sounds else 0)
+				resultFolder:SetAttribute("RRB_VFXCount",if payload.effects then #payload.effects else 0)
 				resultFolder:SetAttribute("RRB_SceneName",importedName)
 				resultFolder:SetAttribute("RRB_SceneId", payload.scene_id)
 				resultFolder:SetAttribute("FPS", payload.fps)
@@ -4578,14 +5812,18 @@ return function(deps: any): any
 	function api.DuplicateScene(value: string?)
 		editable()
 		local source=getScene()
+		checkLocation(source)
 		unique(source)
 		local payload=table.clone(readScene(source))
-		if not value or value=="" then
+		if not value or not value:find("%S") then
 			local taken={}
 			for _,item in api.Scenes() do taken[string.lower(item.Name)]=true end
 			local n=1
 			repeat
-				value=source.Name..t(" копия "," copy ")..n
+				local suffix=t(" копия "," copy ")..n
+				local base=string.sub(source.Name,1,160-#suffix)
+				while not utf8.len(base) do base=string.sub(base,1,-2) end
+				value=base..suffix
 				n+=1
 			until not taken[string.lower(value)]
 		end
@@ -4600,11 +5838,12 @@ return function(deps: any): any
 			copy:SetAttribute("RRB_SceneId",payload.scene_id)
 			copy:SetAttribute("RRB_SceneVersion",2)
 			copy.WorldPivot=source:GetPivot()
-			for _,attr in {"FPS","FrameStart","FrameEnd","EnvironmentMode","RRB_VirtualOrigin","RRB_OriginPolicy"} do
+			for _,attr in {"FPS","FrameStart","FrameEnd","EnvironmentMode","RRB_VirtualOrigin","RRB_OriginPolicy",
+				"RRB_OriginReferenceId","RRB_TerrainOBJ","RRB_TerrainRadius","RRB_TerrainCenter"} do
 				copy:SetAttribute(attr,source:GetAttribute(attr))
 			end
 			-- Preserve track IDs inside the new namespace. Never clone scripts or actors.
-			for _,role in {"Actors","AnimatedProps","Environment"} do
+			for _,role in roles do
 				local group=folder(copy,role)
 				for _,entry in refs(source,role) do
 					local link=Instance.new("ObjectValue")
@@ -4612,6 +5851,8 @@ return function(deps: any): any
 					link.Value=entry.object
 					link:SetAttribute("RRB_ObjectId",entry.link:GetAttribute("RRB_ObjectId"))
 					link:SetAttribute("RRB_ActorRole",entry.link:GetAttribute("RRB_ActorRole"))
+					link:SetAttribute("RRB_VFXGroup",entry.link:GetAttribute("RRB_VFXGroup"))
+					link:SetAttribute("RRB_VFXName",entry.link:GetAttribute("RRB_VFXName"))
 					link.Parent=group
 				end
 			end
@@ -4649,7 +5890,7 @@ return function(deps: any): any
 			-- A trigger becomes user-owned as soon as its source is edited.
 			if settings and settings:IsA("ModuleScript") and #settings:GetChildren()==0
 				and settings.Source==settings:GetAttribute("RRB_DefaultTrigger") then settings:Destroy() end
-			for _,role in {"Actors","AnimatedProps","Environment"} do
+			for _,role in roles do
 				local group=scene:FindFirstChild(role)
 				if group and group:IsA("Folder") then
 					for _,link in group:GetChildren() do
@@ -4662,7 +5903,7 @@ return function(deps: any): any
 			-- Explorer also supports directly nested source Models. Keep their parent intact.
 			if #scene:GetChildren()==0 then scene:Destroy()
 			else
-				for _,key in {"RRB_CinematicScene","RRB_SceneId","RRB_LastResult","RRB_SceneVersion","RRB_StudioName"} do
+				for _,key in {"RRB_CinematicScene","RRB_SceneId","RRB_LastResult","RRB_SceneVersion","RRB_StudioName","RRB_SentToBlender"} do
 					scene:SetAttribute(key,nil)
 				end
 			end
@@ -4673,7 +5914,7 @@ return function(deps: any): any
 
 	function api.PullAnimation()
 		local scene=getScene()
-		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_version=3&sound_tracks=1&scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
+		local payload = deps.request({ Url = deps.endpoint .. "/v1/cinematics/latest?scene_version=3&sound_tracks=1&light_tracks=1&studio_media=1&vfx_tracks=1&scene_id=" .. HttpService:UrlEncode(scene:GetAttribute("RRB_SceneId")), Method = "GET" })
 		assert(scene==getScene(),t("Сцена изменилась","The selection changed"))
 		local result = api.ImportAnimation(payload)
 		deps.log("INFO", t("Сцена сохранена · ", "Saved cutscene · ") .. result:GetFullName(), payload.correlation_id)
@@ -4700,6 +5941,18 @@ return function(deps: any): any
 		api.StopPreview()
 		local settings=recording(t("Настроить запуск катсцены","Set up cutscene trigger"),function()
 			local _,config=Install.Apply(deps.playbackSources, if locale then locale.get() else nil, id, scene.Name)
+			-- Upgrade existing results on Save for game without a Blender round trip.
+			local links=target and result:FindFirstChild("Bindings")
+			if links and links:GetAttribute("RRB_Generated") then
+				for _,entry in refs(scene,"AnimatedProps") do
+					local propId=entry.link:GetAttribute("RRB_ObjectId")
+					local link=hasId(propId) and links:FindFirstChild(propId)
+					if link and link:IsA("ObjectValue") and entry.object and link.Value==entry.object
+						and not link:GetAttribute("RRB_RestPivot") and not SceneSelection.IsSkeletalProp(entry.object) then
+						capturePropRest(link,entry.object)
+					end
+				end
+			end
 			if target and config then
 				config:SetAttribute("RRB_Audience",audience)
 				config:SetAttribute("RRB_Camera",camera)
@@ -4810,6 +6063,242 @@ local function anchorFrame(anchor: any): CFrame
 	if anchor:IsA("Attachment") then return anchor.WorldCFrame end
 	assert(anchor:IsA("BasePart"), bridgeText("CutsceneAnchor должен быть Model, BasePart или Attachment", "CutsceneAnchor must be a Model, BasePart or Attachment"))
 	return anchor.CFrame
+end
+
+-- Only existing, explicitly exported Lighting objects participate. No
+-- name lookup or replacement of the user's sky, post effects or atmosphere.
+local directLayers: any={}
+function Runtime.NewAtmosphere(data: any, layers: any?): any
+	local stacks=layers or directLayers
+	local lighting=game:GetService("Lighting")
+	local targets: any={}
+	for _,item in lighting:GetChildren() do
+		if item:IsA("Atmosphere") then
+			local id=item:GetAttribute("RRB_AtmosphereId")
+			if id then
+				if targets[id]==nil then targets[id]=item else targets[id]=false end
+			end
+		end
+	end
+	local entries={}
+	for _,track in data.atmosphere do
+		local target=if track.kind=="Lighting" then lighting else targets[track.id]
+		if not target then continue end
+		local props={}
+		for field in track.keyframes[1].values do
+			local rule=(Validation.AtmosphereFields :: any)[track.kind][field]
+			if not rule then continue end
+			local readable,value=pcall(function() return target[field] end)
+			if not readable or value==nil then continue end
+			local bucket=stacks[target] or {}
+			stacks[target]=bucket
+			local stack=bucket[field] or {base=value}
+			bucket[field]=stack
+			local slot={stack=stack,rule=rule,value=value}
+			table.insert(stack,slot)
+			props[field]=slot
+		end
+		table.insert(entries,{target=target,props=props,keys=track.keyframes})
+	end
+	local function update(time: number)
+		for _,entry in entries do
+			local item=entry.target
+			if item~=lighting and item.Parent~=lighting then continue end
+			local a,b,k=Timeline.Interval(entry.keys,time)
+			for name,slot in entry.props do
+				local x,y=a.values[name],b.values[name]
+				local value=x
+				if slot.rule=="color" then
+					value=Color3.new(x[1]+(y[1]-x[1])*k,x[2]+(y[2]-x[2])*k,x[3]+(y[3]-x[3])*k)
+				elseif slot.rule~="flag" then
+					local delta=y-x
+					if name=="ClockTime" and math.abs(delta)>12 then delta=(delta+12)%24-12 end
+					value=x+delta*k
+					if name=="ClockTime" then value%=24 end
+				end
+				slot.value=value
+				if slot.stack[#slot.stack]==slot and item[name]~=value then item[name]=value end
+			end
+		end
+	end
+	local function restore()
+		for _,entry in entries do
+			local item=entry.target
+			for name,slot in entry.props do
+				local stack=slot.stack
+				local top=stack[#stack]==slot
+				table.remove(stack,table.find(stack,slot))
+				if top and (item==lighting or item.Parent==lighting) then
+					local value=if #stack>0 then stack[#stack].value else stack.base
+					pcall(function() item[name]=value end)
+				end
+				if #stack==0 then stacks[item][name]=nil end
+			end
+			if stacks[item] and next(stacks[item])==nil then stacks[item]=nil end
+		end
+		table.clear(entries)
+	end
+	return {Update=update,Restore=restore}
+end
+
+-- Light tracks are baked in scene space, like the camera. The caller owns
+-- the temporary folder. Never parent effects to live characters or Lighting.
+-- Binding is done once. The render loop only samples native controls and
+-- advances a per-emitter cursor across skipped frames.
+function Runtime.NewEffects(data: any, folder: Instance?, bindings: any?): any
+	local byId, active, follows = {}, {}, {}
+	local player
+	if bindings then
+		for _,actor in data.actors do
+			if actor.role=="PLAYER_PLACEHOLDER" then player=(bindings.Actors or {})[actor.id] end
+		end
+	end
+	local function index(object: any)
+		if object:IsA("ParticleEmitter") or object:IsA("Beam") or object:IsA("Trail") then
+			local id=object:GetAttribute("RRB_VFXId")
+			if id then byId[id]=object end
+		elseif player and object:IsA("BasePart") then
+			local name=object:GetAttribute("RRB_VFXPart")
+			local limb=name and player:FindFirstChild(name,true)
+			if limb and limb:IsA("BasePart") then
+				table.insert(follows,{part=object,limb=limb,offset=object:GetAttribute("RRB_VFXOffset")})
+			end
+		end
+	end
+	if folder then
+		for _,item in folder:GetDescendants() do index(item) end
+	else
+		for _,group in {bindings.Actors or {},bindings.Props or {},bindings.Environment or {},bindings.Media or {}} do
+			for _,root in group do
+				index(root)
+				for _,item in root:GetDescendants() do index(item) end
+			end
+		end
+	end
+	for _,track in data.effects do
+		local object=byId[track.id]
+		if not object or object.ClassName~=track.kind then
+			warn(bridgeText("Не найден эффект катсцены · ","Missing cutscene effect · ")..track.name)
+			continue
+		end
+		local saved:any={Enabled=object.Enabled}
+		if track.kind=="ParticleEmitter" then saved.Rate=object.Rate
+		elseif track.kind=="Beam" then saved.Width0,saved.Width1=object.Width0,object.Width1
+		else saved.Lifetime=object.Lifetime end
+		local clock=if track.kind=="ParticleEmitter" then "TimeScale" elseif track.kind=="Beam" then "TextureSpeed" else nil
+		table.insert(active,{object=object,track=track,saved=saved,cursor=1,
+			clock=clock,initialSpeed=if clock then (object :: any)[clock] else nil})
+	end
+	local previous: number?=nil
+	local function update(time: number, seeking: boolean?)
+		for _,entry in follows do entry.part.CFrame=entry.limb.CFrame*entry.offset end
+		if time==previous then return end
+		local frame=data.frame_start+math.floor(time*data.fps+1e-6)
+		local rewind=not seeking and previous~=nil and time<previous
+		local jump=(seeking and (not previous or math.floor(previous*data.fps+1e-6)~=frame-data.frame_start))
+			or (previous==nil and time>0.1)
+		for _,entry in active do
+			local object,track=entry.object,entry.track
+			if not object.Parent then continue end
+			if rewind or jump then
+				entry.cursor=1
+				if folder and track.kind~="Beam" then object:Clear() end
+			end
+			if not previous or #track.keyframes>1 then
+				local a,b,k=Timeline.Interval(track.keyframes,time)
+				if track.kind=="ParticleEmitter" then
+					object.Rate=a.rate+(b.rate-a.rate)*k
+				elseif track.kind=="Beam" then
+					object.Width0=a.width0+(b.width0-a.width0)*k
+					object.Width1=a.width1+(b.width1-a.width1)*k
+				else
+					object.Lifetime=a.lifetime+(b.lifetime-a.lifetime)*k
+				end
+				object.Enabled=a.enabled
+			end
+			local bursts=track.bursts
+			if bursts then
+				while entry.cursor<=#bursts and bursts[entry.cursor].frame<=frame do
+					local burst=bursts[entry.cursor]
+					if not jump or burst.frame==frame then object:Emit(burst.count) end
+					entry.cursor+=1
+				end
+			end
+		end
+		previous=time
+	end
+	local function previewSpeed(speed: number)
+		if not folder then return end
+		for _,entry in active do
+			if entry.initialSpeed and entry.object.Parent then
+				local value=entry.initialSpeed*speed
+				entry.object[entry.clock]=if entry.clock=="TimeScale" then math.min(1,value) else value
+			end
+		end
+	end
+	local function restore()
+		for _,entry in active do
+			if entry.object.Parent then
+				for property,value in entry.saved do entry.object[property]=value end
+			end
+		end
+	end
+	return {Update=update,Restore=restore,PreviewSpeed=previewSpeed}
+end
+
+function Runtime.NewLights(data: any, folder: Instance, anchor: any): any
+	local byId, lamps = {}, {}
+	for _, track in data.lights do byId[track.id] = true end
+	-- Keep unrelated lights in cloned props, remove only exported ones.
+	for _, child in folder:GetDescendants() do
+		if child:IsA("Light") and byId[child:GetAttribute("RRB_LightId")] then child:Destroy() end
+	end
+	for _, track in data.lights do
+		local carrier=Instance.new("Part")
+		carrier.Name="RRB_Light"
+		carrier.Anchored,carrier.CanCollide,carrier.CanQuery,carrier.CanTouch=true,false,false,false
+		carrier.Transparency,carrier.CastShadow=1,false
+		carrier.Size=Vector3.new(.05,.05,.05)
+		carrier.Parent=folder
+		local source=Instance.new(track.kind) :: any
+		source.Name=track.name
+		source.Enabled=false
+		if track.kind~="PointLight" then source.Face=Enum.NormalId.Front end
+		if track.kind=="SpotLight" or track.on_attachment then
+			local socket=Instance.new("Attachment")
+			socket.Parent=carrier
+			source.Parent=socket
+		else
+			source.Parent=carrier
+		end
+		table.insert(lamps,{track=track,source=source,carrier=carrier})
+	end
+	local fixed=typeof(anchor)=="CFrame"
+	local function mix(a: number,b: number,k: number): number return a+(b-a)*k end
+	local function update(time: number)
+		local base=anchorFrame(anchor)
+		for _,lamp in lamps do
+			local keys=lamp.track.keyframes
+			if fixed and lamp.applied and #keys==1 then continue end
+			local a,b,k=Timeline.Interval(keys,time)
+			local pose=base*cframe(a):Lerp(cframe(b),k)
+			local source=lamp.source
+			local x,y=a.color,b.color
+			source.Color=Color3.new(mix(x[1],y[1],k),mix(x[2],y[2],k),mix(x[3],y[3],k))
+			source.Brightness=mix(a.brightness,b.brightness,k)
+			source.Range=mix(a.range,b.range,k)
+			if lamp.track.kind~="PointLight" then source.Angle=mix(a.angle,b.angle,k) end
+			if lamp.track.kind=="SurfaceLight" and not lamp.track.on_attachment then
+				lamp.carrier.Size=Vector3.new(mix(a.width,b.width,k),mix(a.height,b.height,k),.05)
+				pose=pose*CFrame.new(0,0,.025) -- keep the emitting face at the key
+			end
+			lamp.carrier.CFrame=pose
+			source.Shadows=a.shadows
+			source.Enabled=a.enabled
+			lamp.applied=true
+		end
+	end
+	return {Update=update,Ids=byId}
 end
 
 local function rootPart(target: Instance, actor: any): BasePart?
@@ -5027,11 +6516,23 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 		mode = camera.FieldOfViewMode, cframe = camera.CFrame, focus = camera.Focus,
 	} else nil
 	local sounds = if data.sounds and options.Sounds~=false and RunService:IsClient() then Timeline.Sounds(data) else nil
+	local lightFolder: Folder? = nil
+	local hiddenLights: {[Instance]: boolean} = {}
+	local effects: any = nil
+	local lights: any = nil
+	local atmosphere: any = nil
 	local handle: any = { connection = nil, stopped = false }
 	function handle.Stop()
 		if handle.stopped then return end
 		handle.stopped = true
 		if handle.connection then handle.connection:Disconnect() end
+		if atmosphere then atmosphere.Restore() end
+		if lightFolder then lightFolder:Destroy() end
+		if effects then effects.Restore() end
+		for light in hiddenLights do
+			if light.Parent and light:IsA("Light") then light.Enabled=true end
+		end
+		table.clear(hiddenLights)
 		if sounds then sounds.Clear() end
 		for _, track in tracks do track:Stop(0) end
 		for target,base in scaledProps do offsets[target](base,unit) end
@@ -5049,6 +6550,31 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 			track.TimePosition = 0
 			track:AdjustSpeed(speed)
 		end
+		if data.atmosphere and options.Lights~=false and RunService:IsClient() then
+			atmosphere=Runtime.NewAtmosphere(data)
+		end
+		if data.lights and options.Lights~=false and RunService:IsClient() then
+			local folder=Instance.new("Folder")
+			lightFolder=folder
+			folder.Name="RRB_CinematicLights"
+			lights=Runtime.NewLights(data,folder,anchor)
+			-- The direct adapter uses the caller's objects, not disposable
+			-- clones. Only mask original lamps with a replacement track.
+			for _,group in {bindings.Actors or {},bindings.Props or {},bindings.Environment or {}} do
+				for _,root in group do
+					for _,item in root:GetDescendants() do
+						if item:IsA("Light") and item.Enabled and lights.Ids[item:GetAttribute("RRB_LightId")] then
+							hiddenLights[item]=true
+							item.Enabled=false
+						end
+					end
+				end
+			end
+			folder.Parent=workspace
+		end
+		if data.effects and options.Effects~=false and RunService:IsClient() then
+			effects=Runtime.NewEffects(data,nil,bindings)
+		end
 		if options.OnStart then options.OnStart(data, bindings) end
 	end)
 	if not started then handle.Stop(); error(tostring(startError), 0) end
@@ -5056,6 +6582,9 @@ function Runtime.Play(data: any, anchor: any, bindings: any, options: any?): any
 	local duration = Timeline.Duration(data)
 	local function apply(time: number)
 		Runtime.Apply(data, Runtime.Sample(data, time), anchor, bindings, offsets)
+		if lights then lights.Update(time) end
+		if effects then effects.Update(time) end
+		if atmosphere then atmosphere.Update(time) end
 		if sounds then sounds.Update(time,speed,true,camera~=nil) end
 	end
 	local ok, message = pcall(apply, 0)
@@ -5091,6 +6620,33 @@ local function bridgeText(ru: string, en: string): string
 end
 -- Pure contract checks used before Studio import or playback mutations.
 local Validation = {}
+
+-- Only these existing Studio properties can be read or animated.
+Validation.AtmosphereFields = {
+	Lighting={
+		ClockTime={0,24},
+		Brightness={0,100},
+		ExposureCompensation={-5,5},
+		Ambient="color",
+		OutdoorAmbient="color",
+		GlobalShadows="flag",
+		ShadowSoftness={0,1},
+		EnvironmentDiffuseScale={0,1},
+		EnvironmentSpecularScale={0,1},
+		FogColor="color",
+		FogStart={0,10000000},
+		FogEnd={0,10000000},
+	},
+	Atmosphere={
+		Density={0,1},
+		Offset={-1,1},
+		Color="color",
+		Decay="color",
+		Haze={0,10},
+		Glare={0,10},
+		StartDistance={0,10000000},
+	},
+}
 
 local function finite(value: any): boolean
 	return typeof(value) == "number" and value == value and math.abs(value) < math.huge
@@ -5172,7 +6728,7 @@ function Validation.Animation(data: any, translate: Translator?)
 		local sounds=array(data.sounds,t("Звуки","Sounds"),256)
 		assert(#sounds>0,t("Пустой список звуков","Empty sound list"))
 		local previous=data.frame_start
-		local fields={name=true,asset_id=true,channel=true,frame=true,end_frame=true,volume=true,offset=true}
+		local fields={name=true,asset_id=true,channel=true,frame=true,end_frame=true,volume=true,offset=true,looped=true,speed=true,source_id=true}
 		for index,cue in sounds do
 			local label=t("Звук ","Sound ")..index
 			assert(type(cue)=="table",label)
@@ -5189,6 +6745,9 @@ function Validation.Animation(data: any, translate: Translator?)
 				label..t(" · неверное время звука"," · invalid sound range"))
 			assert(finite(cue.volume) and cue.volume>=0 and cue.volume<=10 and finite(cue.offset)
 				and cue.offset>=0 and cue.offset<=86400,label..t(" · неверная громкость или смещение"," · invalid volume or offset"))
+			assert(cue.speed==nil or (finite(cue.speed) and cue.speed>0 and cue.speed<=20),label.." PlaybackSpeed")
+			assert(cue.looped==nil or typeof(cue.looped)=="boolean",label.." Looped")
+			if cue.source_id~=nil then stringValue(cue.source_id,label.." source_id") end
 			previous=cue.frame
 		end
 	end
@@ -5305,6 +6864,128 @@ function Validation.Animation(data: any, translate: Translator?)
 			end
 		end
 	end
+	if data.atmosphere then
+		local entries=array(data.atmosphere,"Lighting",32)
+		assert(#entries>0,"Lighting")
+		local global=false
+		for _,entry in entries do
+			stringValue(entry.id,"Lighting ID")
+			stringValue(entry.name,"Lighting name")
+			local fields: any=(Validation.AtmosphereFields :: any)[entry.kind]
+			assert(fields and not ids[entry.id] and not (global and entry.kind=="Lighting"),"Lighting ID / class")
+			ids[entry.id]=true
+			if entry.kind=="Lighting" then global=true end
+			local keys=array(entry.keyframes,entry.name,10000)
+			assert(#keys>0 and keys[1].frame==data.frame_start,entry.name)
+			local previous=-1
+			for _,key in keys do
+				assert(finite(key.time) and finite(key.frame) and key.frame%1==0 and key.frame<=data.frame_end
+					and key.time>previous and math.abs(key.time-(key.frame-data.frame_start)/data.fps)<1e-6,entry.name)
+				previous=key.time
+				assert(type(key.values)=="table" and next(key.values)~=nil,entry.name)
+				for name,value in key.values do
+					local rule=fields[name]
+					assert(rule and keys[1].values[name]~=nil,entry.name)
+					if rule=="color" then
+						assert(#array(value,name,3)==3,name)
+						for _,c in value do assert(finite(c) and c>=0 and c<=1,name) end
+					elseif rule=="flag" then assert(typeof(value)=="boolean",name)
+					else assert(finite(value) and value>=rule[1] and value<=rule[2],name) end
+				end
+				for name in keys[1].values do assert(key.values[name]~=nil,entry.name) end
+			end
+			trackCount+=1
+		end
+	end
+	if data.sounds then trackCount+=1 end
+	if data.effects~=nil then
+		local effects=array(data.effects,"VFX",256)
+		assert(#effects>0,"VFX")
+		local fields:any={ParticleEmitter={"rate"},Beam={"width0","width1"},Trail={"lifetime"}}
+		for _,effect in effects do
+			assert(type(effect)=="table","VFX")
+			stringValue(effect.id,"VFX ID")
+			stringValue(effect.name,"VFX name")
+			local label="VFX · "..effect.name
+			assert(not ids[effect.id] and fields[effect.kind],label.." · ID / class")
+			ids[effect.id]=true
+			if effect.group~=nil then
+				local group=effect.group
+				assert(type(group)=="table" and type(group.include)=="boolean",label)
+				stringValue(group.id,label.." group ID")
+				stringValue(group.name,label.." group")
+				for _,key in {"count","delay","duration"} do
+					local value=group[key]
+					assert(finite(value) and value%1==0 and value>=(if key=="delay" then 0 else 1)
+						and value<=(if key=="count" then 1000 else 10000),label.." · "..key)
+				end
+				local last=data.frame_start-1
+				if group.frames~=nil then
+					for _,frame in array(group.frames,label,1024) do
+						assert(finite(frame) and frame%1==0 and frame>last and frame<=data.frame_end,label.." group")
+						last=frame
+					end
+				end
+			end
+			local keys=array(effect.keyframes,label,10000)
+			assert(#keys>0 and keys[1].frame==data.frame_start,label)
+			local previous=data.frame_start-1
+			for _,key in keys do
+				assert(finite(key.frame) and key.frame%1==0 and previous<key.frame and key.frame<=data.frame_end
+					and finite(key.time) and math.abs(key.time-(key.frame-data.frame_start)/data.fps)<1e-6,label)
+				previous=key.frame
+				assert(type(key.enabled)=="boolean",label.." · Enabled")
+				assert(key.base_enabled==nil or type(key.base_enabled)=="boolean",label)
+				for _,field in fields[effect.kind] do
+					assert(finite(key[field]) and key[field]>=0 and key[field]<=1e6,label.." · "..field)
+				end
+			end
+			if effect.bursts~=nil then
+				assert(effect.kind=="ParticleEmitter",label.." · Emit")
+				previous=data.frame_start-1
+				for _,burst in array(effect.bursts,label,1024) do
+					assert(burst.grouped==nil or type(burst.grouped)=="boolean",label)
+					assert(finite(burst.frame) and burst.frame%1==0 and previous<burst.frame and burst.frame<=data.frame_end
+						and finite(burst.count) and burst.count%1==0 and burst.count>=1 and burst.count<=1000,label.." · Emit")
+					previous=burst.frame
+				end
+			end
+			trackCount+=1
+		end
+	end
+	if data.lights ~= nil then
+		local lights = array(data.lights, t("Свет","Lights"), 128)
+		assert(#lights>0, t("Нет источников света","Empty light list"))
+		for _,light in lights do
+			assert(typeof(light)=="table", t("Некорректный источник света","Invalid light"))
+			stringValue(light.id,"light.id")
+			stringValue(light.name,"light.name")
+			assert(not ids[light.id], t("Повторяется ID света ","Duplicate light ID ")..light.name)
+			ids[light.id]=true
+			assert(light.kind=="PointLight" or light.kind=="SpotLight" or light.kind=="SurfaceLight",
+				t("Неизвестный тип света ","Unknown light type ")..light.name)
+			assert(light.on_attachment==nil or (light.kind=="SurfaceLight" and typeof(light.on_attachment)=="boolean"), light.name.." Attachment")
+			local keys=track(light,light.name,false)
+			assert(keys[1].frame==data.frame_start and keys[#keys].frame<=data.frame_end,
+				light.name..t(" — неверный диапазон света"," — invalid light frame range"))
+			for _,key in keys do
+				local function check(value: any, lo: number, hi: number, field: string)
+					assert(finite(value) and value>=lo and value<=hi,light.name.." ["..key.frame.."] "..field)
+				end
+				assert(typeof(key.enabled)=="boolean" and typeof(key.shadows)=="boolean", light.name.." Enabled / Shadows")
+				assert(#array(key.color,light.name..".color",3)==3,light.name..".color")
+				for _,v in key.color do check(v,0,1,"Color") end
+				check(key.brightness,0,3.4e38,"Brightness")
+				check(key.range,0,120,"Range")
+				if light.kind~="PointLight" then check(key.angle,0,180,"Angle") end
+				if light.kind=="SurfaceLight" then
+					check(key.width,0.001,2048,"Width")
+					check(key.height,0.001,2048,"Height")
+				end
+			end
+			trackCount+=1
+		end
+	end
 	assert(typeof(data.export_camera) == "boolean", t("Для экспорта камеры нужно логическое значение", "export_camera must be a boolean."))
 	assert(not data.export_camera or #data.cameras > 0, t("Экспорт камеры включён, но камера не выбрана", "Camera export is enabled but the camera is missing."))
 	assert(trackCount > 0, t("Нет анимации для импорта: экспортируйте персонажа, подвижный предмет или камеру. Окружение обратно не экспортируется.", "No animation to import. Export an actor, moving prop, or camera from Blender."))
@@ -5334,7 +7015,7 @@ function Validation.Normalize(data: any, translate: Translator?): any
 	local result = {}
 	for _, key in {"protocol_version","scene_version","kind","coordinate_space","correlation_id",
 		"scene_id","name","fps","frame_start","frame_end","duration","origin","export_camera",
-		"actors","animated_props","cameras","player_start","events","sounds"} do result[key] = copy(data[key]) end
+		"actors","animated_props","cameras","player_start","events","sounds","lights","atmosphere","effects"} do result[key] = copy(data[key]) end
 	local duration = (data.frame_end-data.frame_start)/data.fps
 	local function include(track: any) duration = math.max(duration, track.keyframes[#track.keyframes].time) end
 	for _, actor in result.actors do include(actor.animation); include(actor.root_motion) end
@@ -5354,7 +7035,7 @@ local function bridgeText(ru: string, en: string): string
 	local owner = script and script.Parent
 	return if owner and owner:GetAttribute("RRB_Language") == "ru" then ru else en
 end
--- One clock for edit-mode preview. No engine services or AnimationTracks.
+-- Shared clock and sound cues for Studio preview and in-game playback.
 local Timeline = {}
 -- Blender serializes time to nine decimals. Seeking frame/fps can land a
 -- fraction of a nanosecond before the stored cut; treat those as the same key.
@@ -5434,7 +7115,7 @@ end
 
 -- One cue cursor per local view. Only IDs and timing belong to SceneData.
 -- Loading is asynchronous; late or streaming viewers join at the current time.
-function Timeline.Sounds(data: any)
+function Timeline.Sounds(data: any, previewWidget: PluginGui?, sources: any?)
 	local tracks=data.sounds
 	local nextIndex,last,shown,camera=1,nil,nil,nil
 	local active: any={}
@@ -5458,17 +7139,24 @@ function Timeline.Sounds(data: any)
 		local cue=item.cue
 		local sound=item.sound
 		if not sound then
+			local original=sources and sources[cue.asset_id]
+			if sources and (not original or not original.Parent or not original.IsLoaded) then return true end
 			sound=Instance.new("Sound")
 			item.sound=sound
 			sound.Name="RRB · "..cue.name
 			sound.Volume=cue.volume
-			sound.SoundId=cue.asset_id
-			sound.Parent=game:GetService("SoundService")
+			sound.SoundId=if original then original.SoundId else cue.asset_id
+			sound.Looped=cue.looped==true
+			sound.Parent=previewWidget or game:GetService("SoundService")
 		end
 		if now<item.start or not sound.IsLoaded then return true end
-		local position=cue.offset+now-item.start
-		if sound.TimeLength>0 and position>=sound.TimeLength then return false end
-		if item.speed~=speed then sound.PlaybackSpeed=speed; item.speed=speed end
+		local rate=cue.speed or 1
+		local position=cue.offset+(now-item.start)*rate
+		if sound.TimeLength>0 and position>=sound.TimeLength then
+			if not cue.looped then return false end
+			position%=sound.TimeLength
+		end
+		if item.speed~=speed then sound.PlaybackSpeed=speed*rate; item.speed=speed end
 		if not item.started then
 			sound.TimePosition=position
 			sound:Play()
@@ -5556,13 +7244,13 @@ function Timeline.New(duration: number, hooks: any): any
 		end
 		return ok
 	end
-	local function draw(): boolean
+	local function draw(seeking: boolean?): boolean
 		return guarded(function()
 			if not self.active then
 				self.active = true -- Cleanup also runs if begin fails halfway.
 				hooks.begin()
 			end
-			hooks.apply(self.time, self.camera)
+			hooks.apply(self.time, self.camera, seeking)
 		end)
 	end
 	function self.Play()
@@ -5577,7 +7265,7 @@ function Timeline.New(duration: number, hooks: any): any
 		assert(type(time) == "number" and time == time and math.abs(time) < math.huge, bridgeText("Некорректное время таймлайна", "Invalid timeline time"))
 		self.time = math.clamp(time, 0, self.duration)
 		self.state = "PAUSED"
-		if draw() then changed() end
+		if draw(true) then changed() end
 	end
 	function self.SeekFraction(fraction: number) self.Seek(math.clamp(fraction, 0, 1)*self.duration) end
 	function self.SetCamera(enabled: boolean)
@@ -5791,10 +7479,16 @@ return function(deps: any): any
 	end
 	local function session(data: any, anchor: CFrame, bindings: any): any
 		local visibility = deps.newMask()
+		local sourceAnchor, effectMap = anchor, {}
 		local self: any = { folder = nil, pending = {}, actors = {}, props = {}, camera = nil,
 			EnforceVisibility = visibility.EnforceVisibility }
 		local function cloneForPreview(source: Instance?, factory: any): Instance
-			local clone = if source then source:Clone() else factory()
+			local clone
+			if source and data.effects then
+				local mapped=deps.cloneSources({source},self.folder)
+				for original,copy in mapped do effectMap[original]=copy end
+				clone=mapped[source]
+			else clone = if source then source:Clone() else factory() end
 			assert(clone, t("Для предпросмотра включите Archivable у объекта.", "Enable Archivable on the object to preview it."))
 			table.insert(self.pending, clone)
 			return clone
@@ -5808,9 +7502,12 @@ return function(deps: any): any
 				elseif object:IsA("BasePart") then
 					object.Anchored, object.CanCollide, object.CanTouch, object.CanQuery = true, false, false, false
 					object.LocalTransparencyModifier = 0
+				elseif object:IsA("Decal") or object:IsA("Texture") then
+					object.LocalTransparencyModifier = 0
 				elseif object:IsA("Humanoid") then
 					object.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
-				elseif object:IsA("Motor6D") then object.Enabled = false end
+				elseif object:IsA("Motor6D") or object:IsA("Weld") or object:IsA("ManualWeld")
+					or object:IsA("WeldConstraint") or object:IsA("Constraint") then object.Enabled = false end
 			end
 		end
 		function self.Begin()
@@ -5852,8 +7549,37 @@ return function(deps: any): any
 				anchor = if auto then deps.placement.Raise(anchor,anchor,data,self,Runtime,bindings,data,nil) else anchor*offset
 			end
 			-- Clone first, so the copy keeps the original effects and material settings.
+			if visibility.RememberIn then visibility.RememberIn(self.folder) end
+			if data.effects then
+				deps.stageEffects(data,bindings,self.folder,effectMap,anchor*sourceAnchor:Inverse(),visibility.HideOne)
+				self.effects=Runtime.NewEffects(data,self.folder)
+			end
 			for source in sources do visibility.Hide(source) end
+			if data.lights then
+				self.lights=Runtime.NewLights(data,self.folder,anchor)
+				for _,root in bindings.Environment or {} do
+					for _,object in root:GetDescendants() do
+						if object:IsA("Light") and self.lights.Ids[object:GetAttribute("RRB_LightId")] then
+							visibility.Hide(object)
+						end
+					end
+				end
+			end
+			for _,source in bindings.Media or {} do visibility.HideOne(source) end
+			if data.atmosphere then self.atmosphere=Runtime.NewAtmosphere(data) end
 			self.folder.Parent = workspace
+		end
+		function self.IsPresent(): boolean
+			-- Undo, removing a preview copy in Explorer or reloading the plugin
+			-- can detach the preview without going through the transport.
+			if not self.folder or self.folder.Parent ~= workspace then return false end
+			for _, actor in self.actors do
+				if not actor.root or not actor.root:IsDescendantOf(self.folder) then return false end
+			end
+			for _, clone in self.pending do
+				if clone.Parent ~= self.folder then return false end
+			end
+			return true
 		end
 		function self.RestoreCamera()
 			local saved = self.camera
@@ -5875,7 +7601,7 @@ return function(deps: any): any
 			end
 			self.camera = nil
 		end
-		function self.Apply(time: number, useCamera: boolean)
+		function self.Apply(time: number, useCamera: boolean, seeking: boolean?)
 			local samples = Runtime.Sample(data, time)
 			for _, actor in self.actors do
 				local poses = Runtime.SamplePoses(actor.data.animation, time)
@@ -5886,6 +7612,9 @@ return function(deps: any): any
 				local sample = samples.animated_props[prop.data.id]
 				prop.move(anchor*sample.cframe,sample.scale)
 			end
+			if self.lights then self.lights.Update(time) end
+			if self.effects then self.effects.Update(time,seeking) end
+			if self.atmosphere then self.atmosphere.Update(time) end
 			if useCamera and #data.cameras > 0 then
 				local camera = workspace.CurrentCamera
 				assert(camera, t("Камера Studio отсутствует.", "Studio camera is missing."))
@@ -5904,6 +7633,7 @@ return function(deps: any): any
 				if not ok then table.insert(errors,tostring(message)) end
 			end
 			attempt(self.RestoreCamera)
+			if self.atmosphere then attempt(self.atmosphere.Restore) end
 			attempt(function() if self.folder then self.folder:Destroy(); self.folder = nil end end)
 			for _, clone in self.pending do attempt(function() clone:Destroy() end) end
 			attempt(visibility.Restore)
@@ -5916,14 +7646,19 @@ return function(deps: any): any
 	function Preview.New(data: any, anchor: any, bindings: any, onError: any): any
 		data = deps.validation.Normalize(data, t)
 		local active: any = nil
-		local sounds = if data.sounds then Timeline.Sounds(data) else nil
+		-- Edit mode permits Sound:Play() under a PluginGui. Keep the same
+		-- instance so seeking, pausing and stopping still control what we hear.
+		local sounds = if data.sounds then Timeline.Sounds(data, deps.soundParent) else nil
 		local controller = Timeline.New(Timeline.Duration(data), {
 			begin = function()
 				active = if deps.session then deps.session(data,anchor,bindings) else session(data,anchor,bindings)
 				active.Begin()
 			end,
-			apply = function(time: number, camera: boolean) active.Apply(time,camera) end,
+			apply = function(time: number, camera: boolean, seeking: boolean?) active.Apply(time,camera,seeking) end,
 			changed = function(state)
+				if active and active.effects then
+					active.effects.PreviewSpeed(if state.state=="PLAYING" then state.speed else 0)
+				end
 				if sounds then
 					if state.state=="PLAYING" then sounds.Update(state.time,state.speed,true,true)
 					else sounds.Clear() end
@@ -5932,7 +7667,32 @@ return function(deps: any): any
 			restore = function() if active then active.Restore(); active = nil end end,
 			error = onError,
 		})
+		-- Edit preview can seek and rewind freely. Show the marker time
+		-- without firing gameplay callbacks or running the place's scripts.
+		if data.events and #data.events>0 then
+			local markers: {any} = {}
+			for _,event in data.events do
+				local last=markers[#markers]
+				if last and last.frame==event.frame then
+					last.count+=1
+				else
+					table.insert(markers,{frame=event.frame,time=(event.frame-data.frame_start)/data.fps,
+						name=event.name,count=1})
+				end
+			end
+			function controller.EventLabel(): string?
+				if not controller.active then return nil end
+				local marker=Timeline.Interval(markers,controller.time)
+				local elapsed=controller.time-marker.time
+				if elapsed < -1e-9 or elapsed >= (if controller.state=="PLAYING" then 0.8 else 1/data.fps) then return nil end
+				return if marker.count==1 then marker.name else marker.name.." +"..(marker.count-1)
+			end
+		end
 		local function tick(delta: number)
+			if controller.active and active and active.IsPresent and not active.IsPresent() then
+				controller.Stop()
+				return
+			end
 			if controller.active and active and active.EnforceVisibility then
 				local ok, problem = pcall(active.EnforceVisibility)
 				if not ok then
@@ -5941,7 +7701,13 @@ return function(deps: any): any
 					return
 				end
 			end
+			local playing = controller.state == "PLAYING"
 			controller.Tick(delta)
+			-- A natural finish must release the camera and original objects.
+			-- Explicit pause and seeking, including to the last frame, hold the pose.
+			if playing and controller.state == "PAUSED" and controller.time >= controller.duration then
+				controller.Stop()
+			end
 		end
 		local connection
 		if deps.connect then
@@ -6009,6 +7775,18 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		corner.Parent = item
 	end
 
+	local function run(action: () -> ())
+		if busy then
+			deps.log("INFO", t("Дождитесь завершения текущей операции.", "Wait for the current operation to finish."))
+			return
+		end
+		busy = true
+		local ok, message = pcall(action)
+		busy = false
+		if not ok then deps.log("ERROR", tostring(message)) end
+		api.Refresh()
+	end
+
 	local function button(container: Frame, ru: string, en: string?, action: () -> (), start: number?, width: number?, primary: boolean?): TextButton
 		local from, span = start or 0, width or 1
 		local item = Instance.new("TextButton")
@@ -6024,17 +7802,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		item.Parent = container
 		round(item, 6)
 		if en then locale.bind(item, "Text", ru, en) else item.Text = ru end
-		local connection = item.Activated:Connect(function()
-			if busy then
-				deps.log("INFO", t("Дождитесь завершения текущей операции.", "Wait for the current operation to finish."))
-				return
-			end
-			busy = true
-			local ok, message = pcall(action)
-			busy = false
-			if not ok then deps.log("ERROR", tostring(message)) end
-			api.Refresh()
-		end)
+		local connection = item.Activated:Connect(function() run(action) end)
 		-- Dynamic scene entries disconnect when their rows are removed.
 		if container.Parent ~= sceneMenu and container.Parent.Name~="EventRows" then table.insert(connections, connection) end
 		return item
@@ -6069,8 +7837,53 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		end
 	end)
 	local sceneInfo = label("", nil, 3)
+	sceneInfo.Name = "CutsceneCounts"
+	local function showCounts(scene: Model, counts: any)
+		sceneInfo.Text = string.format(t("Персонажи %d  ·  Предметы %d  ·  Окружение %d",
+			"Actors %d  ·  Props %d  ·  Environment %d"), counts.actors, counts.props, counts.environment)
+			..(if api.TerrainOptions(scene) then " + Terrain" else "")
+			..string.format(t("\nВ папках  ·  Лампы %d  ·  Мир %d  ·  Звуки %d  ·  VFX %d",
+				"\nFolders  ·  Lamps %d  ·  World %d  ·  Sounds %d  ·  VFX %d"),
+				counts.lamps, counts.globals, counts.sounds, counts.effects)
+	end
+	-- Explorer can change the contents without changing the selection. Watch
+	-- only the folder level and the links, never all parts of a map.
+	local watched: Model? = nil
+	local watches: {RBXScriptConnection} = {}
+	local function watchFolders(scene: Model?)
+		if watched==scene then return end
+		for _, connection in watches do connection:Disconnect() end
+		table.clear(watches)
+		watched=scene
+		if not scene then return end
+		local queued=false
+		local function changed()
+			if queued then return end
+			queued=true
+			task.defer(function()
+				if watched~=scene then return end
+				watchFolders(nil)
+				watchFolders(scene)
+				showCounts(scene,api.FolderCounts(scene))
+			end)
+		end
+		local function watch(parent: Instance)
+			table.insert(watches,parent.ChildAdded:Connect(changed))
+			table.insert(watches,parent.ChildRemoved:Connect(changed))
+		end
+		watch(scene)
+		for _, category in {"Actors","AnimatedProps","Environment","Lights","Sounds","VFX"} do
+			local folder=scene:FindFirstChild(category)
+			if not folder then continue end
+			watch(folder)
+			for _, link in folder:GetChildren() do
+				if link:IsA("ObjectValue") then table.insert(watches,link.Changed:Connect(changed)) end
+			end
+		end
+	end
 	local createRow = row(4)
 	local nameInput = Instance.new("TextBox")
+	nameInput.Name = "CutsceneName"
 	nameInput.Text = ""
 	nameInput.ClearTextOnFocus = false
 	nameInput.Font, nameInput.TextSize = Enum.Font.BuilderSans, 13
@@ -6088,12 +7901,22 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 	inputStroke.Color, inputStroke.Transparency = colors.border, 0.1
 	inputStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 	inputStroke.Parent = nameInput
-	button(createRow, "Создать", "Create", function()
+	local createButton=button(createRow, "Создать", "Create", function()
 		api.CreateScene(if nameInput.Text ~= "" then nameInput.Text else nil)
 		nameInput.Text = ""
 	end, 0.71, 0.29)
 
+	local moved=label("Модель сдвинута относительно сохранённого положения. Выберите место для катсцены.",
+		"The model moved from its saved location. Choose the cutscene position.",8)
+	local location=row(9,38)
+	local movedScene: Model?=nil
+	local function confirm(restore)
+		if movedScene then api.ConfirmLocation(movedScene,restore) end
+	end
+	button(location,"Вернуть на место","Restore position",function() confirm(true) end,0,.5)
+	button(location,"Оставить здесь","Use this position",function() confirm(false) end,.5,.5)
 	local categoryRow = row(1, 34, objectCard)
+	local secondRow = row(2, 34, objectCard)
 	local categoryButtons = {}
 	local categories = {
 		{ key = "Actors", ru = "Персонаж", en = "Actor",
@@ -6105,23 +7928,66 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		{ key = "Environment", ru = "Окружение", en = "Environment",
 			helpRu = "Выберите декорации для постановки сцены в Blender.",
 			helpEn = "Select static scenery to frame the shot in Blender." },
+		{ key="Lights",ru="Освещение",en="Lighting",
+			helpRu="Лампы внутри моделей попадут в пакет автоматически. Мир — Lighting и Atmosphere.",
+			helpEn="Lamps inside scene objects are included automatically. World includes Lighting and Atmosphere." },
+		{ key="Sounds",ru="Звуки",en="Sounds",
+			helpRu="Добавьте Sound или папку. Оставьте эту панель открытой для звука с таймлайна Blender.",
+			helpEn="Add a Sound or folder. Keep this panel open to hear the Blender timeline." },
+		{ key="VFX",ru="Эффекты",en="VFX",
+			helpRu="Эффекты внутри объектов отправятся автоматически. Сюда можно добавить отдельный эффект или папку. Для взрыва выберите деталь или Attachment.",
+			helpEn="Effects inside scene objects transfer automatically. Add separate effects or a whole folder here. For an impact, select a part or Attachment." },
 	}
-	local explanation = label("", nil, 2, objectCard)
+	local explanation = label("", nil, 3, objectCard)
 	for index, category in categories do
-		categoryButtons[category.key] = button(categoryRow, category.ru, category.en, function()
+		local media=index>3
+		local count=3
+		categoryButtons[category.key] = button(if media then secondRow else categoryRow, category.ru, category.en, function()
 			role = category.key
-		end, (index - 1) / #categories, 1 / #categories)
+		end, (index - (if media then 4 else 1)) / count, 1 / count)
 	end
-	button(row(3, nil, objectCard), "+  Добавить выделенное", "+  Add selection", function() api.AddSelection(role) end)
+	button(row(4, nil, objectCard), "+  Добавить выделенное", "+  Add selection", function() api.AddSelection(role) end)
+
+	local listen=true
+	local terrainRow=row(5,34,objectCard)
+	local terrainToggle=button(terrainRow,"",nil,function() api.ConfigureTerrain(false) end,0,.58)
+	local terrainRadius=button(terrainRow,"",nil,function() api.ConfigureTerrain(true) end,.58,.42)
+	local centerRow=row(6,30,objectCard)
+	local terrainCenter=button(centerRow,"",nil,function() api.TerrainCenter() end)
+	local impactRow=row(5,nil,objectCard)
+	impactRow.Visible=false
+	button(impactRow,"+  Создать взрыв","+  Create impact",function() api.AddImpact() end)
+	local monitorRow=row(7,nil,objectCard)
+	local monitor: TextButton
+	monitor=button(monitorRow,"",nil,function()
+		listen=not listen
+		if not listen then api.StopAudition() end
+	end)
+	local audioState="idle"
+	local function updateMonitor()
+		monitor.Text=if not listen then t("Звук из Blender · выкл","Blender audio · off")
+			elseif audioState=="offline" then t("Звук из Blender · нет связи","Blender audio · offline")
+			elseif audioState=="missing" then t("Звук из Blender · проверьте ID","Blender audio · check IDs")
+			elseif audioState=="playing" then t("Звук из Blender · играет","Blender audio · playing")
+			else t("Звук из Blender · вкл","Blender audio · on")
+	end
+	function api.AudioState(state)
+		if state~=audioState then audioState=state; updateMonitor() end
+	end
+	local runService=game:GetService("RunService")
+	table.insert(connections,runService.Heartbeat:Connect(function()
+		api.AuditionStep(listen and monitorRow.Visible and widget~=nil and widget.Enabled and card.Visible and runService:IsEdit())
+	end))
 
 	button(row(1, 38, transferCard), "Отправить сцену в Blender  →", "Send scene to Blender  →", function() api.Export() end, 0, 1, true)
-	local transferRow = row(2, 36, transferCard)
+	button(row(2, 34, transferCard), "Дополнить или обновить в Blender", "Add to or update in Blender", function() api.Export(true) end)
+	local transferRow = row(3, 36, transferCard)
 	local importButton=button(transferRow, "", nil, function() api.PullAnimation() end, 0, 0.55)
 	button(transferRow, "Точный OBJ", "Exact OBJ", function() api.ExportExactOBJ() end, 0.55, 0.45)
-	button(row(3, 34, transferCard), "Настроить запуск в игре", "Set up in-game trigger", function() api.OpenTrigger() end)
-	local playbackSettings = require(script.Parent.PlaybackSettings)(transferCard, 4, colors, locale, true, api.SavePlayback, deps.log)
+	button(row(4, 34, transferCard), "Настроить запуск в игре", "Set up in-game trigger", function() api.OpenTrigger() end)
+	local playbackSettings = require(script.Parent.PlaybackSettings)(transferCard, 5, colors, locale, true, api.SavePlayback, deps.log)
 	local feedback = makeLabel(transferCard, "", Enum.Font.BuilderSans, 14, colors.muted, nil, true)
-	feedback.LayoutOrder = 5
+	feedback.LayoutOrder = 6
 	feedback.Visible = false
 	function api.Status(message: string, color: Color3)
 		feedback.Text, feedback.TextColor3, feedback.Visible = message, color, message ~= ""
@@ -6138,7 +8004,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 	local page=1
 	local showing=nil
 	local function showEvents(index)
-		local events,start,fps,sounds=api.EventList()
+		local events,start,fps,sounds,bindings=api.EventList()
 		if sounds then
 			events=table.clone(events)
 			for _,sound in sounds do table.insert(events,sound) end
@@ -6150,6 +8016,13 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		page=math.clamp(index,1,math.max(1,math.ceil(#events/8)))
 		local hint=if #events==0 then t("В этой сцене нет событий.","This scene has no events.")
 			else t("Выберите событие для перехода. Игровой код не запускается.","Select an event to seek. Preview never runs game code.")
+		for _,event in events do
+			if not event.asset_id and event.channel~="SERVER" then
+				hint=t("Предпросмотр показывает отметку. Эффект запускается в F5. Выберите BindableEvent или его модель и нажмите «Связать».",
+					"Preview shows the marker. The effect runs in F5. Select a BindableEvent or its model and click Link.")
+				break
+			end
+		end
 		label(hint,nil,1,eventMenu)
 		for i=(page-1)*8+1,math.min(#events,page*8) do
 			local event=events[i]
@@ -6157,8 +8030,18 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 			local channel=if event.channel=="SERVER" then t("Сервер","Server")
 				elseif event.channel=="VISUAL" then t("Зрители","Viewers") else t("Камера","Camera")
 			if event.asset_id then channel=t("Звук","Sound").." · "..channel end
-			button(row(i+1,34,eventMenu),string.format("%d · %.3f %s · %s · %s",event.frame,seconds,t("с","s"),channel,event.name),nil,
-				function() previewUI.Seek(seconds) end)
+			local canLink=not event.asset_id and event.channel~="SERVER" and bindings~=nil
+			local target=canLink and api.EventTarget(bindings,event)
+			local entry=row(i+1,if target then 54 else 34,eventMenu)
+			local caption=string.format("%d · %.3f %s · %s · %s",event.frame,seconds,t("с","s"),channel,event.name)
+			if target then caption..="\n→ "..target end
+			button(entry,caption,nil,function() previewUI.Seek(seconds) end,0,if canLink then .73 else 1)
+			if canLink then
+				button(entry,if target then t("Отвязать","Unlink") else t("Связать","Link"),nil,function()
+					api.LinkEvent(event,target~=nil)
+					showEvents(page)
+				end,.73,.27)
+			end
 		end
 		if #events>8 then
 			local pages=row(#events+2,30,eventMenu)
@@ -6219,9 +8102,35 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		pendingDelete=nil
 		confirmation.Visible=false
 	end,0.5,0.5)
-	button(actions,"Переименовать","Rename",function()
-		api.RenameScene(nameInput.Text)
+	local renameRow=row(5)
+	local renaming: Model?=nil
+	local function cancelRename()
+		renaming=nil
 		nameInput.Text=""
+	end
+	local function saveName()
+		local current=api.Info()
+		assert(renaming and current and current.scene==renaming, t("Сцена изменилась","The selection changed"))
+		api.RenameScene(nameInput.Text)
+		cancelRename()
+	end
+	button(renameRow,"Сохранить имя","Save name",saveName,0,0.6,true)
+	button(renameRow,"Отмена","Cancel",cancelRename,0.6,0.4)
+	table.insert(connections,nameInput.FocusLost:Connect(function(enterPressed)
+		if enterPressed and renaming then run(saveName) end
+	end))
+	button(actions,"Переименовать","Rename",function()
+		local scene=api.Info().scene
+		pendingDelete=nil
+		renaming=scene
+		if nameInput.Text:find("%S") then
+			saveName()
+		else
+			nameInput.Text=scene.Name
+			nameInput:CaptureFocus()
+			nameInput.CursorPosition=#nameInput.Text+1
+			nameInput.SelectionStart=1
+		end
 	end,0,0.4)
 	local duplicate=button(actions,"Дублировать","Duplicate",function()
 		api.DuplicateScene(nameInput.Text)
@@ -6232,13 +8141,36 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		pendingDelete={scene=scene,id=scene:GetAttribute("RRB_SceneId")}
 		confirmation.Visible=true
 	end,0.75,0.25)
-	local actionHelp=label("Для нового имени или названия копии используйте поле выше.",
-		"Use the field above for a new name or a copy name.",7)
+	local actionHelp=label("Нажмите «Переименовать», чтобы изменить имя. Для копии можно заранее ввести новое имя.",
+		"Click Rename to edit the name. To name a copy, enter its name before clicking Duplicate.",7)
 
 	function api.Refresh()
 		local current = api.Info()
 		local target = current and current.duration and current.scene
-		actions.Visible,actionHelp.Visible,duplicate.Visible=current~=nil,current~=nil,target~=nil
+		movedScene=if current and current.displaced then current.scene else nil
+		moved.Visible,location.Visible=movedScene~=nil,movedScene~=nil
+		monitorRow.Visible=current~=nil and (current.sounds or 0)>0
+		impactRow.Visible=current~=nil and role=="VFX"
+		terrainRow.Visible=current~=nil and role=="Environment"
+		local showTerrain=false
+		if terrainRow.Visible then
+			local enabled,radius=api.TerrainOptions(current.scene)
+			showTerrain=enabled
+			terrainToggle.Text=(if enabled then "☑  " else "☐  ").."Terrain · OBJ"
+			terrainToggle.Size=if enabled then UDim2.new(.58,-6,1,0) else UDim2.new(1,0,1,0)
+			terrainRadius.Visible=enabled
+			terrainRadius.Text=t("Радиус · ","Radius · ")..radius
+			local center=current.scene:GetAttribute("RRB_TerrainCenter")
+			terrainCenter.Text=if center then string.format(t("Сбросить центр · %.0f, %.0f, %.0f","Reset centre · %.0f, %.0f, %.0f"),
+				center.X,center.Y,center.Z) else t("Центр Terrain по выделенному","Centre Terrain on selection")
+		end
+		centerRow.Visible=showTerrain
+		updateMonitor()
+		if renaming and (not current or current.scene~=renaming) then cancelRename() end
+		renameRow.Visible,createButton.Visible=renaming~=nil,renaming==nil
+		nameInput.Size=if renaming then UDim2.new(1,0,1,0) else UDim2.new(0.71,-6,1,0)
+		actions.Visible=current~=nil and not renaming
+		actionHelp.Visible,duplicate.Visible=actions.Visible,target~=nil
 		if pendingDelete and (not current or current.scene~=pendingDelete.scene) then pendingDelete=nil end
 		confirmation.Visible=pendingDelete~=nil
 		if pendingDelete then
@@ -6255,14 +8187,19 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		previewCard.Visible = current ~= nil and current.duration ~= nil
 		transferCard.Visible, objectCard.Visible = current ~= nil, current ~= nil
 		scenePicker.Text = if current then current.scene.Name .. " ▾" else t("Выбрать катсцену ▾", "Select a cutscene ▾")
-		sceneInfo.Text = if current then string.format(t("Персонажи %d   ·   Предметы %d   ·   Окружение %d",
-			"Actors %d   ·   Props %d   ·   Environment %d"), current.actors, current.props, current.environment)
-			else t("Создайте или откройте катсцену.", "Create or open a cutscene.")
+		watchFolders(current and current.scene)
+		if current then showCounts(current.scene,current)
+		else sceneInfo.Text=t("Создайте или откройте катсцену.", "Create or open a cutscene.") end
 		for _, category in categories do
 			local active = category.key == role
 			categoryButtons[category.key].BackgroundColor3 = if active then colors.selected else colors.cardHover
 			categoryButtons[category.key].TextColor3 = if active then colors.accentText else colors.muted
-			if active then explanation.Text = t(category.helpRu, category.helpEn) end
+			if active then
+				explanation.Text = if showTerrain then t(
+					"«Точный OBJ» захватит рельеф. По умолчанию центр совпадает с началом сцены. Нажмите на радиус, чтобы изменить его в студах.",
+					"Exact OBJ includes terrain. The centre defaults to the scene origin. Click the radius to change the size in studs.")
+					else t(category.helpRu, category.helpEn)
+			end
 		end
 		if sceneMenu.Visible then
 			for _, child in sceneMenu:GetChildren() do
@@ -6274,8 +8211,12 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		if card.Visible then api.Refresh() end
 	end))
 	function api.ClosePreview()
+		api.StopAudition()
 		api.StopPreview()
 		sceneMenu.Visible = false
+		if renaming then cancelRename() end
+		pendingDelete=nil
+		confirmation.Visible=false
 	end
 	function api.PreviewStopped()
 		previewUI.Reset()
@@ -6285,6 +8226,7 @@ return function(api: any, deps: any, parent: Instance, makeCard: any, makeLabel:
 		previewUI.Destroy()
 		for _, connection in connections do connection:Disconnect() end
 		connections = {}
+		watchFolders(nil)
 	end
 	api.Refresh()
 	return card
@@ -6293,6 +8235,34 @@ end
 <Item class="ModuleScript" referent="RBX_CinematicSelection"><Properties><string name="Name">CinematicSelection</string><ProtectedString name="Source"><![CDATA[--!strict
 -- Both plugin-created references and ordinary Explorer children are supported.
 local Selection = {}
+
+function Selection.IsEffect(object: Instance): boolean
+	return object:IsA("ParticleEmitter") or object:IsA("Beam") or object:IsA("Trail")
+end
+
+-- Visual IDs are assigned by the scene exporter. Wheels and other siblings
+-- often share a name, so names and the order of GetDescendants are unsafe.
+function Selection.PropRestKey(part: Instance): string?
+	local id=part:GetAttribute("RRB_VisualId")
+	if type(id)~="string" or #id>80 or not id:match("^vis%-[%w%-]+$") then return nil end
+	return "RRB_Rest_"..string.gsub(id,"%-","_")
+end
+
+-- Only explicitly linked local cues can invoke BindableEvents. A reused
+-- marker ID after a rename or channel change must not call an old target.
+function Selection.CueKey(event: any): string
+	return "RRB_LocalCue_"..tostring(event.id)
+end
+
+function Selection.CueLink(bindings: any, event: any): any
+	if not bindings or (event.channel~="VISUAL" and event.channel~="CAMERA") then return nil end
+	local link=bindings:FindFirstChild(Selection.CueKey(event))
+	if link and link:IsA("ObjectValue") and link:GetAttribute("RRB_LocalCue")==event.channel
+		and link:GetAttribute("RRB_CueName")==event.name and link:GetAttribute("RRB_Generated")==true then
+		return link
+	end
+	return nil
+end
 
 function Selection.IsSkeletalProp(object: Instance?): boolean
 	if not object or not (object:IsA("Model") or object:IsA("BasePart")) then return false end
@@ -6323,9 +8293,33 @@ function Selection.Entries(scene: any, role: string): {any}
 		end
 	end
 	for _, child in children do
-		if not seen[child] and (child:IsA("Model") or child:IsA("BasePart") or child:IsA("Folder")) then
+		local media=role=="Lights" or role=="Sounds" or role=="VFX"
+		if not seen[child] and ((not media and (child:IsA("Model") or child:IsA("BasePart") or child:IsA("Folder")))
+			or (role=="Sounds" and child:IsA("Sound")) or (role=="Lights" and child:IsA("Light"))
+			or (role=="VFX" and Selection.IsEffect(child))) then
 			table.insert(result, {link=child, object=child})
 			seen[child] = true
+		end
+	end
+	return result
+end
+
+-- Explicit media references can be outside the scene geometry.
+-- Mask only sources that actually have an exported replacement track.
+function Selection.Media(scene: any, data: any): {any}
+	local result,ids={},{}
+	if not scene then return result end
+	for _,entry in data.lights or {} do ids[entry.id]=true end
+	for _,entry in data.effects or {} do ids[entry.id]=true end
+	for _,cue in data.sounds or {} do if cue.source_id then ids[cue.source_id]=true end end
+	for _,role in {"Lights","Sounds","VFX"} do
+		for _,entry in Selection.Entries(scene,role) do
+			local object=entry.object
+			if object and ((object:IsA("Light") and ids[object:GetAttribute("RRB_LightId")])
+				or (Selection.IsEffect(object) and ids[object:GetAttribute("RRB_VFXId")])
+				or (object:IsA("Sound") and ids[entry.link:GetAttribute("RRB_ObjectId")])) then
+				table.insert(result,object)
+			end
 		end
 	end
 	return result
@@ -6361,6 +8355,11 @@ local ok, data = pcall(HttpService.JSONDecode, HttpService, json)
 assert(ok and typeof(data) == "table", bridgeText("Не удалось прочитать данные катсцены. Импортируйте анимацию повторно.", "Could not read cutscene data. Import the animation again."))
 return data
 ]==]
+
+function Storage.IsLoader(item: ModuleScript): boolean
+	local count,bytes=item:GetAttribute("RRB_ChunkCount"),item:GetAttribute("RRB_JsonBytes")
+	return type(count)=="number" and type(bytes)=="number" and item.Source==string.format(LOADER,count,bytes)
+end
 
 function Storage.Create(json: string, language: string?): ModuleScript
 	local function bridgeText(ru: string, en: string): string
@@ -6402,6 +8401,28 @@ end
 
 return Storage
 ]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX_CinematicImpact"><Properties><string name="Name">CinematicImpact</string><ProtectedString name="Source"><![CDATA[--!strict
+-- Editable impact preset. Durations and delays in seconds, distances in studs.
+-- Each row becomes a regular, disabled ParticleEmitter under a single Attachment.
+return {
+	{name="Fire", texture="fire_main", count=135, delay=0, life={.23,.47}, speed={5,12},
+		spread=220, acceleration=3, drag=5, glow=.72,
+		color={{0,1,.86,.32},{.25,1,.45,.06},{.63,1,.19,.02},{1,.33,.04,.015}},
+		alpha={{0,0,0},{.55,.1,.09},{1,1,0}}, size={{0,.58,.15},{.27,1.5,.33},{1,.82,.3}}},
+	{name="Smoke", texture="smoke_main", count=65, delay=2/30, life={.65,1.14}, speed={3.8,9},
+		spread=197, acceleration=5, drag=4.4, glow=0,
+		color={{0,.88,.38,.11},{.24,.32,.28,.25},{.57,.38,.36,.36},{1,.64,.65,.68}},
+		alpha={{0,.9,0},{.27,.13,.07},{.58,.52,.11},{1,1,0}}, size={{0,.15,.09},{.22,1.3,.48},{1,2.65,.92}}},
+	{name="Sparks", texture="sparkles_main", count=210, delay=0, life={.2,.79}, speed={6,23},
+		spread=210, acceleration=-27, drag=2.6, glow=.95,
+		color={{0,1,1,.71},{.52,1,.61,.12},{1,1,.27,0}},
+		alpha={{0,0,0},{.75,.03,.02},{1,1,0}}, size={{0,.22,.06},{1,.054,.02}}},
+	{name="Flash", texture="smoke_main", count=1, delay=0, life={.19,.19}, speed={0,0},
+		spread=0, acceleration=0, drag=0, glow=1,
+		color={{0,1,.97,.54},{1,1,.54,.04}},
+		alpha={{0,0,0},{.25,.2,0},{1,1,0}}, size={{0,3.25,0},{1,5,0}}},
+}
+]]></ProtectedString></Properties></Item>
 <Item class="ModuleScript" referent="RBX_CinematicPlayback"><Properties><string name="Name">CinematicPlayback</string><ProtectedString name="Source"><![CDATA[--!strict
 local function bridgeText(ru: string, en: string): string
 	local owner = script and script.Parent
@@ -6425,10 +8446,32 @@ function Playback.BoneLink(bone: Bone, model: Instance): any
 	return {Part0 = parent, Part1 = bone, C0 = rest, C1 = CFrame.identity, Name = bone.Name, bone = bone, host = host}
 end
 
+-- Edit-only recovery data lives under the non-archivable preview. On
+-- plugin reload the old Lua tables may be gone, but the original objects
+-- and their per-property values still exist. Never set Part.Transparency.
+local function recoverVisibility(folder: Instance)
+	if folder.Archivable then return end
+	for _,record in folder:GetChildren() do
+		if not record:IsA("ObjectValue") or record.Name~="RRB_OriginalVisibility" then continue end
+		local source: any=record.Value
+		if not source or not source.Parent then continue end
+		for _,key in {"LocalTransparencyModifier","CastShadow","Enabled","Transparency","Volume","DisplayDistanceType"} do
+			local saved=record:GetAttribute(key)
+			if saved==nil then continue end
+			pcall(function()
+				if key=="Transparency" and not (source:IsA("ParticleEmitter") or source:IsA("Trail")) then return end
+				if key=="DisplayDistanceType" then saved=Enum.HumanoidDisplayDistanceType[saved] end
+				if key~="LocalTransparencyModifier" or source[key]==1 then source[key]=saved end
+			end)
+		end
+	end
+end
+
 function Playback.ClearEditPreviewCopies()
 	for _, object in workspace:GetChildren() do
 		if object:IsA("Folder") and (object.Name == "RRB_CinematicPreview" or object.Name == "RRB_RigPreview")
 			and object:GetAttribute("RRB_TemporaryPreview") == true then
+			if game:GetService("RunService"):IsEdit() then recoverVisibility(object) end
 			object:Destroy()
 		end
 	end
@@ -6849,6 +8892,73 @@ function Playback.CloneSources(roots: any, folder: any): any
 	return map
 end
 
+-- Reuse native objects on the animated clones. Only standalone effects,
+-- missing endpoints and the player stand-in need temporary carriers.
+function Playback.StageEffects(data: any, bindings: any, container: any, map: any, offset: CFrame, hide: any?)
+	local wanted, found, mounts = {}, {}, {}
+	for _,track in data.effects do wanted[track.id]=track.kind end
+	local function consider(item: any)
+		local id=item:GetAttribute("RRB_VFXId")
+		if id and wanted[id]==item.ClassName then found[id]=item end
+	end
+	for object in map do consider(object) end
+	for _,list in {bindings.Placeholders or {},bindings.Environment or {}} do
+		for _,root in list do
+			if not map[root] then
+				for _,item in root:GetDescendants() do consider(item) end
+			end
+		end
+	end
+	for _,item in bindings.Media or {} do consider(item) end
+	local function onPlayer(item: any)
+		for _,dummy in bindings.Placeholders or {} do
+			if item==dummy or item:IsDescendantOf(dummy) then return true end
+		end
+		return false
+	end
+	local function mount(host: any)
+		if mounts[host] then return mounts[host] end
+		local player=onPlayer(host)
+		if map[host] and not player then return map[host] end
+		local socket=host:IsA("Attachment")
+		local pose=if socket then host.WorldCFrame else host.CFrame
+		local part=Instance.new("Part")
+		part.Name="RRB_VFX"
+		part.Anchored,part.CanCollide,part.CanTouch,part.CanQuery=true,false,false,false
+		part.Transparency,part.CastShadow=1,false
+		part.Size=if socket then Vector3.new(.05,.05,.05) else host.Size
+		part.CFrame=offset*pose
+		part.Parent=container
+		if player then
+			local limb=if socket then host:FindFirstAncestorWhichIsA("BasePart") else host
+			if limb then
+				part:SetAttribute("RRB_VFXPart",limb.Name)
+				part:SetAttribute("RRB_VFXOffset",limb.CFrame:ToObjectSpace(pose))
+			end
+		end
+		if socket then
+			local point=Instance.new("Attachment")
+			point.Parent=part
+			mounts[host]=point
+		else mounts[host]=part end
+		return mounts[host]
+	end
+	for id,source in found do
+		local copy=if onPlayer(source) then nil else map[source]
+		if not copy then
+			copy=Playback.CloneSources({source},container)[source]
+			for _,child in copy:GetChildren() do child:Destroy() end
+			if source:IsA("ParticleEmitter") then copy.Parent=mount(source.Parent) end
+		end
+		if not source:IsA("ParticleEmitter") then
+			assert(source.Attachment0 and source.Attachment1,source.Name.." · Attachment0 / Attachment1")
+			copy.Attachment0,copy.Attachment1=mount(source.Attachment0),mount(source.Attachment1)
+		end
+		copy.Enabled=false
+		if hide and not map[source] then hide(source) end
+	end
+end
+
 function Playback.SourceRoots(included: any): any
 	local roots={}
 	for object in included do
@@ -6863,9 +8973,26 @@ end
 -- Two simultaneous shots may hide the same world model on one client.
 -- Only the last release restores its original local properties.
 local masked: any = {}
+local atmosphereLayers: any = {}
 function Playback.NewVisibilityMask(): any
 	local self: any = {hidden={}, connections={}, restored=false}
+	function self.RememberIn(folder: Instance)
+		self.backup=folder
+	end
+	local function remember(object: any, saved: any)
+		if not self.backup then return end
+		local record=Instance.new("ObjectValue")
+		record.Name="RRB_OriginalVisibility"
+		record.Archivable=false
+		record.Value=object
+		for name,value in saved.entry.values do
+			record:SetAttribute(name,if name=="DisplayDistanceType" and typeof(value)=="EnumItem" then value.Name else value)
+		end
+		record.Parent=self.backup
+		saved.record=record
+	end
 	local function restoreMask(object: any, saved: any)
+		if saved.record and saved.record.Parent then saved.record:Destroy() end
 		local entry=saved.entry
 		entry.count-=1
 		if entry.count>0 then return end
@@ -6883,11 +9010,13 @@ function Playback.NewVisibilityMask(): any
 		if self.hidden[object] then self.hidden[object].root=root; return end
 		local values
 		if object:IsA("BasePart") then values={LocalTransparencyModifier=1,CastShadow=false}
-		elseif object:IsA("Decal") or object:IsA("Texture") then values={Transparency=1}
+		-- Studio can start Play while the preview is paused. Never bake a
+		-- temporary mask into the face or texture copied into the play session.
+		elseif object:IsA("Decal") or object:IsA("Texture") then values={LocalTransparencyModifier=1}
 		elseif object:IsA("Humanoid") then values={DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None}
 		elseif object:IsA("ParticleEmitter") or object:IsA("Trail") then values={Enabled=false,Transparency=NumberSequence.new(1)}
 		elseif object:IsA("Sound") then values={Volume=0}
-		elseif object:IsA("BillboardGui") or object:IsA("SurfaceGui") or object:IsA("Beam")
+		elseif object:IsA("ScreenGui") or object:IsA("BillboardGui") or object:IsA("SurfaceGui") or object:IsA("Beam")
 			or object:IsA("Fire") or object:IsA("Smoke") or object:IsA("Sparkles")
 			or object:IsA("Light") or object:IsA("Highlight") then values={Enabled=false} end
 		if not values then return end
@@ -6895,12 +9024,20 @@ function Playback.NewVisibilityMask(): any
 		if saved then
 			saved.count+=1
 			self.hidden[object]={entry=saved,root=root}
+			remember(object,self.hidden[object])
 			return
 		end
 		saved={values={},hidden=values,count=1}
 		masked[object]=saved
 		self.hidden[object]={entry=saved,root=root}
-		for property,value in values do saved.values[property]=object[property]; object[property]=value end
+		for property in values do saved.values[property]=object[property] end
+		remember(object,self.hidden[object])
+		for property,value in values do object[property]=value end
+	end
+	-- F5 shares the original value with any concurrent private shots. Hide
+	-- only the layer itself, leaving its children (e.g. sounds) untouched.
+	function self.HideOne(object: Instance)
+		if not self.restored then mask(object,object) end
 	end
 	function self.Hide(source: Instance)
 		if self.restored or not source.Parent or self.connections[source] then return end
@@ -6943,10 +9080,11 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 	self.Folder=Instance.new("Folder")
 	self.Folder.Name = if editPreview then "RRB_RigPreview" else "RRB_PrivateCinematic"
 	self.Folder:SetAttribute(if editPreview then "RRB_TemporaryPreview" else "RRB_PrivateCinematic", true)
-	if editPreview then self.Folder.Archivable = false end
+	if editPreview then self.Folder.Archivable = false; visibility.RememberIn(self.Folder) end
 	function self.Restore()
 		if self.restored then return end
 		self.restored=true
+		if self.atmosphere then self.atmosphere.Restore() end
 		local ok, problem=pcall(function() self.Folder:Destroy() end)
 		visibility.Restore()
 		if not ok then error(problem,0) end
@@ -6992,8 +9130,15 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 				object.Anchored,object.CanCollide,object.CanTouch,object.CanQuery=true,false,false,false
 				object.LocalTransparencyModifier=0
 				object.CFrame=offset*object.CFrame
+			elseif object:IsA("Decal") or object:IsA("Texture") then
+				object.LocalTransparencyModifier=0
 			elseif object:IsA("Model") then
-				object.WorldPivot=offset*object:GetPivot()
+				-- Restore the pivot on our local copy before PropLayout or
+				-- PivotTo measures offsets. A PrimaryPart defines its own pivot.
+				if not object.PrimaryPart then
+					local pivot=not editPreview and object:GetAttribute("RRB_ViewProp") and object:GetAttribute("RRB_ViewPivot")
+					object.WorldPivot=offset*(if typeof(pivot)=="CFrame" then pivot else object:GetPivot())
+				end
 				object:SetAttribute("RRB_CinematicScene",nil)
 			elseif object:IsA("Humanoid") then
 				object.RequiresNeck=false
@@ -7038,12 +9183,23 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 		self.poses.Begin()
 		for _, actor in self.poses.actors do actor:PrepareVisual() end
 		self.poses.Apply(0)
+		if data.lights then
+			self.lights=runtime.NewLights(data,self.Folder,anchor)
+			self.lights.Update(0)
+		end
+		if data.effects then self.effects=runtime.NewEffects(data,self.Folder,bindings) end
 		-- A scheduled shot can prepare its copies without revealing them early.
 		function self.Show()
 			if self.restored or self.Folder.Parent then return end
 			for _,source in sources.Mask or self.roots do visibility.Hide(source) end
 			for _,link in sources.Watch or {} do visibility.Watch(link) end
+			if data.atmosphere then
+				self.atmosphere=runtime.NewAtmosphere(data,atmosphereLayers)
+				self.atmosphere.Update(self.lastTime or 0)
+			end
 			self.Folder.Parent=workspace
+			-- Emit only after the posed copy has entered Workspace.
+			if self.effects then self.effects.Update(self.lastTime or 0) end
 		end
 		if not (options and options.DeferShow) then self.Show() end
 	end
@@ -7051,7 +9207,12 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 	if not ok then self.Restore(); error(problem,0) end
 	function self.Apply(time: number)
 		assert(not self.restored,bridgeText("Локальная катсцена уже завершена", "Local playback has ended"))
-		return self.poses.Apply(time)
+		local sample=self.poses.Apply(time)
+		if self.lights then self.lights.Update(time) end
+		if self.effects and self.Folder.Parent then self.effects.Update(time) end
+		self.lastTime=time
+		if self.atmosphere then self.atmosphere.Update(time) end
+		return sample
 	end
 	function self.StartSounds()
 		if self.soundStarted or self.restored then return end
@@ -7275,6 +9436,28 @@ local function snapshot(rig,sequence)
 	return folder
 end
 
+local function prepareProp(copy,source,link)
+	local pivot=if source:IsA("Model") then source:GetPivot() else source.CFrame
+	local basis=link and link:GetAttribute("RRB_RestPivot")
+	if typeof(basis)=="CFrame" then
+		-- cleanTemplate anchored the private copy. Leave the live vehicle,
+		-- its constraints and its network ownership alone.
+		for _,part in copy:GetDescendants() do
+			if not part:IsA("BasePart") then continue end
+			local key=Selection.PropRestKey(part)
+			local rest=key and link:GetAttribute(key)
+			if typeof(rest)=="CFrame" then
+				pivot=basis
+				part.CFrame=basis*rest
+			end
+		end
+		if copy:IsA("BasePart") then copy.CFrame=pivot end
+	end
+	-- WorldPivot does not replicate. Preserve the exact edit-time frame
+	-- even when it is far from the centre of the model's bounding box.
+	if copy:IsA("Model") then copy:SetAttribute("RRB_ViewPivot",pivot) end
+end
+
 local function privateSources(result,scene,data,bindings)
 	local cached=templates[result]
 	local stale=not cached or not cached.folder.Parent or cached.scene~=scene
@@ -7294,15 +9477,27 @@ local function privateSources(result,scene,data,bindings)
 			if actor.role~="PLAYER_PLACEHOLDER" then included[bindings.Actors[actor.id]]=true end
 		end
 		for _,list in {bindings.Props,bindings.Environment} do for _,object in list do included[object]=true end end
-		local ok,map=pcall(Playback.CloneSources,Playback.SourceRoots(included),folder)
+		local ok,map=pcall(function()
+			local cloned=Playback.CloneSources(Playback.SourceRoots(included),folder)
+			if data.effects and scene then
+				bindings.Media=Selection.Media(scene,data)
+				Playback.StageEffects(data,bindings,cloned[scene],cloned,CFrame.identity)
+			end
+			cleanTemplate(folder,cloned)
+			return cloned
+		end)
 		if not ok then folder:Destroy(); error(map,0) end
-		cleanTemplate(folder,map)
 		-- Instance references in the start event can arrive before a new template.
 		if scene then map[scene]:SetAttribute("RRB_ViewScene",true) end
 		for _,actor in data.actors do
 			if actor.role~="PLAYER_PLACEHOLDER" then map[bindings.Actors[actor.id]]:SetAttribute("RRB_ViewActor",actor.id) end
 		end
-		for id,source in bindings.Props do map[source]:SetAttribute("RRB_ViewProp",id) end
+		local stored=result:FindFirstChild("Bindings")
+		for id,source in bindings.Props do
+			local copy=map[source]
+			copy:SetAttribute("RRB_ViewProp",id)
+			prepareProp(copy,source,stored and stored:FindFirstChild(id))
+		end
 		for _,source in bindings.Environment do map[source]:SetAttribute("RRB_ViewEnvironment",true) end
 		for _,source in bindings.Placeholders do
 			if map[source] then map[source]:SetAttribute("RRB_ViewPlaceholder",true) end
@@ -7328,6 +9523,7 @@ local function privateSources(result,scene,data,bindings)
 		mask[source]=true
 		if cached.map[source] then table.insert(copy.Placeholders,cached.map[source]) end
 	end
+	for _,source in Selection.Media(scene,data) do mask[source]=true end
 	copy.Mask=Playback.SourceRoots(mask)
 	return copy
 end
@@ -7377,10 +9573,12 @@ local function launch(owner,result,anchor,options,context,viewers,sources,tempor
 		local start=workspace:GetServerTimeNow()+0.15
 		state.start=start
 		context.Token,context.StartTime=token,start
-		local function send(player,view)
+		local function send(player,view,skipThrough)
 			root.PlayCinematic:FireClient(player,"start",result,anchor,start,token,view.camera,{
 				Private=true,Visual=view.visual,Sources=if view.visual then sources else nil,
+				EventSkipThrough=skipThrough or 0,
 				Owner=owner,Clip=context.Clip,Loop=context.Loop,Duration=context.Duration,
+				StudioClean=if player==owner and options._StudioClean==true and RunService:IsStudio() then true else nil,
 				Temporary=if state.temporary and view.visual then state.temporary.Name else nil,
 			})
 		end
@@ -7399,7 +9597,7 @@ local function launch(owner,result,anchor,options,context,viewers,sources,tempor
 				end
 				local view={visual=true,camera=withCamera==true and #data.cameras>0}
 				viewers[player]=view
-				send(player,view)
+				send(player,view,math.max(0,workspace:GetServerTimeNow()-start))
 				return true
 			end
 		end
@@ -7679,7 +9877,7 @@ function Service.Init()
 		pending[player]=nil
 		if not ok then warn("[Rig Bridge] "..tostring(problem)) end
 	end
-	local function request(player,value,action,camera,placement)
+	local function request(player,value,action,camera,placement,clean)
 		if action=="started" or action=="failed" then
 			local state=sessions[value]
 			if state and state.viewers[player] then
@@ -7710,19 +9908,20 @@ function Service.Init()
 			local mode=if placement==true or placement=="Player" then "Player"
 				elseif placement=="Anchor" then "Anchor" else "Original"
 			local overrides={Mode=mode,RestorePosition=true}
+			if clean==true then overrides._StudioClean=true end
 			if camera==false then overrides.Camera=false end
 			trigger(player,result,settingsFor(result),overrides)
 		end)
 		if not ok then remote:FireClient(player,"error",tostring(message)) end
 	end
-	table.insert(connections,remote.OnServerEvent:Connect(function(player,action,id,camera,placement)
+	table.insert(connections,remote.OnServerEvent:Connect(function(player,action,id,camera,placement,clean)
 		if action=="request" then
 			if typeof(id)=="string" and #id>0 and #id<=256 and camera==nil and placement==nil then
 				clientRequest(player,id)
 			end
 			return
 		end
-		request(player,id,action,camera,placement)
+		request(player,id,action,camera,placement,clean)
 	end))
 	local results=root:WaitForChild("Cinematics")
 	local function bind(result)
@@ -8018,6 +10217,52 @@ return Placement
 <Item class="ModuleScript" referent="RBX_CinematicInstall"><Properties><string name="Name">CinematicInstall</string><ProtectedString name="Source"><![CDATA[--!strict
 -- Generated helpers are installed once and refreshed transactionally on import.
 local Install={}
+
+-- SHA-256 of the exact shipped ModuleScript.Source (LF), keyed by its role
+-- inside a saved scene. 1.0–1.5 did not record a source baseline on import.
+local released: any = {
+	PlaybackAdapter = {
+		["ce92d5c917694b01aa8b858a04c40f31286103dd57799cee020634416a1f5a89"]=true, -- 1.0
+		["97af20baccb1bcda8e0f460aeda8d09c1d4e42b39c52f82a37d1c841b3bb3199"]=true, -- 1.1
+		["e3cb3f9e136f09acd55ff9f55682ff414e9a71b72a8746051c6c6351405db552"]=true, -- 1.2, 1.3
+		["40e68a4af368d308cc9dc94fbf458c3530c886039963eee1f2c80ec0ef70f10a"]=true, -- 1.5
+	},
+	CinematicValidation = {
+		["9fb8c51cd06237ba85633e95ac01474afb4640974dd9444e62fcaee1b1faff04"]=true,
+		["74417d95a95745eea22e21854350acbca3775d6f4fbe28c2829bfe9bfe798663"]=true,
+		["bd70031b9b990f72d2ab75d33a412d4c7a86bb6249342647671ffc43d2951d18"]=true,
+		["94eb9eed0a3b76a72192f30d2477732c97d6ca276a227b91e3107842ff9c51d3"]=true,
+	},
+	CinematicTimeline = {
+		["720db57c4442bd1f09edb51c6fb9d28caf286ee162ee9ba3a9d18a0c617a9c08"]=true,
+		["14c1fdc0db43e77e37a74a60c8a025402c12edf71ae9680140f4dd8f867f756c"]=true,
+		["103b0b7c6876176d5874f76c060cb66aeab8437ef9f9f307b8d178e59c545100"]=true,
+		["b384c362f668c77ebf02f128701d2d932cfa6961ef9e7579eeb12f6c4b4af703"]=true, -- 1.6 preview
+	},
+}
+
+function Install.SourceHash(source: string): string?
+	local ok,hash=pcall(function()
+		local text=source:gsub("\r\n","\n")
+		return game:GetService("EncodingService"):ComputeStringHash(text,Enum.HashAlgorithm.Sha256)
+	end)
+	if not ok or type(hash)~="string" then return nil end
+	if #hash==32 then
+		hash=hash:gsub(".",function(c) return string.format("%02x",string.byte(c)) end)
+	end
+	return if #hash==64 then string.lower(hash) else nil
+end
+
+function Install.Unchanged(item: any, current: string): boolean
+	if item.Source==current then return true end
+	local hash=Install.SourceHash(item.Source)
+	if not hash then return false end
+	local saved=item:GetAttribute("RRB_SourceHash")
+	if saved~=nil then return hash==saved end
+	local known=released[item.Name]
+	return known~=nil and known[hash]==true
+end
+
 function Install.Apply(sources: any, language: string?, sceneId: string?, sceneName: string?): (() -> (), ModuleScript?)
 	local function t(ru: string,en: string): string
 		return if language=="ru" then ru else en
@@ -8043,9 +10288,19 @@ function Install.Apply(sources: any, language: string?, sceneId: string?, sceneN
 		assert(object:GetAttribute("RRB_Generated")==true or object.Source=="",
 			name..t(" содержит ваш код; переименуйте его для установки playback"," contains your code; rename it before installing playback"))
 		local old,version=object.Source,object:GetAttribute("RRB_Generated")
-		if version==true and old==text then return object end
-		table.insert(changes,function() object.Source=old; object:SetAttribute("RRB_Generated",version) end)
-		object.Source=text; object:SetAttribute("RRB_Generated",true)
+		local baseline=object:GetAttribute("RRB_SourceHash")
+		if version==true and old==text and baseline then return object end
+		if old~="" and (baseline or released[name]) then
+			assert(Install.Unchanged(object,text),t("Обнаружены изменения в общем модуле ","Custom code detected in shared module ")..object:GetFullName())
+		end
+		table.insert(changes,function()
+			if old~=text then object.Source=old end
+			object:SetAttribute("RRB_Generated",version)
+			object:SetAttribute("RRB_SourceHash",baseline)
+		end)
+		if old~=text then object.Source=text end
+		object:SetAttribute("RRB_Generated",true)
+		object:SetAttribute("RRB_SourceHash",Install.SourceHash(text))
 		return object
 	end
 	local function undo()
@@ -8167,6 +10422,10 @@ local cameraState=nil
 local visibilityBound=false
 local serial=0
 
+-- The F5 panel installs this only in Studio. A shot owns its own restore
+-- callback so a late stop from another viewer cannot change the interface.
+local hidePreviewUI
+
 -- Only a shot that was granted a camera can temporarily take it over.
 local function chooseCamera()
 	local nextState=nil
@@ -8183,6 +10442,7 @@ local function stop(state)
 	if not state or sessions[state.token]~=state then return end
 	sessions[state.token]=nil
 	if active==state then active=nil end
+	if state.restoreUI then state.restoreUI() end
 	if state.connection then state.connection:Disconnect() end
 	if state.sounds then state.sounds.Clear() end
 	if visibilityBound and not next(sessions) then
@@ -8238,7 +10498,7 @@ local function sceneSources(state,result,data,packet,temporary)
 		local links=result:FindFirstChild("Bindings")
 		if links then
 			for _,link in links:GetChildren() do
-				if link:IsA("ObjectValue") then table.insert(watch,link) end
+				if link:IsA("ObjectValue") and not link:GetAttribute("RRB_LocalCue") then table.insert(watch,link) end
 			end
 		end
 		if temporary then table.insert(watch,temporary.Original) end
@@ -8300,6 +10560,7 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 			return
 		end
 		state.data=data
+		local displayName=(result and result:GetAttribute("RRB_SceneName")) or data.name
 		if data.sounds then
 			local timeline=require(root:WaitForChild("CinematicTimeline"))
 			if sessions[token]~=state then return end
@@ -8309,15 +10570,27 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 		end
 		if data.events then
 			local timeline=require(root:WaitForChild("CinematicTimeline"))
+			local selection=require(root:WaitForChild("CinematicSelection"))
 			if sessions[token]~=state then return end
-			local cursor=timeline.Events(data,workspace:GetServerTimeNow()-start)
-			local context={SceneId=data.scene_id,SceneName=result:GetAttribute("RRB_SceneName") or data.name,Token=token,StartTime=start,
+			-- Only viewers admitted mid-shot skip history. Waiting for the model
+			-- or a slow first render must not discard an opening cue.
+			local cursor=timeline.Events(data,presentation.EventSkipThrough or 0)
+			local context={SceneId=data.scene_id,SceneName=displayName,Token=token,StartTime=start,
 				Player=presentation.Owner,Anchor=anchor,Result=result,Duration=data.duration}
 			local function alive() return sessions[token]==state end
 			local function emit(event,seconds)
 				if (event.channel=="VISUAL" and presentation.Visual)
 					or (event.channel=="CAMERA" and state.useCamera and (cameraState==state or not state.ready)) then
-					timeline.Local(context,event,seconds,alive)
+					local link=selection.CueLink(result:FindFirstChild("Bindings"),event)
+					if link then
+						local target=link.Value
+						if target and target.Parent and target:IsA("BindableEvent") then
+							target:Fire()
+						else
+							warn("[Rig Bridge] "..displayName.." · "..event.name..t(" · BindableEvent не загружен"," · BindableEvent unavailable"))
+						end
+					end
+					if alive() then timeline.Local(context,event,seconds,alive) end
 				end
 			end
 			state.advance=function(now) cursor(now,emit,alive) end
@@ -8342,6 +10615,13 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 					if state.poses then state.poses.Show() end
 					state.ready=true
 					chooseCamera()
+					if hidePreviewUI and presentation.StudioClean and active==state then
+						local hidden,reason=pcall(hidePreviewUI,state)
+						if not hidden then
+							if state.restoreUI then state.restoreUI() end
+							warn("[Rig Bridge] "..tostring(reason))
+						end
+					end
 				end
 				if cameraState==state then
 					setCamera(state,true)
@@ -8358,15 +10638,94 @@ remote.OnClientEvent:Connect(function(command,result,anchor,start,token,useCamer
 				remote:FireServer("started",token)
 				if active==state then Players.LocalPlayer:SetAttribute(STARTED_ATTRIBUTE,token) end
 			end
-			if statusLabel and active==state then statusLabel.Text=string.format("%s  ·  %.2f / %.2f %s",data.name,time,data.duration,t("с","s")) end
+			if statusLabel and active==state then statusLabel.Text=string.format("%s  ·  %.2f / %.2f %s",displayName,time,data.duration,t("с","s")) end
 		end)
-		status("Запущена · "..data.name,"Playing · "..data.name)
+		status("Запущена · "..displayName,"Playing · "..displayName)
 	end)
 	if not ok then fail(message) end
 end)
 
 -- An automatically installed test panel: no user-authored LocalScript needed.
 if RunService:IsStudio() then
+	local player=Players.LocalPlayer
+	local playerGui=player:WaitForChild("PlayerGui")
+	local cleanState
+	hidePreviewUI=function(state)
+		if cleanState then cleanState.restoreUI() end
+		local input=game:GetService("UserInputService")
+		local starter=game:GetService("StarterGui")
+		local layers=Playback.NewVisibilityMask()
+		local listeners,undo,seen={},{layers.Restore},{}
+		local function listen(signal,callback)
+			table.insert(listeners,signal:Connect(callback))
+		end
+		local function restore()
+			if cleanState~=state then return end
+			cleanState,state.restoreUI=nil,nil
+			for _,connection in listeners do connection:Disconnect() end
+			for i=#undo,1,-1 do pcall(undo[i]) end
+			player:SetAttribute("RRB_StudioCleanView",nil)
+		end
+		cleanState,state.restoreUI=state,restore
+		listen(input.InputBegan,function(key)
+			if key.KeyCode==Enum.KeyCode.F1 then restore() end
+		end)
+		-- Read before writing. Unsupported CoreGui types and unregistered
+		-- CoreScripts are skipped individually, never restored to a guessed value.
+		local function temporarily(read,write,value)
+			local ok,old=pcall(read)
+			if ok and old~=nil and old~=value and pcall(write,value) then
+				table.insert(undo,function() write(old) end)
+			end
+		end
+		local function hideProperty(object,key,value)
+			temporarily(function() return object[key] end,function(v) object[key]=v end,value)
+		end
+		local function hideLayer(item)
+			if cleanState~=state or seen[item] then return end
+			local key,value
+			if item:IsA("BillboardGui") or item:IsA("SurfaceGui") then
+				-- Local VFX often draw sprites on parts inside CurrentCamera.
+				-- Leave those layers to their renderer, including PlayerGui
+				-- projections onto camera-local parts, even if created mid-shot.
+				local camera=workspace.CurrentCamera
+				if camera and (item:IsDescendantOf(camera)
+					or (item.Adornee and item.Adornee:IsDescendantOf(camera))) then return end
+				key,value="Enabled",false
+			elseif item:IsA("ScreenGui") then
+				key,value="Enabled",false
+			elseif item:IsA("Humanoid") then
+				key,value="DisplayDistanceType",Enum.HumanoidDisplayDistanceType.None
+			else return end
+			seen[item]=true
+			layers.HideOne(item)
+			listen(item:GetPropertyChangedSignal(key),function()
+				if cleanState==state and item[key]~=value then item[key]=value end
+			end)
+		end
+		for _,container in {playerGui,workspace} do
+			listen(container.DescendantAdded,hideLayer)
+			-- Avoid copying every part of a large map into Luau on frame one.
+			local ok,items=pcall(function()
+				return container:QueryDescendants("ScreenGui, BillboardGui, SurfaceGui, Humanoid")
+			end)
+			for _,item in (if ok then items else container:GetDescendants()) do hideLayer(item) end
+		end
+		hideProperty(input,"MouseIconEnabled",false)
+		hideProperty(game:GetService("GuiService"),"TouchControlsEnabled",false)
+		hideProperty(game:GetService("ProximityPromptService"),"Enabled",false)
+		local bubble=game:GetService("TextChatService"):FindFirstChildOfClass("BubbleChatConfiguration")
+		if bubble then hideProperty(bubble,"Enabled",false) end
+		for _,kind in Enum.CoreGuiType:GetEnumItems() do
+			if kind~=Enum.CoreGuiType.All then
+				temporarily(function() return starter:GetCoreGuiEnabled(kind) end,
+					function(v) starter:SetCoreGuiEnabled(kind,v) end,false)
+			end
+		end
+		temporarily(function() return starter:GetCore("TopbarEnabled") end,
+			function(v) starter:SetCore("TopbarEnabled",v) end,false)
+		player:SetAttribute("RRB_StudioCleanView",true)
+	end
 	local colors={
 		panel=Color3.fromRGB(29,32,42), border=Color3.fromRGB(60,65,81),
 		control=Color3.fromRGB(47,52,67), accent=Color3.fromRGB(132,222,202),
@@ -8385,15 +10744,18 @@ if RunService:IsStudio() then
 	end
 	local gui=Instance.new("ScreenGui")
 	gui.Name="RigBridgeCinematics"; gui.ResetOnSpawn=false
-	gui.Parent=Players.LocalPlayer:WaitForChild("PlayerGui")
+	gui.Parent=playerGui
+	gui.Destroying:Connect(function()
+		if cleanState then cleanState.restoreUI() end
+	end)
 	local panel=Instance.new("Frame")
 	panel.Name="CutscenePreview"
 	panel.AutoLocalize=false
-	panel.Size=UDim2.new(1,-32,0,180); panel.AnchorPoint=Vector2.new(1,1)
+	panel.Size=UDim2.new(1,-32,0,217); panel.AnchorPoint=Vector2.new(1,1)
 	panel.Position=UDim2.new(1,-16,1,-16); panel.BackgroundColor3=colors.panel; panel.BorderSizePixel=0
 	panel.Parent=gui
 	local limits=Instance.new("UISizeConstraint")
-	limits.MaxSize=Vector2.new(420,180); limits.Parent=panel
+	limits.MaxSize=Vector2.new(420,217); limits.Parent=panel
 	round(panel,12); border(panel)
 	local function control(class,parent,position,size)
 		local object=Instance.new(class)
@@ -8427,7 +10789,12 @@ if RunService:IsStudio() then
 	playButton.Font=Enum.Font.BuilderSansBold
 	local stopButton=control("TextButton",actions,UDim2.new(1/3,2,0,0),UDim2.new(1/3,-4,1,0))
 	local cameraButton=control("TextButton",actions,UDim2.new(2/3,4,0,0),UDim2.new(1/3,-4,1,0))
-	statusLabel=control("TextLabel",panel,UDim2.fromOffset(12,150),UDim2.new(1,-24,0,23))
+	local cleanButton=control("TextButton",panel,UDim2.fromOffset(12,152),UDim2.new(1,-24,0,30))
+	cleanButton.Name="PlayWithoutUI"
+	cleanButton.TextColor3=colors.accent
+	cleanButton.Font=Enum.Font.BuilderSansBold
+	cleanButton.TextWrapped=true
+	statusLabel=control("TextLabel",panel,UDim2.fromOffset(12,187),UDim2.new(1,-24,0,23))
 	statusLabel.Name="Status"
 	statusLabel.TextSize=13; statusLabel.TextColor3=colors.muted; statusLabel.TextXAlignment=Enum.TextXAlignment.Left
 	local selected,selectedName
@@ -8452,6 +10819,7 @@ if RunService:IsStudio() then
 			else t("Старт в исходной точке","Start at scene origin")
 		placement.TextColor3=if mode=="Original" then colors.muted else colors.accent
 		playButton.Text=t("Пуск","Play")
+		cleanButton.Text=t("Пуск без интерфейса  ·  Вернуть по F1","Play without UI  ·  F1 to restore")
 		stopButton.Text=t("Стоп","Stop")
 		cameraButton.Text=if camera then t("Камера вкл.","Camera on") else t("Камера выкл.","Camera off")
 		statusLabel.Text=t(statusRu,statusEn)
@@ -8500,11 +10868,13 @@ if RunService:IsStudio() then
 		mode=if mode=="Original" then "Player" elseif mode=="Player" then "Anchor" else "Original"
 		refreshLabels()
 	end)
-	playButton.Activated:Connect(function()
+	local function play(clean)
 		if not selected then status("Сначала импортируйте анимацию из Blender","Import an animation from Blender first"); return end
 		menu.Visible=false
-		remote:FireServer("play",selected,camera,mode)
-	end)
+		remote:FireServer("play",selected,camera,mode,clean)
+	end
+	playButton.Activated:Connect(function() play(false) end)
+	cleanButton.Activated:Connect(function() play(true) end)
 	stopButton.Activated:Connect(function() remote:FireServer("stop") end)
 	cameraButton.Activated:Connect(function()
 		camera=not camera
@@ -8516,6 +10886,7 @@ if RunService:IsStudio() then
 	end)
 end
 Players.LocalPlayer.CharacterRemoving:Connect(function(character)
+	if active and active.restoreUI then active.restoreUI() end
 	if active and active.character and active.character==character then stop(active) end
 end)
 script.Destroying:Connect(function()

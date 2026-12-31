@@ -210,6 +210,28 @@ local function snapshot(rig,sequence)
 	return folder
 end
 
+local function prepareProp(copy,source,link)
+	local pivot=if source:IsA("Model") then source:GetPivot() else source.CFrame
+	local basis=link and link:GetAttribute("RRB_RestPivot")
+	if typeof(basis)=="CFrame" then
+		-- cleanTemplate anchored the private copy. Leave the live vehicle,
+		-- its constraints and its network ownership alone.
+		for _,part in copy:GetDescendants() do
+			if not part:IsA("BasePart") then continue end
+			local key=Selection.PropRestKey(part)
+			local rest=key and link:GetAttribute(key)
+			if typeof(rest)=="CFrame" then
+				pivot=basis
+				part.CFrame=basis*rest
+			end
+		end
+		if copy:IsA("BasePart") then copy.CFrame=pivot end
+	end
+	-- WorldPivot does not replicate. Preserve the exact edit-time frame
+	-- even when it is far from the centre of the model's bounding box.
+	if copy:IsA("Model") then copy:SetAttribute("RRB_ViewPivot",pivot) end
+end
+
 local function privateSources(result,scene,data,bindings)
 	local cached=templates[result]
 	local stale=not cached or not cached.folder.Parent or cached.scene~=scene
@@ -229,15 +251,27 @@ local function privateSources(result,scene,data,bindings)
 			if actor.role~="PLAYER_PLACEHOLDER" then included[bindings.Actors[actor.id]]=true end
 		end
 		for _,list in {bindings.Props,bindings.Environment} do for _,object in list do included[object]=true end end
-		local ok,map=pcall(Playback.CloneSources,Playback.SourceRoots(included),folder)
+		local ok,map=pcall(function()
+			local cloned=Playback.CloneSources(Playback.SourceRoots(included),folder)
+			if data.effects and scene then
+				bindings.Media=Selection.Media(scene,data)
+				Playback.StageEffects(data,bindings,cloned[scene],cloned,CFrame.identity)
+			end
+			cleanTemplate(folder,cloned)
+			return cloned
+		end)
 		if not ok then folder:Destroy(); error(map,0) end
-		cleanTemplate(folder,map)
 		-- Instance references in the start event can arrive before a new template.
 		if scene then map[scene]:SetAttribute("RRB_ViewScene",true) end
 		for _,actor in data.actors do
 			if actor.role~="PLAYER_PLACEHOLDER" then map[bindings.Actors[actor.id]]:SetAttribute("RRB_ViewActor",actor.id) end
 		end
-		for id,source in bindings.Props do map[source]:SetAttribute("RRB_ViewProp",id) end
+		local stored=result:FindFirstChild("Bindings")
+		for id,source in bindings.Props do
+			local copy=map[source]
+			copy:SetAttribute("RRB_ViewProp",id)
+			prepareProp(copy,source,stored and stored:FindFirstChild(id))
+		end
 		for _,source in bindings.Environment do map[source]:SetAttribute("RRB_ViewEnvironment",true) end
 		for _,source in bindings.Placeholders do
 			if map[source] then map[source]:SetAttribute("RRB_ViewPlaceholder",true) end
@@ -263,6 +297,7 @@ local function privateSources(result,scene,data,bindings)
 		mask[source]=true
 		if cached.map[source] then table.insert(copy.Placeholders,cached.map[source]) end
 	end
+	for _,source in Selection.Media(scene,data) do mask[source]=true end
 	copy.Mask=Playback.SourceRoots(mask)
 	return copy
 end
@@ -312,10 +347,12 @@ local function launch(owner,result,anchor,options,context,viewers,sources,tempor
 		local start=workspace:GetServerTimeNow()+0.15
 		state.start=start
 		context.Token,context.StartTime=token,start
-		local function send(player,view)
+		local function send(player,view,skipThrough)
 			root.PlayCinematic:FireClient(player,"start",result,anchor,start,token,view.camera,{
 				Private=true,Visual=view.visual,Sources=if view.visual then sources else nil,
+				EventSkipThrough=skipThrough or 0,
 				Owner=owner,Clip=context.Clip,Loop=context.Loop,Duration=context.Duration,
+				StudioClean=if player==owner and options._StudioClean==true and RunService:IsStudio() then true else nil,
 				Temporary=if state.temporary and view.visual then state.temporary.Name else nil,
 			})
 		end
@@ -334,7 +371,7 @@ local function launch(owner,result,anchor,options,context,viewers,sources,tempor
 				end
 				local view={visual=true,camera=withCamera==true and #data.cameras>0}
 				viewers[player]=view
-				send(player,view)
+				send(player,view,math.max(0,workspace:GetServerTimeNow()-start))
 				return true
 			end
 		end
@@ -614,7 +651,7 @@ function Service.Init()
 		pending[player]=nil
 		if not ok then warn("[Rig Bridge] "..tostring(problem)) end
 	end
-	local function request(player,value,action,camera,placement)
+	local function request(player,value,action,camera,placement,clean)
 		if action=="started" or action=="failed" then
 			local state=sessions[value]
 			if state and state.viewers[player] then
@@ -645,19 +682,20 @@ function Service.Init()
 			local mode=if placement==true or placement=="Player" then "Player"
 				elseif placement=="Anchor" then "Anchor" else "Original"
 			local overrides={Mode=mode,RestorePosition=true}
+			if clean==true then overrides._StudioClean=true end
 			if camera==false then overrides.Camera=false end
 			trigger(player,result,settingsFor(result),overrides)
 		end)
 		if not ok then remote:FireClient(player,"error",tostring(message)) end
 	end
-	table.insert(connections,remote.OnServerEvent:Connect(function(player,action,id,camera,placement)
+	table.insert(connections,remote.OnServerEvent:Connect(function(player,action,id,camera,placement,clean)
 		if action=="request" then
 			if typeof(id)=="string" and #id>0 and #id<=256 and camera==nil and placement==nil then
 				clientRequest(player,id)
 			end
 			return
 		end
-		request(player,id,action,camera,placement)
+		request(player,id,action,camera,placement,clean)
 	end))
 	local results=root:WaitForChild("Cinematics")
 	local function bind(result)

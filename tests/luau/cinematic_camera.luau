@@ -12,6 +12,32 @@ local function close(a,b,message)
 end
 local root=world.instance("Folder","Playback",world.services.ReplicatedStorage)
 world.script=world.instance("ModuleScript","Test",root)
+do
+	local now = 0
+	local encode, player = require("../../artifacts/standalone_camera_factory")(world, function() return now end)
+	local cam = world.instance("Camera","OneRig",world.workspace)
+	world.workspace.CurrentCamera = cam
+	local function key(frame, x, fov, cut)
+		return {time=frame/30, cframe={x,0,0,1,0,0,0,1,0,0,0,1}, field_of_view=fov, cut=cut}
+	end
+	local clip={kind="camera_animation", mode="WORLD", name="Cut", keyframes={
+		key(0,0,50),key(1,20,70,true),key(2,30,80),key(3,-20,40,true)}}
+	local _, count = encode(clip):gsub("cut = true", "")
+	check(count==2, "Standalone serialization lost cut flags")
+	player.Play(clip,nil,{HoldLastFrame=true})
+	local function tick(frame, x, fov)
+		now=frame/30
+		world.services.RunService.RenderStepped:Fire()
+		check(math.abs(cam.CFrame[1]-x)<1e-6 and math.abs(cam.FieldOfView-fov)<1e-6, "Unexpected standalone frame "..frame)
+	end
+	tick(.5,0,50)
+	tick(1,20,70)
+	tick(1.5,25,75)
+	tick(2.999,30,80)
+	tick(3,-20,40)
+	player.Stop()
+	world.workspace.CurrentCamera=nil
+end
 for name,value in {CinematicValidation=Validation,CinematicTimeline=Timeline} do
 	world.instance("ModuleScript",name,root).Module=value
 end

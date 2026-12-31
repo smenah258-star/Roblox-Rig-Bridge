@@ -10,6 +10,16 @@ MAX_ID = 2_147_483_647
 CHANNELS = {"S": "SERVER", "V": "VISUAL", "C": "CAMERA"}
 
 
+def focus_marker(context, target):
+    """Expose the current cue without switching editors or moving the playhead."""
+    for marker in context.scene.timeline_markers:
+        marker.select = marker == target
+    for area in context.screen.areas if context.screen else ():
+        if area.type == "DOPESHEET_EDITOR" and area.spaces.active.mode in {"TIMELINE", "DOPESHEET"}:
+            area.spaces.active.show_markers = True
+            area.tag_redraw()
+
+
 def valid_name(value):
     return (isinstance(value, str) and value and value == value.strip(" ")
             and not re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", value)

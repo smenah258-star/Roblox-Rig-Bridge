@@ -149,7 +149,7 @@ function RigPreview.New(model: Model, sequence: KeyframeSequence, onError: ((str
 	controller.loop = sequence.Loop
 	local connection = runService.Heartbeat:Connect(function(delta)
 		if controller.active then
-			if not runService:IsEdit() or not hasSource() then controller.Stop(); return end
+			if not runService:IsEdit() or not hasSource() or not active.Folder.Parent then controller.Stop(); return end
 			local ok, problem = pcall(active.EnforceVisibility)
 			if not ok then
 				controller.Stop()
@@ -157,7 +157,9 @@ function RigPreview.New(model: Model, sequence: KeyframeSequence, onError: ((str
 				return
 			end
 		end
+		local playing=controller.state=="PLAYING"
 		controller.Tick(delta)
+		if playing and controller.state=="PAUSED" and controller.time>=controller.duration then controller.Stop() end
 	end)
 	function controller.Destroy()
 		connection:Disconnect()

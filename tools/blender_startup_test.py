@@ -43,7 +43,7 @@ try:
     old_class, old_timer, old_listener = addon.RRB_Settings, addon._process_import_queue, addon._LISTENER
     addon.ADDON_VERSION = "stale"
     enable_restricted()
-    assert addon.ADDON_VERSION == "1.5.0" and addon.RRB_Settings is not old_class
+    assert addon.ADDON_VERSION == "1.6.0" and addon.RRB_Settings is not old_class
     assert not bpy.app.timers.is_registered(old_timer)
     if old_listener:
         assert not old_listener.thread.is_alive()
@@ -82,8 +82,10 @@ try:
         assert addon._process_import_queue() == .2
         assert bpy.context.scene.rrb_cinematic_settings.camera.name == "SavedCamera"
     assert sum(handler is cinematic_ui._restore_after_load for handler in bpy.app.handlers.load_post) == 1
+    assert bpy.app.handlers.depsgraph_update_post.count(cinematic_ui._sync_ik_selection) == 1
     blender_extension.unregister()
     assert cinematic_ui._restore_after_load not in bpy.app.handlers.load_post
+    assert cinematic_ui._sync_ik_selection not in bpy.app.handlers.depsgraph_update_post
     assert not bpy.app.timers.is_registered(addon._process_import_queue)
     enable_restricted()
     assert addon._process_import_queue() == .2

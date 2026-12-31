@@ -18,8 +18,12 @@ PARTS = (ROOT, "Torso", "Head", *LIMBS)
 MASTER, BODY, HEAD = "RRB.Master", "RRB.Body", "RRB.Head"
 GROUP = "RRB Controls"
 POLES = "RRB Poles"
+PAIRS = "RRB Pair Rotation"
 INTERNAL = "RRB Mechanism"
 TORSO_SPACE = "RRB.TorsoSpace"
+ARM_SPACE = "RRB.ArmSpace"
+CHEST_SPACE = "RRB.ChestSpace"
+FOLLOW = "RRB • Follow Torso"
 LIMB_CONTROLS = ("FK", "IKTop", "IK", "Pole")
 IK_NAME = "RRB • IK"
 AXIS = Vector((0, 1, 0))
@@ -68,7 +72,7 @@ def _check(actor):
     parts = {p["name"]: p for p in meta["parts"] if p["id"] in ids}
     if (set(parts) != set(PARTS) or len(ids) != len(PARTS) or len(data.bones) != len(PARTS)
             or parts[ROOT]["id"] != meta["root_part_id"]
-            or any(g in data.collections_all for g in (GROUP, POLES, INTERNAL))):
+            or any(g in data.collections_all for g in (GROUP, POLES, PAIRS, INTERNAL))):
         raise ValueError(tr("Подходит только стандартный R6 из семи костей."))
     names = {part: ids[p["id"]] for part, p in parts.items()}
     for part, name in names.items():
@@ -138,6 +142,92 @@ def _widget(kind, loops):
     mesh.from_pydata(vertices, edges, [])
     mesh.update()
     return bpy.data.objects.new(mesh.name, mesh)
+
+
+def _arm_space(bones, torso, pole):
+    chest = bones[torso]
+    for name, parent in ((ARM_SPACE, MASTER), (CHEST_SPACE, torso)):
+        bone = bones.new(name)
+        bone.use_deform = False
+        bone.head, bone.tail, bone.roll = chest.head, chest.tail, chest.roll
+        bone.parent = bones[parent]
+    for limb in LIMBS:
+        if limb.endswith("Arm"):
+            for kind in ("IK", pole):
+                bones[_name(kind, limb)].parent = bones[ARM_SPACE]
+        if pole == "PoleSpace":
+            # R6 has two targets and a separate axial twist. Keep rotations
+            # of the whole pair in the bend frame, independently of twist.
+            guide = bones[_name(pole, limb)]
+            pair = bones.new(_name("Pair", limb))
+            pair.use_deform = False
+            pair.head = (guide.head + guide.tail) * .5
+            pair.tail = pair.head + AXIS * guide.length * .1
+            pair.parent = guide.parent
+            guide.parent = pair
+
+
+def _wire_spaces(actor):
+    switch = actor.pose.bones[ARM_SPACE].constraints.new("COPY_TRANSFORMS")
+    switch.target, switch.subtarget = actor, CHEST_SPACE
+    switch.owner_space = switch.target_space = 'POSE'
+    switch.name = FOLLOW
+    switch.influence = 0
+    pose = actor.pose.bones
+    if _name("Pair", LIMBS[0]) not in pose:
+        return
+    group = actor.data.collections.new(PAIRS, parent=actor.data.collections_all[GROUP])
+    for limb in LIMBS:
+        pair = pose[_name("Pair", limb)]
+        group.assign(pair.bone)
+        for other in list(pair.bone.collections):
+            if other != group:
+                other.unassign(pair.bone)
+        pair.lock_location = pair.lock_scale = (True,) * 3
+        pair.custom_shape = pose[_name("FK", limb)].custom_shape
+        pair.use_custom_shape_bone_size = False
+        pair.custom_shape_scale_xyz = (.00001,) * 3
+        _pose_visibility(pair).hide = True
+        # A third selected bone must not shift Blender's median pivot.
+        for kind, weight in (("IKTop", 1.), ("IK", .5)):
+            pos = pair.constraints.new('COPY_LOCATION')
+            pos.target, pos.subtarget = actor, _name(kind, limb)
+            pos.owner_space = pos.target_space = 'POSE'
+            pos.influence = weight
+
+
+def sync_pairs(actor, *, clear=False):
+    """Include the bend frame in native transforms and keys only for a pair."""
+    if (not actor or actor.type != 'ARMATURE' or not actor.get(TAG) or actor.library
+            or actor.data.library or actor.override_library or actor.mode == 'EDIT'):
+        return
+    group = actor.data.collections_all.get(PAIRS)
+    if not group:
+        return
+    enabled = not clear and actor.mode == 'POSE' and getattr(group, "is_visible_effectively", group.is_visible)
+    pose = actor.pose.bones
+    for limb in LIMBS:
+        pair = pose.get(_name("Pair", limb))
+        if pair is None:
+            continue
+        top, bottom = (pose.get(_name(kind, limb)) for kind in ("IKTop", "IK"))
+        if not top or not bottom:
+            continue
+        selected = enabled and all(_selection(p).select and not _pose_visibility(p).hide for p in (top, bottom))
+        visibility, selection = _pose_visibility(pair), _selection(pair)
+        hidden = not selected
+        if visibility.hide != hidden or selection.select != selected:
+            if visibility.hide != hidden:
+                visibility.hide = hidden
+            if selection.select != selected:
+                selection.select = selected
+            bottom.lock_rotation[2] = selected
+
+
+def sync_active_pairs():
+    screen = getattr(bpy.context, "screen", None)
+    if screen and not screen.is_animation_playing:
+        sync_pairs(getattr(bpy.context, "active_object", None))
 
 
 def _build_bones(actor, names, ends, scale, body_pivot, torso):
@@ -215,6 +305,7 @@ def _build_bones(actor, names, ends, scale, body_pivot, torso):
         foot = make(_name("RotateEnd", limb), end, tip.name, end + forward * scale * .35)
         foot.align_roll(up)
         link("Solve", limb, foot.name)
+    _arm_space(bones, BODY, "PoleSpace")
     return controls
 
 
@@ -222,6 +313,10 @@ def _pose_visibility(p):
     # Recent Blender versions store pose visibility on the pose channel.
     # Bone.hide alone then affects Edit Mode only.
     return p if hasattr(p, "hide") else p.bone
+
+
+def _selection(p):
+    return p if hasattr(p, "select") else p.bone
 
 
 def _drive(p, prop, switch, inverse=False):
@@ -286,6 +381,7 @@ def _display(actor, controls, widgets, *, articulated=False):
 
 def _wire(actor, names, controls, widgets):
     _display(actor, controls, widgets)
+    _wire_spaces(actor)
     pose = actor.pose.bones
 
     def follow(part, kind):
@@ -330,8 +426,6 @@ def _wire(actor, names, controls, widgets):
         # Only the lower handle adds twist. With both selected, Blender
         # already rotates the two locations about the chosen pivot.
         solved = pose[_name("RotateEnd", limb)]
-        if limb.endswith("Arm"):
-            pose[_name("IK", limb)].custom_shape_transform = solved
         rotate = solved.constraints.new("COPY_ROTATION")
         rotate.target = actor
         rotate.subtarget = _name("IK", limb)
@@ -364,10 +458,8 @@ def select_control(actor, name):
     bpy.ops.pose.select_all(action='DESELECT')
     p = actor.pose.bones[name]
     actor.data.bones.active = p.bone
-    if hasattr(p, "select"):
-        p.select = True
-    else:
-        p.bone.select = True
+    _selection(p).select = True
+    sync_pairs(actor)
 
 
 def _rollback(actor, names, widgets, display, connected):
@@ -383,7 +475,10 @@ def _rollback(actor, names, widgets, display, connected):
         p = actor.pose.bones[name]
         for c in list(p.constraints):
             p.constraints.remove(c)
-    for group in (POLES, GROUP, INTERNAL):
+    groups = (POLES, GROUP, INTERNAL)
+    if "Torso" in names:
+        groups = (PAIRS, *groups)
+    for group in groups:
         if group in data.collections_all:
             data.collections.remove(data.collections_all[group])
     bpy.ops.object.mode_set(mode='EDIT')
@@ -586,6 +681,61 @@ def switch_mode(actor, limb, use_ik):
     select_control(actor, selected)
 
 
+def _set_rotation(p, local):
+    q = local.to_quaternion()
+    if p.rotation_mode == 'QUATERNION':
+        if q.dot(p.rotation_quaternion) < 0:
+            q.negate()
+        p.rotation_quaternion = q
+    elif p.rotation_mode == 'AXIS_ANGLE':
+        p.rotation_axis_angle = (q.angle, *q.axis)
+    else:
+        p.rotation_euler = q.to_euler(p.rotation_mode, p.rotation_euler)
+
+
+def switch_follow(actor, follow):
+    """Switch both IK hands and their poles without editing any of their keys."""
+    if not actor or not generated(actor) or ARM_SPACE not in actor.pose.bones:
+        raise ValueError(tr("Не найдены контроллеры R15. Проверьте имена костей.") if actor and actor.get(TAG15)
+                         else tr("Не найдены контроллеры R6. Проверьте имена костей."))
+    pose = actor.pose.bones
+    space = pose[ARM_SPACE]
+    switch = space.constraints[FOLLOW]
+    scene, anim = bpy.context.scene, actor.animation_data
+    update = bpy.context.view_layer.update
+    update()
+    previous = switch.influence
+    if (previous >= .5) == follow:
+        return
+    keyed = scene.tool_settings.use_keyframe_insert_auto or bool(anim and anim.action)
+    if keyed and (scene.frame_subframe or (anim and (anim.use_tweak_mode or anim.nla_tracks))):
+        raise ValueError(tr("Для смены привязки рук выберите целый кадр вне NLA."))
+    # Only write the inactive parent. Both parents share the same rest frame.
+    target = pose[CHEST_SPACE] if follow else space
+    current = space.matrix.copy()
+    local = _local(target, current)
+    channels = ("location", _rotation_channel(target))
+    saved = {target.name: {prop: tuple(getattr(target, prop)) for prop in channels}}
+    target.location = local.translation
+    _set_rotation(target, local)
+    switch.influence = float(follow)
+    update()
+    if not _close(space.matrix, current, .0001 * max(1., actor["rrb_stud_scale"])):
+        switch.influence = previous
+        for prop, value in saved[target.name].items():
+            setattr(target, prop, value)
+        update()
+        raise ValueError(tr("Не удалось сохранить положение кистей."))
+    if keyed:
+        _key_switch(actor, switch, previous, [(target, prop) for prop in channels], saved)
+        paths = {target.path_from_id(prop) for prop in channels}
+        for curve in _curves(actor):
+            if curve.data_path in paths:
+                for key in curve.keyframe_points:
+                    key.interpolation = 'CONSTANT'
+                curve.update()
+
+
 class RRB_OT_GenerateR6(bpy.types.Operator):
     bl_idname = "rrb.generate_r6"
     bl_label = "Создать контроллеры R6"
@@ -620,7 +770,100 @@ class RRB_OT_SwitchR6(bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES = (RRB_OT_GenerateR6, RRB_OT_SwitchR6)
+def upgrade_r6(actor):
+    """Opt in to new hand spaces on a 1.5 R6. Keep the resting frames and existing F-curves."""
+    if (not actor or not actor.get(TAG) or actor != bpy.context.active_object
+            or bpy.context.mode not in {'OBJECT', 'POSE'} or actor.library or actor.override_library
+            or actor.data.library or actor.data.users != 1 or not actor.visible_get()
+            or (actor.mode == 'POSE' and len(bpy.context.objects_in_mode) > 1)):
+        raise ValueError(tr("Нужен локальный R6 в Object Mode или Pose Mode."))
+    data, pose = actor.data, actor.pose.bones
+    parents = [_name(k, limb) for limb in LIMBS for k in ("IK", "PoleSpace")]
+    pairs = [_name("Pair", limb) for limb in LIMBS]
+    if (ARM_SPACE in pose or CHEST_SPACE in pose or BODY not in pose or MASTER not in pose
+            or PAIRS in data.collections_all or any(name in pose for name in pairs)
+            or any(g not in data.collections_all for g in (GROUP, INTERNAL))
+            or any(_name(k, limb) not in pose for limb in LIMBS for k in ("FK", "IKTop"))
+            or any(name not in pose or pose[name].parent != pose[MASTER] for name in parents)):
+        raise ValueError(tr("Не найдены контроллеры R6. Проверьте имена костей."))
+    mode = actor.mode
+    active = data.bones.active.name if data.bones.active else None
+    try:
+        bpy.ops.object.mode_set(mode='EDIT')
+        _arm_space(data.edit_bones, BODY, "PoleSpace")
+        bpy.ops.object.mode_set(mode='OBJECT')
+        for name in (ARM_SPACE, CHEST_SPACE):
+            p = actor.pose.bones[name]
+            data.collections_all[INTERNAL].assign(p.bone)
+            _pose_visibility(p).hide = True
+        _wire_spaces(actor)
+        for limb in LIMBS[:2]:
+            target = actor.pose.bones[_name("IK", limb)]
+            if target.custom_shape_transform == actor.pose.bones.get(_name("RotateEnd", limb)):
+                target.custom_shape_transform = None
+    except Exception:
+        if actor.mode != 'EDIT':
+            bpy.ops.object.mode_set(mode='EDIT')
+        for name in parents:
+            data.edit_bones[name].parent = data.edit_bones[MASTER]
+        for name in (*pairs, ARM_SPACE, CHEST_SPACE):
+            if name in data.edit_bones:
+                data.edit_bones.remove(data.edit_bones[name])
+        if PAIRS in data.collections_all:
+            data.collections.remove(data.collections_all[PAIRS])
+        raise
+    finally:
+        if actor.mode != mode:
+            bpy.ops.object.mode_set(mode=mode)
+        if active:
+            data.bones.active = data.bones[active]
+
+
+class RRB_OT_UpgradeR6(bpy.types.Operator):
+    bl_idname = "rrb.upgrade_r6"
+    bl_label = "Обновить контроллеры R6"
+    bl_description = "Добавить переключатель кистей IK к ригу 1.5 с сохранением ключей"
+    bl_options = {'UNDO'}
+
+    def execute(self, context):
+        try:
+            upgrade_r6(context.active_object)
+        except (ValueError, RuntimeError, KeyError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class RRB_OT_ArmFollowR6(bpy.types.Operator):
+    bl_idname = "rrb.arm_follow_r6"
+    bl_label = "Привязка рук IK"
+    bl_description = "Оставить кисти и полюса IK на месте или двигать их с торсом. При смене в анимации ставится ключ"
+    bl_options = {'UNDO'}
+    actor: bpy.props.StringProperty()
+    follow: bpy.props.BoolProperty()
+
+    def execute(self, context):
+        try:
+            switch_follow(context.scene.objects.get(self.actor), self.follow)
+        except (ValueError, RuntimeError, KeyError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+CLASSES = (RRB_OT_GenerateR6, RRB_OT_SwitchR6, RRB_OT_ArmFollowR6, RRB_OT_UpgradeR6)
+
+
+def _draw_follow(box, actor, operator):
+    space = actor.pose.bones.get(ARM_SPACE)
+    if space and FOLLOW in space.constraints:
+        following = space.constraints[FOLLOW].influence >= .5
+        row = box.row(align=True)
+        row.label(text=tr("Кисти IK"), translate=False)
+        for state, title in ((False, tr("На месте")), (True, tr("За торсом"))):
+            op = row.operator(operator, text=title,
+                              translate=False, depress=following == state)
+            op.actor, op.follow = actor.name, state
 
 
 def draw(layout, actor):
@@ -650,6 +893,12 @@ def draw(layout, actor):
             op = row.operator("rrb.switch_r6", text="IK" if use_ik else "FK",
                               translate=False, depress=active == use_ik)
             op.actor, op.limb, op.use_ik = actor.name, limb, use_ik
+    if ARM_SPACE not in actor.pose.bones and _name("PoleSpace", LIMBS[0]) in actor.pose.bones:
+        row = box.row()
+        row.enabled = actor == bpy.context.active_object
+        row.operator(RRB_OT_UpgradeR6.bl_idname, text=tr("Обновить контроллеры R6"), translate=False)
+    else:
+        _draw_follow(box, actor, RRB_OT_ArmFollowR6.bl_idname)
     poles = actor.data.collections_all.get(POLES)
     if poles:
         box.prop(poles, "is_visible", text=tr("Показать полюса IK"), translate=False)

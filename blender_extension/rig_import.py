@@ -106,6 +106,7 @@ def _create_embedded_images(
     payload: dict[str, Any],
     log: LogFunction | None,
     correlation_id: str | None,
+    *, raw_channels: bool = False,
 ) -> dict[str | tuple[str, str], bpy.types.Image]:
     result = {}
     parts = payload.get("parts", payload.get("nodes", []))
@@ -136,7 +137,7 @@ def _create_embedded_images(
             pixels = np.frombuffer(raw, dtype=np.uint8).reshape(height, -1)
             values = pixels[::-1].astype(np.float32).ravel()
             values *= 1.0 / 255.0
-            uses = [False, True] if texture_id in colors and texture_id in maps else [texture_id in maps]
+            uses = [False, True] if texture_id in colors and texture_id in maps else [raw_channels or texture_id in maps]
             for data_map in uses:
                 image = bpy.data.images.new(f"RRB_Texture_{index + 1}", width=width, height=height,
                                             alpha=True, is_data=data_map)

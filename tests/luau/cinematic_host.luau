@@ -16,6 +16,8 @@ local function vector(x,y,z)
 	})
 end
 function vectorMethods:Dot(b) return self.X*b.X+self.Y*b.Y+self.Z*b.Z end
+function vectorMethods:Min(b) return vector(math.min(self.X,b.X),math.min(self.Y,b.Y),math.min(self.Z,b.Z)) end
+function vectorMethods:Max(b) return vector(math.max(self.X,b.X),math.max(self.Y,b.Y),math.max(self.Z,b.Z)) end
 function vectorMethods:Cross(b)
 	return vector(self.Y*b.Z-self.Z*b.Y,self.Z*b.X-self.X*b.Z,self.X*b.Y-self.Y*b.X)
 end
@@ -247,7 +249,7 @@ function Host.New()
 		self.Parent=nil; self.destroyed=true
 	end
 	function world.instance(class,name,parent)
-		local object=setmetatable({props={ClassName=class,Name=name or class},attrs={},ChildAdded=Host.signal(),DescendantAdded=Host.signal(),Destroying=Host.signal()},{
+		local object=setmetatable({props={ClassName=class,Name=name or class},attrs={},ChildAdded=Host.signal(),ChildRemoved=Host.signal(),DescendantAdded=Host.signal(),Destroying=Host.signal()},{
 			__index=function(self,key)
 				if methods[key] then return methods[key] end
 				if self.props[key]~=nil then return self.props[key] end
@@ -258,7 +260,10 @@ function Host.New()
 			__newindex=function(self,key,value)
 				if self.failProperty==key then error("injected "..key.." failure") end
 				if key=="Source" then assert(type(value)=="string" and #value<200000,"Source limit") end
+				local old=self.props[key]
 				self.props[key]=value
+				if key=="Parent" and old and old~=value then old.ChildRemoved:Fire(self) end
+				if key=="Value" and class=="ObjectValue" and value~=old then self.Changed:Fire(value) end
 				if key=="Parent" and value then
 					value.ChildAdded:Fire(self)
 					local ancestor=value
@@ -267,6 +272,7 @@ function Host.New()
 			end,
 		})
 		table.insert(world.instances,object)
+		if class=="ObjectValue" then object.Changed=Host.signal() end
 		object.Archivable=true
 		if object:IsA("BasePart") then object.CFrame=cf(); object.Anchored=false; object.CanCollide=true; object.CanTouch=true; object.CanQuery=true; object.LocalTransparencyModifier=0; object.CastShadow=true end
 		if class=="Motor6D" then object.Transform=cf(); object.Enabled=true end

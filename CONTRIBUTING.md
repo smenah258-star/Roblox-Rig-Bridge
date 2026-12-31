@@ -33,6 +33,8 @@ python tools/luau_contract_test.py
 
 When Blender is outside PATH, add the option `--blender` followed by the path to your executable. Use `--luau-dir` to point the Luau runner at a directory containing both executables. In Windows shells, `py -3` can substitute for `python`.
 
+The Blender suite includes the Terrain integration test when `luau` is on PATH or you specify `--luau <executable>`. It generates a synthetic lake with the Luau sampler and imports its OBJ in Blender. Check Studio's native file writer separately using the [manual Terrain test](tests/MANUAL_1.6.0.ru.md).
+
 `blender_extension/ik_logic.py` and `ik_setup.py` support development regressions and stay out of the extension installer. The optional `--test-plugin` builder flag adds Studio integration controls for a disposable place. Do not distribute that diagnostic build.
 
 ## Studio checklist

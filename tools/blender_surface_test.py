@@ -116,6 +116,40 @@ for mode in ("flat", "missing", "valid"):
         assert current == material
     assert proxy.data.uv_layers.active
 print("Single-rig OBJ flat, missing and valid MTL OK")
+
+# A reused material name must not give every part the last image from the MTL.
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    obj = objfile(folder, "child", "valid")
+    rig2 = import_rig(valid_rig())
+    first = obj.read_text()
+    second = first.split("\n", 1)[1].replace("RRBID_child", "RRBID_root").replace("f 1/1 2/2 3/3", "f 4/4 5/5 6/6")
+    obj.write_text(first + second)
+    (root / "RrbidchildDiffuse.png").write_bytes((root / "paint.png").read_bytes())
+    (root / "RrbidrootDiffuse.png").write_bytes((root / "paint.png").read_bytes())
+    mtl = root / "export.mtl"
+    text = "newmtl Surface\nmap_Kd RrbidrootDiffuse.png\nnewmtl Surface\nmap_Kd RrbidchildDiffuse.png\n"
+    mtl.write_text(text)
+    sources = {o:o.active_material for o in rig2.children if o.type == "MESH"}
+    assert replace_proxies_from_studio_obj(rig2, str(obj), geometry_only=True) == 2
+    assert all(o.active_material == mat for o, mat in sources.items())
+    assert replace_proxies_from_studio_obj(rig2, str(obj)) == 2
+    for o in sources:
+        image = _image_nodes(o.active_material)[0].image
+        assert image.packed_file and image.name.startswith("Rrbid" + o["rrb_part_id"] + "Diffuse")
+    assert mtl.read_text() == text and obj.read_text() == first + second
+    # One legitimate MTL slot may also have replaced two already known maps.
+    distinct = valid_rig()
+    distinct["textures"] = [pixels("red", [255, 0, 0]), pixels("blue", [0, 0, 255])]
+    for part, texture in zip(distinct["parts"], ("red", "blue")):
+        part["texture_ref"] = texture
+    rig3 = import_rig(distinct)
+    mtl.write_text("newmtl Surface\nmap_Kd paint.png\n")
+    assert replace_proxies_from_studio_obj(rig3, str(obj)) == 2
+    assert {o.active_material.node_tree.nodes["Roblox Texture"].image["rrb_texture_id"]
+            for o in rig3.children if o.type == "MESH"} == {"red", "blue"}
+print("RRB_MTL_OK: per-part ID recovery, reversed definitions, packed images and geometry only")
+
 skin = import_rig(skinned_rig())
 shell = next(o for o in skin.children if o.get("rrb_part_id") == "shell")
 original = shell.data

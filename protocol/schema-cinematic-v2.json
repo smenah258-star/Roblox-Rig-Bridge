@@ -23,6 +23,274 @@
         "type": "number"
       }
     },
+    "atmosphereValues": {
+      "type":"object", "minProperties":1, "additionalProperties":false,
+      "properties":{
+        "ClockTime":{"type":"number","minimum":0,"maximum":24},
+        "Brightness":{"type":"number","minimum":0,"maximum":100},
+        "ExposureCompensation":{"type":"number","minimum":-5,"maximum":5},
+        "Ambient":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":0,"maximum":1}},
+        "OutdoorAmbient":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":0,"maximum":1}},
+        "GlobalShadows":{"type":"boolean"},
+        "ShadowSoftness":{"type":"number","minimum":0,"maximum":1},
+        "EnvironmentDiffuseScale":{"type":"number","minimum":0,"maximum":1},
+        "EnvironmentSpecularScale":{"type":"number","minimum":0,"maximum":1},
+        "FogColor":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":0,"maximum":1}},
+        "FogStart":{"type":"number","minimum":0,"maximum":10000000},
+        "FogEnd":{"type":"number","minimum":0,"maximum":10000000},
+        "Density":{"type":"number","minimum":0,"maximum":1},
+        "Offset":{"type":"number","minimum":-1,"maximum":1},
+        "Color":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":0,"maximum":1}},
+        "Decay":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number","minimum":0,"maximum":1}},
+        "Haze":{"type":"number","minimum":0,"maximum":10},
+        "Glare":{"type":"number","minimum":0,"maximum":10},
+        "StartDistance":{"type":"number","minimum":0,"maximum":10000000}
+      }
+    },
+    "effectGroup": {
+      "type":"object", "required":["id","name","include","count","delay","duration"],
+      "properties":{
+        "id":{"$ref":"#/$defs/id"}, "name":{"$ref":"#/$defs/id"},
+        "include":{"type":"boolean"},
+        "count":{"type":"integer","minimum":1,"maximum":1000},
+        "delay":{"type":"integer","minimum":0,"maximum":10000},
+        "duration":{"type":"integer","minimum":1,"maximum":10000},
+        "frames":{"type":"array","maxItems":1024,"uniqueItems":true,"items":{"type":"integer"}}
+      }
+    },
+    "vfxPair": {"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
+    "vfxSequence": {"type":"array","minItems":1,"maxItems":32,"items":{"$ref":"#/$defs/vector3"}},
+    "effectPreview": {
+      "type":"object","additionalProperties":false,
+      "properties":{
+        "texture_ref":{"$ref":"#/$defs/id"}, "texture_missing":{"type":"boolean"},
+        "flipbook":{"type":"object","required":["columns","rows","mode","fps"],"properties":{
+          "columns":{"type":"integer","minimum":1,"maximum":1024},
+          "rows":{"type":"integer","minimum":1,"maximum":1024},
+          "mode":{"enum":["Loop","OneShot","PingPong","Random"]},
+          "fps":{"$ref":"#/$defs/vfxPair"}, "random_start":{"type":"boolean"}
+        }},
+        "rotation":{"$ref":"#/$defs/vfxPair"}, "spin":{"$ref":"#/$defs/vfxPair"},
+        "squash":{"$ref":"#/$defs/vfxSequence"}, "offset":{"type":"number"},
+        "light_influence":{"type":"number"}, "brightness":{"type":"number"},
+        "orientation":{"enum":["FacingCamera","FacingCameraWorldUp","VelocityParallel","VelocityPerpendicular"]},
+        "texture_mode":{"enum":["Wrap","Static","Stretch"]}, "texture_length":{"type":"number"},
+        "texture_speed":{"type":"number"}, "face_camera":{"type":"boolean"},
+        "endpoint":{"type":"object","required":["local_transform"],"properties":{
+          "local_transform":{"$ref":"#/$defs/cframe"},
+          "target_id":{"$ref":"#/$defs/id"},"part_id":{"$ref":"#/$defs/id"}
+        }},
+        "color":{"type":"array","minItems":1,"maxItems":32,
+          "items":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}}},
+        "alpha":{"$ref":"#/$defs/vfxSequence"}, "size":{"$ref":"#/$defs/vfxSequence"},
+        "width":{"$ref":"#/$defs/vfxSequence"}, "curve":{"$ref":"#/$defs/vfxPair"},
+        "life":{"$ref":"#/$defs/vfxPair"}, "speed":{"$ref":"#/$defs/vfxPair"},
+        "spread":{"$ref":"#/$defs/vfxPair"}, "acceleration":{"$ref":"#/$defs/vector3"},
+        "direction":{"enum":["Top","Bottom","Left","Right","Back","Front"]},
+        "locked":{"type":"boolean"}, "inherit":{"type":"number"}, "clock":{"type":"number"},
+        "glow":{"type":"number"}, "drag":{"type":"number"}
+      }
+    },
+    "effectValues": {
+      "type": "object",
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "base_enabled": {"type": "boolean"},
+        "rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "width0": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "width1": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "lifetime": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        }
+      }
+    },
+    "effect": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "kind"
+      ],
+      "properties": {
+        "id": {"$ref":"#/$defs/id"},
+        "name": {"$ref":"#/$defs/id"},
+        "kind": {
+          "enum": [
+            "ParticleEmitter",
+            "Beam",
+            "Trail"
+          ]
+        },
+        "group": {"$ref":"#/$defs/effectGroup"},
+        "preview": {"$ref":"#/$defs/effectPreview"},
+        "bursts": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "required": [
+              "frame",
+              "count"
+            ],
+            "properties": {
+              "frame": {"type": "integer"},
+              "grouped": {"type": "boolean"},
+              "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000
+              }
+            }
+          }
+        },
+        "keyframes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10000,
+          "items": {
+            "$ref": "#/$defs/effectValues",
+            "required": [
+              "frame",
+              "time"
+            ],
+            "properties": {
+              "frame": {"type": "integer"},
+              "time": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "ParticleEmitter"
+              }
+            }
+          },
+          "then": {
+            "dependentRequired": {
+              "local_transform": ["rate"]
+            },
+            "properties": {
+              "keyframes": {
+                "items": {
+                  "required": ["rate"]
+                }
+              }
+            }
+          },
+          "else": {
+            "not": {
+              "required": ["bursts"]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "Beam"
+              }
+            }
+          },
+          "then": {
+            "dependentRequired": {
+              "local_transform": [
+                "width0",
+                "width1"
+              ]
+            },
+            "properties": {
+              "keyframes": {
+                "items": {
+                  "required": [
+                    "width0",
+                    "width1"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "Trail"
+              }
+            }
+          },
+          "then": {
+            "dependentRequired": {
+              "local_transform": ["lifetime"]
+            },
+            "properties": {
+              "keyframes": {
+                "items": {
+                  "required": ["lifetime"]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "lightValues": {
+      "type": "object",
+      "required": ["color", "brightness", "range", "enabled", "shadows"],
+      "properties": {
+        "color": {"type":"array", "minItems":3, "maxItems":3, "items":{"type":"number","minimum":0,"maximum":1}},
+        "brightness": {"type":"number", "minimum":0, "maximum":3.4e38},
+        "range": {"type":"number", "minimum":0, "maximum":120},
+        "enabled": {"type":"boolean"},
+        "shadows": {"type":"boolean"},
+        "angle": {"type":"number", "minimum":0, "maximum":180},
+        "width": {"type":"number", "minimum":0.001, "maximum":2048},
+        "height": {"type":"number", "minimum":0.001, "maximum":2048}
+      }
+    },
+    "light": {
+      "type": "object",
+      "required": ["id","name","kind"],
+      "properties": {
+        "id":{"$ref":"#/$defs/id"}, "name":{"$ref":"#/$defs/id"},
+        "kind":{"enum":["PointLight","SpotLight","SurfaceLight"]},
+        "on_attachment":{"type":"boolean"}
+      },
+      "allOf": [
+        {
+          "if":{"properties":{"kind":{"const":"SurfaceLight"}}},
+          "then":{"oneOf":[{"required":["angle","width","height"]},
+            {"required":["keyframes"],"properties":{"keyframes":{"items":{"required":["angle","width","height"]}}}}]},
+          "else":{"not":{"required":["on_attachment"]}}
+        },
+        {
+          "if":{"properties":{"kind":{"const":"SpotLight"}}},
+          "then":{"oneOf":[{"required":["angle"]},
+            {"required":["keyframes"],"properties":{"keyframes":{"items":{"required":["angle"]}}}}]}
+        }
+      ]
+    },
     "id": {
       "type": "string",
       "minLength": 1
@@ -54,6 +322,20 @@
         "export_camera"
       ],
       "properties": {
+        "atmosphere": {
+          "type":"array", "minItems":1, "maxItems":32,
+          "items": { "type":"object", "required":["id","name","kind"],
+            "properties": {
+              "kind":{"enum":["Lighting","Atmosphere"]},
+              "id":{"type":"string","minLength":1}, "name":{"type":"string","minLength":1},
+              "values":{"$ref":"#/$defs/atmosphereValues"},
+              "keyframes":{"type":"array","minItems":1,"maxItems":10000,
+                "items":{"type":"object","required":["time","frame","values"],
+                  "properties":{"time":{"type":"number","minimum":0},"frame":{"type":"integer"},"values":{"$ref":"#/$defs/atmosphereValues"}}}}
+            },
+            "oneOf":[{"required":["values"]},{"required":["keyframes"]}]
+          }
+        },
         "sounds": {
           "description": "Optional cues ordered by start frame. End frame is exclusive. Offset is in seconds. Local audio and file paths never travel with the scene.",
           "type": "array", "minItems": 1, "maxItems": 256,
@@ -62,6 +344,9 @@
             "required": ["name", "asset_id", "channel", "frame", "end_frame", "volume", "offset"],
             "properties": {
               "name": { "type": "string", "minLength": 1, "maxLength": 36 },
+              "source_id":{"type":"string","minLength":1,"maxLength":160},
+              "speed":{"type":"number","exclusiveMinimum":0,"maximum":20},
+              "looped":{"type":"boolean"},
               "asset_id": { "type": "string", "pattern": "^(rbxassetid://[1-9][0-9]{0,18}|rbxasset://sounds/action_jump(_land)?[.]mp3)$" },
               "channel": { "enum": ["VISUAL", "CAMERA"] },
               "frame": { "type": "integer" },
@@ -428,6 +713,21 @@
             "environment"
           ],
           "properties": {
+            "vfx_textures":{"type":"array","maxItems":32,"items":{"$ref":"schema-v1.json#/$defs/texture"}},
+            "effects": {
+              "type":"array","minItems":1,"maxItems":256,
+              "items":{"allOf":[{"$ref":"#/$defs/effect"},{"$ref":"#/$defs/effectValues"}],
+                "required":["local_transform"],
+                "properties":{"local_transform":{"$ref":"#/$defs/cframe"},"target_id":{"$ref":"#/$defs/id"},
+                  "part_id":{"$ref":"#/$defs/id"},"emit_count":{"type":"integer","minimum":1,"maximum":1000}}}
+            },
+            "lights": {
+              "type":"array", "minItems":1, "maxItems":128,
+              "items":{"allOf":[{"$ref":"#/$defs/light"},{"$ref":"#/$defs/lightValues"}],
+                "required":["local_transform"],
+                "properties":{"local_transform":{"$ref":"#/$defs/cframe"},
+                  "target_id":{"$ref":"#/$defs/id"},"part_id":{"$ref":"#/$defs/id"}}}
+            },
             "kind": {
               "const": "cinematic_scene"
             },
@@ -440,6 +740,17 @@
             },
             "environment": {
               "$ref": "#/$defs/visualGroup"
+            },
+            "terrain_obj": {
+              "type": "boolean",
+              "description": "Terrain is supplied as scene-local geometry through Exact OBJ."
+            },
+            "studio_rotation": {
+              "description": "Optional row-major 3x3 rotation from scene-local to Studio axes for Blender display.",
+              "type": "array",
+              "minItems": 9,
+              "maxItems": 9,
+              "items": {"type": "number", "minimum": -1.0001, "maximum": 1.0001}
             },
             "animated_props": {
               "type": "array",
@@ -710,6 +1021,15 @@
             ]
           },
           "properties": {
+            "effects": {
+              "type":"array","minItems":1,"maxItems":256,
+              "items":{"$ref":"#/$defs/effect","required":["keyframes"]}
+            },
+            "lights": {
+              "type":"array", "minItems":1, "maxItems":128,
+              "items":{"allOf":[{"$ref":"#/$defs/light"},{"$ref":"#/$defs/nonCameraTrack"}],
+                "properties":{"keyframes":{"items":{"$ref":"#/$defs/lightValues","not":{"required":["scale"]}}}}}
+            },
             "kind": {
               "const": "cinematic_animation"
             },
@@ -768,6 +1088,8 @@
             }
           },
           "anyOf": [
+            {"required":["lights"]},
+            {"required":["effects"]},
             {
               "properties": {
                 "actors": {

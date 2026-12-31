@@ -1,5 +1,5 @@
 --!strict
--- Roblox Rig Bridge 1.5.0
+-- Roblox Rig Bridge 1.6.0
 -- SPDX-License-Identifier: MIT
 --[[
 MIT License
@@ -187,13 +187,13 @@ function Runtime.Play(animationOrName: any, target: Instance?, options: any?): a
 	activePlayback = playback
 
 	local function applyFrame(elapsed: number)
-		while frameIndex < #frames - 1 and frames[frameIndex + 1].time <= elapsed do
+		while frameIndex < #frames and frames[frameIndex + 1].time <= elapsed + 1e-9 do
 			frameIndex += 1
 		end
 		local first = frames[frameIndex]
 		local second = frames[math.min(frameIndex + 1, #frames)]
 		local span = second.time - first.time
-		local alpha = if span > 1e-9 then math.clamp((elapsed - first.time) / span, 0, 1) else 0
+		local alpha = if span > 1e-9 and not second.cut then math.clamp((elapsed - first.time) / span, 0, 1) else 0
 		local relative = frameCFrame(first):Lerp(frameCFrame(second), alpha)
 		camera.CFrame = if data.mode == "WORLD"
 			then relative
@@ -1000,7 +1000,47 @@ local function newVisualBatch(warnings: {string}, cache: any)
 	return {read = read, textures = textures, clothing = clothing}
 end
 
-local function prepareGeometry(payload: any, capabilities: {string}): string
+-- Keep engine objects and credentials out of the packet. Reuse a single read (or
+-- denial) per source. Texture references are scoped to this send, like geometry.
+local function prepareVFXTextures(payload: any, requests: {any}): (number,number)
+	local textures,seen={},{}
+	local skipped=0
+	local room=MAX_BODY_BYTES-#HttpService:JSONEncode(payload)-4096-#requests*64
+	local function read(source: any)
+		local uri,candidates=imageSource(source,"Texture","TextureContent")
+		if not uri then return nil end
+		local key:any=uri
+		local ok,object=pcall(function() return candidates[1].content.Object end)
+		if ok and object then key=object
+		elseif uri=="" then key=source end
+		if seen[key]~=nil then return seen[key] end
+		seen[key]=false
+		if #textures>=32 or room<128 then return false end
+		local ref="fx"..tostring(#textures+1)
+		local texture=extractTexturePixels(source:GetFullName(),ref,candidates,{})
+		if not texture or texture.width>1024 or texture.height>1024 then return false end
+		local cost=#texture.rgba_base64+100
+		if cost>room then return false end
+		room-=cost
+		texture.byte_count=nil
+		table.insert(textures,texture)
+		seen[key]=ref
+		return ref
+	end
+	for _,request in requests do
+		local ok,ref=pcall(read,request.source)
+		if ok and ref then
+			request.preview.texture_ref=ref
+		elseif not ok or ref==false then
+			request.preview.texture_missing=true
+			skipped+=1
+		end
+	end
+	if #textures>0 then payload.vfx_textures=textures end
+	return #textures,skipped
+end
+
+local function prepareGeometry(payload: any, capabilities: {string}, vfxRequests: {any}?): string
 	local exact, proxy, reused, images, missingWeights = 0, 0, 0, 0, 0
 	local references = table.find(capabilities, "geometry_ref") ~= nil
 	local pending = {}
@@ -1063,7 +1103,17 @@ local function prepareGeometry(payload: any, capabilities: {string}): string
 			surfaceRequests[textures] = nil
 		end
 	end
+	local fallback=0
+	if vfxRequests and #vfxRequests>0 and table.find(capabilities,"vfx_textures_v1") then
+		local count,failed=prepareVFXTextures(payload,vfxRequests)
+		images+=count
+		fallback=failed
+	end
 	local summary = string.format(t("Меши %d  ·  Повторы %d  ·  Текстуры %d", "Meshes %d  ·  Reused %d  ·  Textures %d"), exact, reused, images)
+	if fallback>0 then
+		summary..=string.format(t("\nVFX с имитацией вместо текстуры из-за доступа или лимита · %d",
+			"\nVFX using simulation due to texture access or transfer limits · %d"),fallback)
+	end
 	if skipped > 0 then
 		summary ..= string.format(t("\nТекстур пропущено из-за доступа или лимита: %d",
 			"\nTextures skipped due to access or transfer limits: %d"), skipped)
@@ -1519,9 +1569,10 @@ local function cameraModuleSource(payload: any): string
 		table.insert(
 			lines,
 			string.format(
-				"\t\t{ time = %.12g, field_of_view = %.9g, cframe = { %s } },",
+				"\t\t{ time = %.12g, field_of_view = %.9g, %scframe = { %s } },",
 				keyframe.time,
 				keyframe.field_of_view,
+				if keyframe.cut == true then "cut = true, " else "",
 				table.concat(components, ", ")
 			)
 		)
@@ -1672,19 +1723,23 @@ local function pingBlender()
 	log("INFO", t("Blender подключён по адресу ", "Blender connected at ") .. ENDPOINT)
 end
 
-local objChanged: (boolean, number) -> () = function() end
+local objChanged: (boolean, number, number?) -> () = function() end
 local objSession: any = nil
-local function startOBJ(entries: {any}, filename: string)
+local function startOBJ(entries: {any}, filename: string, terrain: any?)
 	assert(game:GetService("RunService"):IsEdit(), t("Завершите тестовый запуск перед экспортом OBJ.", "Stop Play Test before exporting OBJ."))
 	if not objSession then
 		objSession = require(script.StudioOBJ)({
 			selection = Selection, workspace = workspace, token = studioObjectToken, t = t,
+			buildTerrain = function(config,model,resources,active,progress)
+				return require(script.StudioTerrain).Build(config,model,resources,active,t,log,progress)
+			end,
+			warn = function(message) log("WARNING",message) end,
 			newModel = function() return Instance.new("Model") end,
 			export = function(name: string) PluginManager():ExportSelection(name) end,
-			onChange = function(active: boolean, count: number) objChanged(active, count) end,
+			onChange = objChanged,
 		})
 	end
-	objSession.Start(entries, filename)
+	if not objSession.Start(entries, filename, terrain) then return end
 	log("INFO", t("После сохранения или отмены нажмите «Завершить OBJ».", "After saving or cancelling, click Finish OBJ."))
 end
 
@@ -1727,6 +1782,65 @@ end
 
 
 -- Optional child modules keep the old single-Script installation working.
+-- Only in the local F5 client. Some Studio builds leave the Roblox button
+-- visible after SetCore. Only touch the top bar when Studio grants access.
+local RunService = game:GetService("RunService")
+if RunService:IsStudio() and RunService:IsClient() and not RunService:IsEdit() then
+	local Players = game:GetService("Players")
+	local hidden: {[ScreenGui]: boolean} = {}
+	local barSignals: {RBXScriptConnection} = {}
+	local watching: RBXScriptConnection? = nil
+	local changed: RBXScriptConnection? = nil
+	local function restoreBar()
+		if watching then watching:Disconnect(); watching = nil end
+		for _,connection in barSignals do connection:Disconnect() end
+		table.clear(barSignals)
+		for bar,enabled in hidden do pcall(function() bar.Enabled = enabled end) end
+		table.clear(hidden)
+	end
+	local function hideBar(item: Instance)
+		if not watching or not item:IsA("ScreenGui") or string.lower(item.Name) ~= "topbarapp" then return end
+		if hidden[item] ~= nil then return end
+		local enabled = item.Enabled
+		if enabled then item.Enabled = false end
+		hidden[item] = enabled
+		table.insert(barSignals, item:GetPropertyChangedSignal("Enabled"):Connect(function()
+			if watching and hidden[item] ~= nil and item.Enabled then
+				pcall(function() item.Enabled = false end)
+			end
+		end))
+	end
+	local function bindPlayer()
+		if changed then changed:Disconnect(); changed = nil end
+		restoreBar()
+		local player = Players.LocalPlayer
+		if not player then return end
+		local function refresh()
+			if player:GetAttribute("RRB_StudioCleanView") ~= true then restoreBar(); return end
+			if watching then return end
+			pcall(function()
+				local core = game:GetService("CoreGui")
+				watching = core.DescendantAdded:Connect(function(item) pcall(hideBar, item) end)
+				-- TopBarApp can be a folder containing a ScreenGui of the same
+				-- name. A recursive FindFirstChild stops at the folder.
+				local ok, screens = pcall(function() return core:QueryDescendants("ScreenGui") end)
+				for _,item in (if ok then screens else core:GetDescendants()) do
+					pcall(hideBar, item)
+				end
+			end)
+		end
+		changed = player:GetAttributeChangedSignal("RRB_StudioCleanView"):Connect(refresh)
+		refresh()
+	end
+	local playerChanged = Players:GetPropertyChangedSignal("LocalPlayer"):Connect(bindPlayer)
+	plugin.Unloading:Connect(function()
+		playerChanged:Disconnect()
+		if changed then changed:Disconnect() end
+		restoreBar()
+	end)
+	bindPlayer()
+end
+
 local cinematic: any = nil
 local playbackSources: any = nil
 local cinematicModule = script:FindFirstChild("CinematicScene")
@@ -1735,6 +1849,11 @@ local cinematicValidation = script:FindFirstChild("CinematicValidation")
 local cinematicTimeline = script:FindFirstChild("CinematicTimeline")
 local cinematicPreview = script:FindFirstChild("CinematicPreview")
 local cinematicPlayer = script:FindFirstChild("CinematicPlayer")
+local widgetInfo = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 384, 660, 320, 420)
+local widget = plugin:CreateDockWidgetPluginGuiAsync("RobloxRigBridge_Main_v1", widgetInfo)
+widget.Title = "Roblox Rig Bridge"
+widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
 if cinematicModule and cinematicModule:IsA("ModuleScript")
 	and cinematicRuntime and cinematicRuntime:IsA("ModuleScript")
 	and cinematicValidation and cinematicValidation:IsA("ModuleScript")
@@ -1745,8 +1864,10 @@ if cinematicModule and cinematicModule:IsA("ModuleScript")
 	end
 	local previewFactory = require(cinematicPreview)({
 		runtime = require(cinematicRuntime), timeline = require(cinematicTimeline),
+		soundParent = widget,
 		validation = require(cinematicValidation), player = require(cinematicPlayer), locale = locale,
 		bindRig = playback.BindRig,
+		cloneSources = playback.CloneSources, stageEffects = playback.StageEffects,
 		newMask = playback.NewVisibilityMask, placement = require(script.CinematicPlacement),
 	})
 	playbackSources = {
@@ -1767,6 +1888,7 @@ if cinematicModule and cinematicModule:IsA("ModuleScript")
 		validateCinematic = require(cinematicValidation).Animation,
 		normalizeCinematic = require(cinematicValidation).Normalize,
 		createPreview = previewFactory.New,
+		previewSounds = function(clip,sources) return require(cinematicTimeline).Sounds(clip,widget,sources) end,
 		openScript = function(settings) plugin:OpenScript(settings) end,
 		request = request, endpoint = ENDPOINT, log = log,
 		locale = locale,
@@ -1782,10 +1904,6 @@ end
 local refreshToolbar: () -> ()
 local toolbar: PluginToolbar
 local panelButton: PluginToolbarButton
-local widgetInfo = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 384, 660, 320, 420)
-local widget = plugin:CreateDockWidgetPluginGuiAsync("RobloxRigBridge_Main_v1", widgetInfo)
-widget.Title = "Roblox Rig Bridge"
-widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
 local COLORS = {
 	background = Color3.fromRGB(19, 21, 29),
@@ -1923,7 +2041,7 @@ do
 	title.AutomaticSize = Enum.AutomaticSize.None
 	title.Position, title.Size = UDim2.fromOffset(60, 9), UDim2.new(1, -158, 0, 24)
 	title.TextWrapped = false
-	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.5.0", Enum.Font.BuilderSans, 12, COLORS.muted)
+	local version = makeLabel(header, "Studio  ↔  Blender   ·   1.6.0", Enum.Font.BuilderSans, 12, COLORS.muted)
 	version.AutomaticSize = Enum.AutomaticSize.None
 	version.Position, version.Size = UDim2.fromOffset(60, 32), UDim2.new(1, -158, 0, 18)
 	version.TextWrapped, version.TextTruncate = false, Enum.TextTruncate.AtEnd
@@ -2419,15 +2537,23 @@ do
 	help.LayoutOrder = 2
 	local done = makeButton(notice, "Завершить OBJ", "Finish OBJ", COLORS.accent)
 	done.LayoutOrder = 3
+	local cancel = makeButton(notice, "Отменить сборку Terrain", "Cancel Terrain export", COLORS.cardHover)
+	cancel.LayoutOrder = 4
+	cancel.Activated:Connect(function()
+		objSession.Finish()
+		log("INFO", t("Экспорт Terrain отменён.", "Terrain export cancelled."))
+	end)
 	done.Activated:Connect(function()
 		objSession.Finish()
 		log("INFO", t("Временная копия убрана. Подключите сохранённый .obj в Blender.", "Temporary copy removed. Attach the saved .obj in Blender."))
 	end)
-	objChanged = function(active, count)
+	objChanged = function(active, count, progress)
 		notice.Visible, scroll.Visible = active, not active
+		cancel.Visible, done.Visible, help.Visible = progress~=nil, progress==nil, progress==nil
 		if active then
 			widget.Enabled = true
-			countLabel.Text = string.format(t("Деталей в копии  ·  %d", "Parts in copy  ·  %d"), count)
+			countLabel.Text = if progress then t("Сборка Terrain · ","Building Terrain · ")..progress.."%"
+				else string.format(t("Деталей в копии  ·  %d", "Parts in copy  ·  %d"), count)
 		else
 			refreshPanel()
 		end

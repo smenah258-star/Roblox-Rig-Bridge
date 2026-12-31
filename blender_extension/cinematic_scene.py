@@ -35,7 +35,7 @@ from .rig_import import (
     _create_embedded_images, _create_material,
 )
 from . import cinematic_retarget as retarget
-from . import cinematic_camera
+from . import cinematic_camera, cinematic_lights, cinematic_vfx
 from . import cinematic_props
 from . import cinematic_rigid_props
 from . import cinematic_lifecycle as lifecycle
@@ -46,7 +46,30 @@ def _matrix(components: list[float], scale: float, *, camera: bool = False) -> M
     return Matrix(convert(components, scale))
 
 
+def studio_basis(rotation):
+    """Map the stored scene-local axes to Studio's horizontal plane in Blender."""
+    if rotation is None:
+        return Matrix.Identity(4)
+    # Re-orthogonalize the serialized floats. There is no world translation.
+    return _matrix([0, 0, 0, *rotation], 1.).to_quaternion().to_matrix().to_4x4()
+
+
+def studio_frame(origin):
+    """User placement after cancelling the reference model's display rotation."""
+    return origin.matrix_world @ studio_basis(origin.get("rrb_studio_rotation")).transposed()
+
+
+def orient_scene(origin, rotation):
+    # One common parent for actors, scenery, cameras, and the scene-local OBJ.
+    # Export already factors its world matrix out of every sampled transform.
+    basis = studio_basis(rotation)
+    basis.translation = origin.matrix_basis.translation
+    origin.matrix_basis = basis
+    origin["rrb_studio_rotation"] = [float(n) for n in rotation]
+
+
 def _tag(obj: bpy.types.Object, scene_id: str, role: str, identifier: str) -> None:
+    invalidate_display()
     obj["rrb_scene_id"] = scene_id
     obj["rrb_scene_role"] = role
     obj["rrb_scene_object_id"] = identifier
@@ -72,8 +95,8 @@ def _collection(parent: bpy.types.Collection, name: str, scene_id: str, role: st
 def scene_origin(scene: bpy.types.Scene | None = None) -> bpy.types.Object:
     scene = scene or bpy.context.scene
     active_id = scene.get("rrb_active_cinematic")
-    origins = [obj for obj in scene.objects if obj.get("rrb_scene_role") == "ORIGIN"
-               and (active_id is None or obj.get("rrb_scene_id") == active_id)]
+    origins = [obj for obj in _origins(scene)
+               if active_id is None or obj.get("rrb_scene_id") == active_id]
     if len(origins) != 1:
         raise ValueError(tr('Импортируйте сцену из Studio либо выберите её объект и откройте сцену через «Дополнительно»'))
     return origins[0]
@@ -89,9 +112,14 @@ def scene_collection(origin, role):
     raise ValueError(tr('В сцене отсутствует коллекция {}; восстановите удалённую иерархию', role))
 
 
+def _origins(scene):
+    if _panel_entries is not None:
+        return _display_index(scene)[0].get("ORIGIN", ())
+    return (obj for obj in scene.objects if obj.get("rrb_scene_role") == "ORIGIN")
+
+
 def cinematic_origins(scene=None):
-    scene = scene or bpy.context.scene
-    return sorted((obj for obj in scene.objects if obj.get("rrb_scene_role") == "ORIGIN"),
+    return sorted(_origins(scene or bpy.context.scene),
                   key=lambda obj: obj.get("rrb_scene_name") or obj.name)
 
 
@@ -159,9 +187,12 @@ def cached_scene(scene, scene_id=None):
 
 
 def role_objects(origin: bpy.types.Object, role: str) -> list[bpy.types.Object]:
+    scene_id = origin.get("rrb_scene_id")
+    if _panel_entries is not None and role in _DISPLAY_ROLES:
+        objects = _display_index(bpy.context.scene)[0].get(role, ())
+        return [obj for obj in objects if obj.get("rrb_scene_id") == scene_id]
     return [obj for obj in bpy.context.scene.objects
-            if obj.get("rrb_scene_id") == origin.get("rrb_scene_id")
-            and obj.get("rrb_scene_role") == role]
+            if obj.get("rrb_scene_role") == role and obj.get("rrb_scene_id") == scene_id]
 
 
 def expected_members(origin):
@@ -210,17 +241,79 @@ def _actor_records(origin):
     return json.loads(origin.get("rrb_actor_sources", "{}"))
 
 
-# Cache only plain, read-only data between redraws. The exact serialized
-# values are the keys, so undo, reimport and changes of source cannot reuse
-# an unrelated rig. Operators and export always read fresh, mutable data.
+# Rig data is keyed by the exact serialized value. Operators and export
+# always read fresh, mutable data.
 _panel_metadata = lru_cache(maxsize=16)(decode_rig_data)
 _panel_records = lru_cache(maxsize=4)(json.loads)
 _panel_entries = None
+_DISPLAY_ROLES = frozenset((*MEMBER_ROLES, "ORIGIN", "TERRAIN", "VFX", "LIGHT", "ATMOSPHERE"))
+_display_cache = None
+
+
+@bpy.app.handlers.persistent
+def invalidate_display(*_args):
+    global _display_cache
+    _display_cache = None
+
+
+class _DisplayCache:
+    """Only plain values survive a redraw. Never retain RNA objects across undo."""
+
+    def __init__(self, stamp):
+        self.stamp = stamp
+        self.names, self.bounds, self.estimates = [], {}, {}
+
+    def scan(self, scene):
+        roles = {}
+        for obj in scene.objects:
+            role = obj.get("rrb_scene_role")
+            if role in _DISPLAY_ROLES:
+                roles.setdefault(role, []).append(obj)
+                self.names.append((obj.name, obj.as_pointer(), role))
+            if obj.get("rrb_geometry_source") == "bounds":
+                owner = obj.get("rrb_scene_id")
+                self.bounds[owner] = self.bounds.get(owner, 0) + 1
+            # Object.children itself walks all objects once per actor.
+            if obj.get("rrb_weight_source") == "estimated" and obj.parent:
+                parent = obj.parent.as_pointer()
+                self.estimates[parent] = self.estimates.get(parent, 0) + 1
+        return roles
+
+    def resolve(self):
+        roles = {}
+        for name, pointer, role in self.names:
+            obj = bpy.data.objects.get(name)
+            if obj is None or obj.as_pointer() != pointer or obj.get("rrb_scene_role") != role:
+                # Renames may happen without an evaluated transform update.
+                return None
+            roles.setdefault(role, []).append(obj)
+        return roles
+
+
+def _display_index(scene):
+    """One pass for all panel sections, even with nested RNA callbacks."""
+    global _display_cache
+    key = ("objects", scene.as_pointer())
+    if key not in _panel_entries:
+        stamp = (key[1], len(scene.objects))
+        roles = _display_cache.resolve() if _display_cache and _display_cache.stamp == stamp else None
+        if roles is None:
+            cache = _DisplayCache(stamp)
+            roles = cache.scan(scene)
+            _display_cache = cache
+        _panel_entries[key] = roles, _display_cache
+    return _panel_entries[key]
+
+
+def panel_counts(scene):
+    """Read the counters captured alongside the live members of this snapshot."""
+    with panel_snapshot():
+        return _display_index(scene)[1]
 
 
 @contextmanager
 def panel_snapshot():
-    """Share live actor lookups between the panel, RNA getters and enum lists."""
+    """Share live lookups between the panel, RNA getters and enum lists."""
     global _panel_entries
     if _panel_entries is not None:
         yield
@@ -234,6 +327,7 @@ def panel_snapshot():
 
 
 def clear_panel_cache():
+    invalidate_display()
     _panel_metadata.cache_clear()
     _panel_records.cache_clear()
 
@@ -412,7 +506,7 @@ def set_actor_source(origin, identifier, source, bones=None, *, ignored=()):
     key = _actor_source_key(identifier)
     previous_records, previous_source = origin.get("rrb_actor_sources"), origin.get(key)
     def refresh():
-        for module in (cinematic_camera, cinematic_props):
+        for module in (cinematic_camera, cinematic_props, cinematic_lights):
             rebind = getattr(module, "refresh_actor_bindings", None)
             if rebind:
                 rebind(origin, identifier)
@@ -445,45 +539,113 @@ def _set_parent(obj: bpy.types.Object, parent: bpy.types.Object, local: Matrix) 
     obj.matrix_basis = local
 
 
+def _texture_refs(node):
+    if "texture_ref" in node:
+        yield node["texture_ref"]
+    for layer in (*node.get("decals", ()), *node.get("classic_clothing", ())):
+        yield layer["texture_ref"]
+    for key, value in sorted((node.get("surface_appearance") or {}).items()):
+        if key.endswith("_ref"):
+            yield value
+
+
+def _visual_versions(group):
+    """Compare appearance separately from transforms. Hash shared mesh/texture data once."""
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    textures = {item["id"]: digest(item) for item in group.get("textures", ())}
+    meshes = {}
+    def version(node):
+        record = {k: v for k, v in node.items() if k not in {
+            "local_transform", "id", "parent_id", "roblox_path", "name", "geometry_ref", "geometry"}}
+        if node.get("geometry"):
+            key = id(node["geometry"])
+            if key not in meshes:
+                meshes[key] = digest(node["geometry"])
+            record["mesh"] = meshes[key]
+        record["images"] = [textures.get(key) for key in _texture_refs(node)]
+        return digest(record)
+    return version
+
+
 def _import_visual_group(group: dict, collection: bpy.types.Collection,
                          parent: bpy.types.Object, scene_id: str, role: str,
-                         scale: float, log=None) -> None:
-    images = _create_embedded_images(group, log, None)
-    objects: dict[str, bpy.types.Object] = {}
-    transforms: dict[str, Matrix] = {}
-    for node in resolved_geometry(group["nodes"]):
+                         scale: float, log=None, *, existing=None, refresh=None) -> int:
+    """Install missing nodes under the actual handles, including nested scenery."""
+    existing = existing or {}
+    nodes = resolved_geometry(group["nodes"])
+    if not refresh and all(n["id"] in existing for n in nodes):
+        return 0
+    objects = {}
+    transforms = {}
+    images = None
+    version = _visual_versions(group)
+
+    def new_mesh(node):
+        nonlocal images
+        if images is None:
+            if existing:
+                # A new untextured prop should not duplicate a whole room of packed textures.
+                parts = [n for n in nodes if "size" in n and (n["id"] not in existing or
+                         (refresh and existing[n["id"]].get("rrb_visual_version") != version(n)))]
+                refs = {ref for part in parts for ref in _texture_refs(part)}
+                images = _create_embedded_images({"nodes": parts, "textures": [
+                    entry for entry in group.get("textures", ()) if entry["id"] in refs]}, log, None)
+            else:
+                images = _create_embedded_images(group, log, None)
+        part = {**node, "cframe": node["local_transform"]}
+        mesh = _create_visual_mesh(part, Matrix.Identity(4), scale)
+        mesh.materials.append(_create_material(part, images))
+        return mesh
+
+    for node in nodes:
+        key = node["id"]
+        transforms[key] = _matrix(node["local_transform"], scale)
+        if key in existing:
+            objects[key] = existing[key]
+            continue
         if "size" in node:
-            part = {**node, "cframe": node["local_transform"]}
-            mesh = _create_visual_mesh(part, Matrix.Identity(4), scale)
-            obj = bpy.data.objects.new(node["name"], mesh)
-            material = _create_material(part, images)
-            mesh.materials.append(material)
-            obj.color = material.diffuse_color
-            obj["rrb_part_id"] = node["id"]
-            obj["rrb_geometry_source"] = geometry_source(part)
+            obj = bpy.data.objects.new(node["name"], new_mesh(node))
+            obj.color = obj.data.materials[0].diffuse_color
+            obj["rrb_part_id"] = key
+            obj["rrb_geometry_source"] = geometry_source(node)
+            obj["rrb_visual_version"] = version(node)
         else:
             obj = bpy.data.objects.new(node["name"], None)
             obj.empty_display_type = "PLAIN_AXES"
         collection.objects.link(obj)
-        _tag(obj, scene_id, role, node["id"])
+        _tag(obj, scene_id, role, key)
         obj["rrb_roblox_name"] = node["name"]
         obj["rrb_roblox_path"] = node["roblox_path"]
         obj["rrb_class_name"] = node["class_name"]
         obj["rrb_reference_transform"] = json.dumps(node["local_transform"])
         obj.hide_select = role == "ENVIRONMENT"
-        objects[node["id"]] = obj
-        transforms[node["id"]] = _matrix(node["local_transform"], scale)
-    # Nodes all store origin-relative matrices; hierarchy must not apply a
-    # parent's scene transform twice. Parent order in the payload is irrelevant.
+        objects[key] = obj
     parent_scene = _matrix(group["local_transform"], scale) if "local_transform" in group else Matrix.Identity(4)
-    for node in group["nodes"]:
-        node_id = node["id"]
-        # A prop has one animated transform. Every visual follows the handle
-        # directly, even when Studio nests a Part under another Part.
+    for node in nodes:
+        key = node["id"]
+        if key in existing and not refresh:
+            continue
+        # Props use the animated handle directly even when Studio nests Parts.
         parent_id = None if role == "PROP_VISUAL" else node.get("parent_id")
+        anchor = objects[parent_id] if parent_id else parent
         reference = transforms[parent_id] if parent_id else parent_scene
-        _set_parent(objects[node_id], objects[parent_id] if parent_id else parent,
-                    reference.inverted() @ transforms[node_id])
+        local = reference.inverted() @ transforms[key]
+        if key in existing:
+            refresh(objects[key], node, anchor, local, version, new_mesh)
+        else:
+            _set_parent(objects[key], anchor, local)
+    return len(objects) - len(existing)
+
+
+def _import_prop(origin, prop, props):
+    handle = bpy.data.objects.new(prop["name"], None)
+    props.objects.link(handle)
+    handle.empty_display_type = "CUBE"
+    _tag(handle, origin["rrb_scene_id"], "PROP", prop["id"])
+    _set_parent(handle, origin, _matrix(prop["local_transform"], origin["rrb_stud_scale"]))
+    return handle
 
 
 def repair_prop_parents() -> int:
@@ -569,8 +731,10 @@ def add_camera(origin: bpy.types.Object, name: str = "CinematicCamera",
     target.id_type, target.id, target.data_path = "OBJECT", obj, '["rrb_cinematic_fov"]'
     driver.expression = f"{CINEMATIC_SENSOR_HEIGHT} / (2 * tan(min(120, max(1, fov)) * pi / 360))"
     collection.objects.link(obj)
-    _set_parent(obj, origin, _matrix(transform or IDENTITY_CFRAME,
-                                    origin["rrb_stud_scale"], camera=True))
+    local = _matrix(transform or IDENTITY_CFRAME, origin["rrb_stud_scale"], camera=True)
+    if transform is None:
+        local = studio_basis(origin.get("rrb_studio_rotation")).transposed() @ local
+    _set_parent(obj, origin, local)
     _register_camera(origin, obj, identifier)
     cinematic_camera.organize_channels(obj, prepare=True)
     for selected in bpy.context.selected_objects:
@@ -670,6 +834,84 @@ def _restore_actor_reference(origin, entry):
     return restored
 
 
+def add_scene_media(origin, payload, *, validated=False, include_vfx_count=False):
+    """Merge missing Studio references without re-importing animated geometry."""
+    from . import cinematic_sounds as sound
+    if not validated:
+        validate_scene_payload(payload).require_valid()
+    scene = bpy.context.scene
+    if origin["rrb_scene_id"] != payload["scene_id"]:
+        raise ValueError(tr("Выберите ту же катсцену, что и в Studio."))
+    known = {ob["rrb_scene_object_id"] for ob in cinematic_lights._lights(origin)}
+    lights = [v for v in payload.get("lights", ()) if v["id"] not in known]
+    sky = [v for v in payload.get("atmosphere", ()) if v["id"] not in known]
+    known_fx = {obj["rrb_scene_object_id"] for obj in role_objects(origin, "VFX")}
+    effects = [item for item in payload.get("effects", ()) if item["id"] not in known_fx]
+    if len(known_fx) + len(effects) > cinematic_vfx.MAX_EFFECTS:
+        raise ValueError(tr("В катсцене больше 256 эффектов."))
+    local = sound.rows(scene, origin)
+    used = {row.get("source_id") for row in local if row.get("source_id")}
+    pool = [row for row in local if not row.get("source_id")]
+    add, matches = [], []
+    for cue in payload.get("sounds", ()):
+        if cue.get("source_id") in used:
+            continue
+        # Preserve retimed markers from earlier versions, including repeated IDs.
+        hit = next((i for i, row in enumerate(pool) if row["asset_id"] == cue["asset_id"]), None)
+        if hit is not None:
+            matched = pool.pop(hit)
+            if cue.get("source_id") and "_marker" in matched:
+                matches.append((matched["_marker"], cue["source_id"]))
+            continue
+        start = scene.frame_start + round((cue["frame"]-payload["frame_start"])*sound.fps(scene)/payload["fps"])
+        end = (scene.frame_end if cue["end_frame"] == payload["frame_end"] else
+               min(scene.frame_end, start + round((cue["end_frame"]-cue["frame"])*sound.fps(scene)/payload["fps"])))
+        if not scene.frame_start <= start < end <= scene.frame_end:
+            raise ValueError(tr("Звук {} вне диапазона катсцены.",cue["name"]))
+        add.append(dict(cue, frame=start, length=end-start))
+    if len(local)+len(add)>sound.MAX_SOUNDS or len(role_objects(origin,"LIGHT"))+len(lights)>128 or len(role_objects(origin,"ATMOSPHERE"))+len(sky)>32:
+        raise ValueError(tr("Превышен лимит источников света или звуков."))
+    stores = (bpy.data.objects, bpy.data.lights, bpy.data.collections, bpy.data.actions, bpy.data.images)
+    previous = [set(store) for store in stores]
+    markers = []
+    key = sound._key(origin)
+    old = scene[key].to_dict() if key in scene else None
+    try:
+        cinematic_lights.import_records(origin, lights, source=payload)
+        cinematic_lights.import_atmosphere(origin, sky)
+        cinematic_vfx.import_records(origin, effects, payload, markers, merge=True)
+        for marker, source_id in matches:
+            # Preserve the original frame, trim, volume and any animated edits.
+            serial = marker.name.rpartition(sound._tag(origin))[2][:-1]
+            scene[key][serial]["source_id"] = source_id
+        for cue in add:
+            markers.append(sound._marker(scene,origin,cue["name"],cue))
+        bpy.context.view_layer.update()
+    except Exception:
+        for marker in markers:
+            scene.timeline_markers.remove(marker)
+        if old is not None:
+            scene[key] = old
+        elif key in scene:
+            del scene[key]
+        for store, keep in zip(stores, previous):
+            for obj in list(store):
+                if obj not in keep:
+                    store.remove(obj,do_unlink=True)
+        raise
+    counts = len(lights),len(sky),len(add)
+    return counts + (len(effects),) if include_vfx_count else counts
+
+
+def cache_source(scene, payload):
+    # Compressed recovery source survives removal of a collection.
+    encoded = encode_metadata(payload)
+    sources = json.loads(scene.get("rrb_cinematic_sources", "{}"))
+    sources[payload["scene_id"]] = encoded
+    scene["rrb_last_cinematic_source"] = encoded
+    scene["rrb_cinematic_sources"] = json.dumps(sources)
+
+
 def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
                            log=None) -> bpy.types.Object:
     validate_scene_payload(payload).require_valid()
@@ -681,7 +923,7 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
         raise ValueError(tr('Для восстановления сохранённого рига используйте прежний масштаб stud в настройках импорта'))
     if bpy.context.object and bpy.context.object.mode != "OBJECT":
         raise ValueError(tr('Перед импортом переключитесь в объектный режим'))
-    stores = ("objects", "collections", "meshes", "armatures", "cameras", "materials", "images")
+    stores = ("objects", "collections", "meshes", "armatures", "cameras", "lights", "materials", "images", "actions")
     before = {name: set(getattr(bpy.data, name)) for name in stores}
     old_timeline = (scene.frame_start, scene.frame_end, scene.render.fps, scene.render.fps_base)
     old_camera = scene.camera
@@ -709,6 +951,11 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
         origin.empty_display_type = "ARROWS"
         _tag(origin, scene_id, "ORIGIN", payload["origin"]["id"])
         origin["rrb_stud_scale"] = stud_scale
+        if "studio_rotation" in payload:
+            orient_scene(origin, payload["studio_rotation"])
+            bpy.context.view_layer.update()
+        if payload.get("terrain_obj"):
+            origin["rrb_terrain_expected"] = True
         origin["rrb_scene_name"] = payload["name"]
         origin["rrb_scene_version"] = SCENE_VERSION
         # Keep only identification/timing metadata, not a second copy of geometry,
@@ -737,15 +984,15 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
         _import_visual_group(payload["environment"], environment, origin,
                              scene_id, "ENVIRONMENT", stud_scale, log)
         for prop in payload["animated_props"]:
-            handle = bpy.data.objects.new(prop["name"], None)
-            props.objects.link(handle)
-            handle.empty_display_type = "CUBE"
-            _tag(handle, scene_id, "PROP", prop["id"])
-            _set_parent(handle, origin, _matrix(prop["local_transform"], stud_scale))
+            handle = _import_prop(origin, prop, props)
             _import_visual_group(prop, props, handle, scene_id, "PROP_VISUAL", stud_scale, log)
         for camera in payload["cameras"]:
             add_camera(origin, camera["name"], camera["local_transform"],
                        camera["field_of_view"], camera["id"])
+        bpy.context.view_layer.update()
+        cinematic_lights.import_records(origin, payload.get("lights"))
+        cinematic_lights.import_atmosphere(origin, payload.get("atmosphere"))
+        cinematic_vfx.import_records(origin, payload.get("effects"), payload, created_markers)
         undo_reconnect = lifecycle.reconnect(origin, retained)
         for obj in retained:
             role = obj.get("rrb_scene_role")
@@ -763,7 +1010,8 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
         for obj in bpy.context.selected_objects:
             obj.select_set(False)
         origin.hide_select = True
-        editable = role_objects(origin, "ACTOR") or role_objects(origin, "PROP") or role_objects(origin, "CAMERA")
+        editable = next((objects for role in ("ACTOR", "PROP", "CAMERA", "LIGHT", "VFX", "ATMOSPHERE")
+                         if (objects := role_objects(origin, role))), [])
         if editable:
             editable[0].select_set(True)
             bpy.context.view_layer.objects.active = editable[0]
@@ -774,11 +1022,8 @@ def import_cinematic_scene(payload: dict[str, Any], *, stud_scale: float = 1.0,
             log("INFO", tr('Импортирована катсцена {} в локальных координатах', f"{payload['name']!r}"), payload["correlation_id"])
         # Kept on the Blender Scene, so deleting the imported hierarchy does not
         # consume the only copy. Compression avoids duplicating raw mesh/texture JSON.
-        if payload["actors"] or payload["animated_props"] or payload["environment"]["nodes"]:
-            scene["rrb_last_cinematic_source"] = encode_metadata(payload)
-            sources = json.loads(scene.get("rrb_cinematic_sources", "{}"))
-            sources[scene_id] = scene["rrb_last_cinematic_source"]
-            scene["rrb_cinematic_sources"] = json.dumps(sources)
+        if payload["actors"] or payload["animated_props"] or payload["environment"]["nodes"] or payload.get("effects") or payload.get("terrain_obj"):
+            cache_source(scene, payload)
         activate_scene(origin, scene)
         # Restore event metadata when opening a Studio copy in a fresh project.
         # Existing markers (including local edits) always take precedence.
@@ -928,6 +1173,23 @@ def validate_blender_scene(origin: bpy.types.Object | None = None) -> Validation
                 parent = parent.parent
             if parent != origin:
                 result.errors.append(tr('{}: объект отключён от системы координат сцены', name))
+    for obj in role_objects(origin, "VFX"):
+        identifier = obj.get("rrb_scene_object_id")
+        if not identifier or identifier in identifiers:
+            result.errors.append(tr('{}: повторяющийся или отсутствующий идентификатор', obj.name))
+        identifiers.add(identifier)
+        if obj.get("rrb_vfx_kind") not in cinematic_vfx.VFX_FIELDS or any(
+                cinematic_vfx.PREFIX + field not in obj for field in cinematic_vfx.fields(obj)):
+            result.errors.append(tr("Восстановите параметры эффекта «{}».", obj.name))
+    for obj in role_objects(origin, "LIGHT"):
+        identifier = obj.get("rrb_scene_object_id")
+        if not identifier or identifier in identifiers:
+            result.errors.append(tr('{}: повторяющийся или отсутствующий идентификатор', obj.name))
+        identifiers.add(identifier)
+        try:
+            cinematic_lights.validate(origin, obj)
+        except ValueError as exc:
+            result.errors.append(str(exc))
     for role in ("PROP", "CAMERA"):
         for obj in role_objects(origin, role):
             if cinematic_props.prop_object(obj):
@@ -991,9 +1253,8 @@ def validate_blender_scene(origin: bpy.types.Object | None = None) -> Validation
 def rebase_scene(origin: bpy.types.Object | None = None) -> None:
     origin = origin or scene_origin()
     validate_blender_scene(origin).require_valid()
-    # All scene objects/controls are children. Removing the entire origin CFrame
-    # applies its inverse to all world matrices, preserving local Actions.
-    origin.matrix_world = Matrix.Identity(4)
+    # Reset only user placement. The original Studio horizon is still needed.
+    origin.matrix_world = studio_basis(origin.get("rrb_studio_rotation"))
     bpy.context.view_layer.update()
 
 
@@ -1068,10 +1329,15 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
         actors = [{**a, "role": "PLAYER_PLACEHOLDER"} if a["id"] == studio_id else a
                   for a in actors if a["id"] != external_id]
     props = role_objects(origin, "PROP")
-    if not actors and not props and not cameras:
+    lights = role_objects(origin, "LIGHT")
+    sky = role_objects(origin, "ATMOSPHERE")
+    effects = role_objects(origin, "VFX")
+    schedules = cinematic_vfx.groups.plan(scene, effects)
+    if not actors and not props and not cameras and not lights and not sky and not sounds and not effects:
         raise ValueError(tr('Нет анимации для экспорта: добавьте персонажа, подвижный предмет или камеру. Окружение обратно не экспортируется.'))
     if scene.camera in cameras:
         cameras = [scene.camera] + [camera for camera in cameras if camera != scene.camera]
+    cuts = {obj: cinematic_camera.authored_cuts(obj, scene.frame_start, scene.frame_end) for obj in cameras}
     transitions = set()
     if sample_step > 1:
         bound_props = props + [entry["original"] for entry in actors
@@ -1080,7 +1346,11 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
             cameras, scene.frame_start, scene.frame_end) | cinematic_props.transition_frames(
             bound_props, scene.frame_start, scene.frame_end) | cinematic_props.scale_frames(
             props, scene.frame_start, scene.frame_end))
-        frames = sorted(set(frames) | transitions)
+        transitions |= cinematic_lights.transition_frames(lights + sky, scene.frame_start, scene.frame_end)
+        transitions.update(f for points in cuts.values() for cut in points for f in (cut - 1, cut))
+        fx_frames = cinematic_lights.transition_frames(effects, scene.frame_start, scene.frame_end)
+        fx_frames |= cinematic_vfx.groups.boundaries(scene, schedules)
+        frames = sorted(set(frames) | transitions | fx_frames)
         if len(frames) > MAX_SCENE_SAMPLES:
             raise ValueError(tr("На таймлайне больше {} отсчётов. Уменьшите диапазон или увеличьте шаг экспорта.", MAX_SCENE_SAMPLES))
     payload: dict[str, Any] = {
@@ -1098,6 +1368,12 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
         payload.update(scene_version=3, events=events)
     if sounds:
         payload["sounds"] = sounds
+    if sky:
+        payload["atmosphere"] = [cinematic_lights.track(obj) for obj in sky]
+    if lights:
+        payload["lights"] = [cinematic_lights.track(obj) for obj in lights]
+    if effects:
+        payload["effects"] = [cinematic_vfx.track(scene, obj, schedules.get(obj)) for obj in effects]
     prop_warnings = {}
     for participant in actors:
         actor, metadata = participant["source"], participant["rig"]
@@ -1123,10 +1399,18 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
     previous_frame, previous_subframe = scene.frame_current, scene.frame_subframe
     player_id = next((entry["id"] for entry in actors if entry["role"] == "PLAYER_PLACEHOLDER"), None)
     player_ids = set(stand_in) if stand_in else {player_id}
-    following_actors, following_props = {}, {}
+    following_actors, following_props, following_lights = {}, {}, {}
     writers = {entry["id"]: TrackWriter(entry["root_motion"]["keyframes"]) for entry in payload["actors"]}
     for group in ("animated_props", "cameras"):
         writers.update({entry["id"]: TrackWriter(entry["keyframes"]) for entry in payload[group]})
+    writers.update({entry["id"]: TrackWriter(entry["keyframes"]) for entry in payload.get("lights", ())})
+    lamp_tracks = list(zip(lights, payload.get("lights", ())))
+    moving_lamps = [(obj, trk) for obj, trk in lamp_tracks if not cinematic_lights.static(obj, origin)]
+    sky_tracks = [(obj, TrackWriter(item["keyframes"])) for obj, item in zip(sky, payload.get("atmosphere", ()))]
+    fx_tracks = [(obj, TrackWriter(item["keyframes"]), schedules.get(obj, ((), ()))[1])
+                 for obj, item in zip(effects, payload.get("effects", ()))]
+    animated_fx = [entry for entry in fx_tracks if entry[0].animation_data
+                   or (entry[2] and entry[0]["rrb_vfx_kind"] != "ParticleEmitter")]
     camera_styles = {}
     try:
         for frame in frames:
@@ -1185,10 +1469,22 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
                         if player_binding:
                             key["player_actor_id"] = player_binding
                         key["field_of_view"] = round(_vertical_fov(evaluated, scene), 6)
-                        if obj in camera_styles and camera_styles[obj] != style:
+                        if frame in cuts[obj] or (obj in camera_styles and camera_styles[obj] != style):
                             key["cut"] = True
                         camera_styles[obj] = style
                     writers[entry["id"]].append(key, follows)
+            for obj, writer, times in (fx_tracks if frame == frames[0] else animated_fx):
+                writer.append(cinematic_vfx.sample(obj.evaluated_get(graph), frame, time, times))
+            for obj, writer in sky_tracks:
+                if frame == frames[0] or obj.animation_data:
+                    writer.append(cinematic_lights.atmosphere_key(obj.evaluated_get(graph), frame, time))
+            for lamp, entry in (lamp_tracks if frame == frames[0] else moving_lamps):
+                evaluated = lamp.evaluated_get(graph)
+                key = cinematic_lights.sample(evaluated, inverse @ evaluated.matrix_world, scale, frame, time)
+                follows = cinematic_lights.follows(evaluated, player_ids, following_actors, frame)
+                if follows:
+                    following_lights.setdefault(entry["id"], set()).add(frame)
+                writers[entry["id"]].append(key, follows)
     finally:
         scene.frame_set(previous_frame, subframe=previous_subframe)
     players = [entry for entry in payload["actors"] if entry["role"] == "PLAYER_PLACEHOLDER"]
@@ -1221,14 +1517,24 @@ def export_cinematic_animation(origin: bpy.types.Object | None = None, *,
                     scene.frame_set(previous_frame, subframe=previous_subframe)
         payload["player_start"] = {"actor_id": players[0]["id"], "cframe": start}
         apply_player_start(payload,
-            following_actors=following_actors, following_props=following_props)
+            following_actors=following_actors, following_props=following_props, following_lights=following_lights)
     if transitions:
-        all_tracks = [writer.keys for writer in writers.values()]
+        # Lamp tracks already sample the union of switch frames. Leave static
+        # lamps compressed when actor/camera transitions expand the motion grid.
+        light_ids = {s["id"] for s in payload.get("lights", ())}
+        all_tracks = [writer.keys for uid, writer in writers.items() if uid not in light_ids]
         all_tracks.extend(a["animation"]["keyframes"] for a in payload["actors"])
         sync_transitions(all_tracks, transitions, scene.frame_start, fps)
+    for light in (*payload.get("lights", ()), *payload.get("atmosphere", ()), *payload.get("effects", ())):
+        keys = light["keyframes"]
+        if (len(keys) == 2 and keys[0].keys() == keys[1].keys()
+                and all(keys[0][k] == keys[1][k] for k in keys[0] if k not in {"time", "frame"})):
+            keys.pop()
     validate_cinematic_animation(payload).require_valid()
     if log:
         for warning in prop_warnings.values():
             log("WARNING", warning, payload["correlation_id"])
         log("INFO", tr('На общем таймлайне: {} персонажей, {} предметов и {} камер', len(actors), len(props), len(cameras)), payload["correlation_id"])
+        if lights:
+            log("INFO", tr("Источники света · {}", len(lights)), payload["correlation_id"])
     return payload

@@ -14,6 +14,7 @@ import zlib
 from queue import Empty, Full, Queue
 import threading
 import os
+import time
 import socket
 from urllib.request import urlopen
 from urllib.parse import urlsplit, parse_qs
@@ -54,8 +55,26 @@ class BridgeState:
         self._log_callback = log_callback
         self._scene_queue: Queue[dict[str, Any]] = Queue(MAX_PENDING_RIGS)
         self._cinematic_lock = threading.Lock()
-        self._latest_cinematic: tuple[bytes, int, bool] | None = None
+        self._latest_cinematic: tuple[bytes, int, bool, bool, bool, bool] | None = None
         self._cinematics = OrderedDict()
+        self._audition = None
+
+    def set_audition(self, snapshot=None):
+        # Main thread passes plain data only. The HTTP worker never calls bpy.
+        self._audition = (time.monotonic(), snapshot) if snapshot else None
+
+    def audition(self, scene_id, known):
+        current = self._audition
+        if not current:
+            return {"playing": False}
+        stamp, data = current
+        age = time.monotonic() - stamp
+        if age > 1.25 or not scene_id or scene_id != data["scene_id"]:
+            return {"playing": False}
+        result = dict(playing=True, session=data["session"], time=data["time"], age=age)
+        if known != data["session"]:
+            result["clip"] = data["clip"]
+        return result
 
     def queue_scene(self, payload: dict[str, Any], *, _owned: bool = False) -> None:
         validate_scene_payload(payload).require_valid()
@@ -88,14 +107,16 @@ class BridgeState:
         if len(encoded) > 30 * 1024 * 1024:
             raise ValueError("Cinematic animation exceeds 30 MiB; increase sample step or shorten the timeline")
         with self._cinematic_lock:
-            snapshot = (encoded, payload["scene_version"], bool(payload.get("sounds")))
+            snapshot = (encoded, payload["scene_version"], bool(payload.get("sounds")), bool(payload.get("lights")),
+                        bool(payload.get("atmosphere") or any(set(c) & {"source_id", "looped", "speed"} for c in payload.get("sounds", ()))),
+                        bool(payload.get("effects")))
             self._cinematics[payload["scene_id"]] = snapshot
             self._cinematics.move_to_end(payload["scene_id"])
             while len(self._cinematics) > 8 or sum(len(item[0]) for item in self._cinematics.values()) > 96*1024*1024:
                 self._cinematics.popitem(last=False)
             self._latest_cinematic = snapshot
 
-    def cinematic_snapshot(self, scene_id: str | None = None) -> tuple[bytes, int, bool] | None:
+    def cinematic_snapshot(self, scene_id: str | None = None) -> tuple[bytes, int, bool, bool, bool, bool] | None:
         # Immutable snapshots can outlive eviction while a request is in flight.
         with self._cinematic_lock:
             return self._latest_cinematic if scene_id is None else self._cinematics.get(scene_id)
@@ -317,17 +338,43 @@ class _Handler(BaseHTTPRequestHandler):
                     "process_id": os.getpid(),
                     "capabilities": ["rig", "skinned_mesh", "shared_skin", "geometry_gzip", "geometry_ref", "surface_maps", "retarget_animation", "camera_animation", "cinematic_scene_v2",
                                      "cinematic_retarget", "cinematic_camera_modes",
-                                     "cinematic_named_scenes", "cinematic_player_start", "prop_scale", "timeline_events_v1", "sound_tracks_v1"],
+                                     "cinematic_named_scenes", "cinematic_player_start", "prop_scale", "timeline_events_v1", "sound_tracks_v1", "light_tracks_v1", "studio_media_v1", "scene_update_v1", "vfx_tracks_v1", "vfx_textures_v1", "terrain_obj_v1"],
                 },
             )
             return
         route = urlsplit(self.path)
+        if route.path == "/v1/cinematics/audition":
+            query = parse_qs(route.query)
+            packet = self.server.bridge_state.audition(query.get("scene_id", [None])[0], query.get("session", [None])[0])
+            self._send_json(HTTPStatus.OK, packet)
+            return
         if route.path == "/v1/cinematics/latest":
             query = parse_qs(route.query)
             scene_id = query.get("scene_id", [None])[0]
             snapshot = self.server.bridge_state.cinematic_snapshot(scene_id)
             if snapshot is not None:
-                encoded, version, audio = snapshot
+                encoded, version, audio, lights, media, effects = snapshot
+                if effects and "1" not in query.get("vfx_tracks", ()):
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": (
+                        "Установите сборку плагина Studio 1.6.0 с поддержкой VFX."
+                        if self.headers.get("Accept-Language", "").lower().startswith("ru")
+                        else "Install the 1.6.0 Studio build with VFX support."
+                    )})
+                    return
+                if media and "1" not in query.get("studio_media", ()):
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": (
+                        "Обновите плагин Studio для переноса освещения и звуков."
+                        if self.headers.get("Accept-Language", "").lower().startswith("ru")
+                        else "Update the Studio plugin to transfer lighting and sounds."
+                    )})
+                    return
+                if lights and "1" not in query.get("light_tracks", ()):
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": (
+                        "Для света обновите плагин Studio до версии 1.6.0."
+                        if self.headers.get("Accept-Language", "").lower().startswith("ru")
+                        else "Update the Studio plugin to 1.6.0 to import lights."
+                    )})
+                    return
                 if audio and "1" not in query.get("sound_tracks", ()):
                     self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": (
                         "Для звуков обновите плагин Studio до версии 1.5.0 или новее."
@@ -402,6 +449,10 @@ class _Handler(BaseHTTPRequestHandler):
         correlation_id = payload.get("correlation_id")
         try:
             if self.path == "/v1/scenes":
+                # The transfer intent is local to the queue, never part of saved scene data.
+                payload.pop("_rrb_update_only", None)
+                if self.headers.get("X-RRB-Scene-Update") == "1":
+                    payload["_rrb_update_only"] = True
                 self.server.bridge_state.queue_scene(payload, _owned=True)
             else:
                 self.server.bridge_state.queue_rig(payload, _owned=True)

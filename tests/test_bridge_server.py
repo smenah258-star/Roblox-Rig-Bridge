@@ -82,6 +82,7 @@ class BridgeServerTests(unittest.TestCase):
         self.assertIn("skinned_mesh", body["capabilities"])
         self.assertIn("geometry_gzip", body["capabilities"])
         self.assertIn("geometry_ref", body["capabilities"])
+        self.assertIn("terrain_obj_v1", body["capabilities"])
         self.assertIn("cinematic_camera_modes", body["capabilities"])
         self.assertIn("cinematic_named_scenes", body["capabilities"])
         self.assertIn("cinematic_player_start", body["capabilities"])
@@ -241,6 +242,20 @@ class BridgeServerTests(unittest.TestCase):
         self.assertEqual("other-scene", self.state.pop_scene_nowait()["scene_id"])
         self.assertIsNone(self.state.pop_scene_nowait())
 
+    def test_update_flag_is_only_set_by_studio_transfer_header(self):
+        self.assertIn("scene_update_v1", self.request("/v1/health")[1]["capabilities"])
+        payload = valid_scene()
+        req = Request(self.base_url + "/v1/scenes", data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json", "X-RRB-Scene-Update": "1"})
+        with urlopen(req, timeout=2) as response:
+            self.assertEqual(response.status, 202)
+        received = self.state.pop_scene_nowait()
+        self.assertTrue(received.pop("_rrb_update_only"))
+        self.assertEqual(received, payload)
+        payload["_rrb_update_only"] = True
+        self.assertEqual(self.request("/v1/scenes", method="POST", payload=payload)[0], 202)
+        self.assertNotIn("_rrb_update_only", self.state.pop_scene_nowait())
+
     def test_prop_only_scene_http_roundtrip(self):
         payload = valid_scene()
         payload["actors"], payload["cameras"], payload["export_camera"] = [], [], False
@@ -250,6 +265,132 @@ class BridgeServerTests(unittest.TestCase):
         received = self.state.pop_scene_nowait()
         self.assertEqual([], received["actors"])
         self.assertEqual("TestProp", received["animated_props"][0]["name"])
+
+    def test_audition_clock_is_scoped_and_expires(self):
+        from unittest.mock import patch
+        endpoint = "/v1/cinematics/audition?scene_id=shot"
+        self.assertFalse(self.request(endpoint)[1]["playing"])
+        packet = dict(scene_id="shot", time=2.25, session="run1", clip={"sounds": [{"asset_id": "rbxassetid://99"}]})
+        self.state.set_audition(packet)
+        self.assertFalse(self.request(endpoint+"2")[1]["playing"])
+        reply = self.request(endpoint)[1]
+        self.assertEqual(reply["clip"], packet["clip"])
+        self.assertEqual(reply["time"], 2.25)
+        self.assertNotIn("clip", self.request(endpoint+"&session=run1")[1])
+        with patch("blender_extension.bridge_server.time.monotonic", return_value=self.state._audition[0]+2):
+            self.assertFalse(self.state.audition("shot",None)["playing"])
+        self.state.set_audition()
+        self.assertFalse(self.request(endpoint)[1]["playing"])
+
+    def test_studio_media_protocol(self):
+        p = valid_cinematic_animation()
+        p.update(actors=[], cameras=[], animated_props=[], export_camera=False,
+            atmosphere=[dict(kind="Atmosphere", id="h", name="Sky",
+                keyframes=[dict(frame=p["frame_start"], time=0, values=dict(Haze=1.2,Density=.4))])])
+        self.assertIn("studio_media_v1", self.request("/v1/health")[1]["capabilities"])
+        self.state.publish_cinematic(p)
+        url="/v1/cinematics/latest?scene_id="+p["scene_id"]
+        self.assertEqual(self.request(url)[0],409)
+        self.assertEqual(self.request(url+"&studio_media=1"), (200,p))
+        for change in (dict(Density=1.1),dict(Name="x"),dict(Color=[0,2,.3]),dict(ClockTime=12)):
+            bad=deepcopy(p)
+            bad["atmosphere"][0]["keyframes"][0]["values"]=change
+            with self.assertRaises(ValueError):
+                self.state.publish_cinematic(bad)
+
+    def test_vfx_group_and_viewport_data(self):
+        p = valid_scene()
+        frame = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]
+        group = dict(id="g", name="Impact", include=True, count=16, delay=0, duration=4, frames=[5, 15])
+        preview = dict(endpoint=dict(local_transform=frame), color=[[0, 1, .5, 0], [1, 1, .1, .2]], curve=[2, 2])
+        p["effects"] = [dict(kind="Beam", id="ray", name="Ray", local_transform=frame, enabled=False,
+                             width0=.1, width1=.3, group=group, preview=preview)]
+        self.assertEqual(self.request("/v1/scenes", method="POST", payload=p)[0], 202)
+        self.assertEqual(self.state.pop_scene_nowait(), p)
+        for key, change in (("group", dict(count=0)), ("group", dict(include=1)), ("group", dict(delay=-1)),
+                            ("group", dict(frames=[15, 5])), ("group", dict(frames=[5, 5])),
+                            ("preview", dict(endpoint={"local_transform": frame[:3]})),
+                            ("preview", dict(size=[[1, 1]])), ("preview", dict(color=[[0, 1, 0, 0]]*33)),
+                            ("preview", dict(speed=[5, 0])), ("preview", dict(curve=[0]))):
+            bad = deepcopy(p)
+            bad["effects"][0][key].update(change)
+            self.assertEqual(self.request("/v1/scenes", method="POST", payload=bad)[0], 422)
+
+    def test_terrain_only_scene(self):
+        scene = valid_scene()
+        scene.update(actors=[], animated_props=[], cameras=[], export_camera=False, terrain_obj=True)
+        scene["environment"]["nodes"] = []
+        self.assertEqual(self.request("/v1/scenes", method="POST", payload=scene)[0], 202)
+        self.assertEqual(self.state.pop_scene_nowait(), scene)
+        scene["terrain_obj"] = "true"
+        self.assertEqual(self.request("/v1/scenes", method="POST", payload=scene)[0], 422)
+
+    def test_vfx_atlas_transfer_and_limits(self):
+        self.assertIn("vfx_textures_v1", self.request("/v1/health")[1]["capabilities"])
+        p = valid_scene()
+        p["vfx_textures"] = [dict(id="atlas", width=2, height=2, rgba_base64="AAAAAAAAAAAAAAAAAAAAAA==")]
+        atlas = dict(columns=2, rows=2, fps=[5, 10], mode="OneShot", random_start=True)
+        preview = dict(texture_ref="atlas", flipbook=atlas, spin=[-20, 20], rotation=[0, 360],
+                       orientation="FacingCamera", squash=[[0, .2, 0]], offset=-.1)
+        p["effects"] = [dict(id="shock", name="Shock", kind="ParticleEmitter", enabled=False, rate=0,
+                             preview=preview, local_transform=[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])]
+        for mode in ("Loop", "OneShot", "Random", "PingPong"):
+            atlas["mode"] = mode
+            self.assertEqual(self.request("/v1/scenes", method="POST", payload=p)[0], 202)
+            self.assertEqual(self.state.pop_scene_nowait(), p)
+        for value in (dict(columns=0), dict(rows=True), dict(mode="??"), dict(fps=[10, 5]),
+                      dict(fps=[-1, 5]), dict(random_start=1)):
+            bad = deepcopy(p)
+            bad["effects"][0]["preview"]["flipbook"].update(value)
+            self.assertEqual(self.request("/v1/scenes", method="POST", payload=bad)[0], 422)
+        for change in (dict(width=1025), dict(height=0), dict(rgba_base64=[])):
+            bad = deepcopy(p)
+            bad["vfx_textures"][0].update(change)
+            self.assertEqual(self.request("/v1/scenes", method="POST", payload=bad)[0], 422)
+        p["vfx_textures"] *= 2
+        self.assertEqual(self.request("/v1/scenes", method="POST", payload=p)[0], 422)
+
+    def test_vfx_transport_and_older_receivers(self):
+        p = valid_cinematic_animation()
+        key = dict(frame=p["frame_start"], time=0, enabled=False, rate=0)
+        p.update(actors=[], cameras=[], animated_props=[], export_camera=False,
+                 effects=[dict(kind="ParticleEmitter", id="fx", name="Dust", keyframes=[key],
+                               bursts=[dict(frame=4, count=12)])])
+        self.assertIn("vfx_tracks_v1", self.request("/v1/health")[1]["capabilities"])
+        self.state.publish_cinematic(p)
+        url = "/v1/cinematics/latest?scene_id=" + p["scene_id"]
+        self.assertEqual(self.request(url)[0], 409)
+        self.assertEqual(self.request(url+"&vfx_tracks=1"), (200, p))
+        for change in (dict(enabled=1), dict(base_enabled=3), dict(rate=-1), dict(rate=float("nan")), dict(time=1.0)):
+            bad = deepcopy(p)
+            bad["effects"][0]["keyframes"][0].update(change)
+            with self.assertRaises(ValueError):
+                self.state.publish_cinematic(bad)
+        for change in (dict(grouped=0), dict(count=True), dict(count=0), dict(count=1001), dict(frame=31), dict(frame=.5)):
+            bad = deepcopy(p)
+            bad["effects"][0]["bursts"][0].update(change)
+            with self.assertRaises(ValueError):
+                self.state.publish_cinematic(bad)
+        self.assertEqual(self.state.latest_cinematic(), p)
+
+    def test_light_transport_and_older_receivers(self):
+        p = valid_cinematic_animation()
+        key = dict(p["actors"][0]["root_motion"]["keyframes"][0],
+                   brightness=1, enabled=True, shadows=False, color=[.1, .2, .3], range=16, angle=45)
+        p.update(actors=[], cameras=[], animated_props=[], export_camera=False,
+                 lights=[dict(kind="SpotLight", id="lamp1", name="Lamp", keyframes=[key])])
+        self.assertIn("light_tracks_v1", self.request("/v1/health")[1]["capabilities"])
+        self.state.publish_cinematic(p)
+        url = "/v1/cinematics/latest?scene_id=" + p["scene_id"]
+        self.assertEqual(self.request(url)[0], 409)
+        self.assertEqual(self.request(url+"&light_tracks=1"), (200, p))
+        for change in (dict(enabled=1), dict(range=130), dict(color=[1, 2, 3]), dict(angle=-1),
+                       dict(shadows="true"), dict(brightness=-3), dict(time=1.0)):
+            bad = deepcopy(p)
+            bad["lights"][0]["keyframes"][0].update(change)
+            with self.assertRaises(ValueError):
+                self.state.publish_cinematic(bad)
+        self.assertEqual(self.state.latest_cinematic(), p)
 
     def test_sound_transport_and_older_receivers(self):
         payload = valid_cinematic_animation()

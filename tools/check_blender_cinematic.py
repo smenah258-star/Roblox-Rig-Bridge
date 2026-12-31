@@ -16,12 +16,19 @@ TESTS = (
     "blender_r6_test.py",
     "blender_r15_test.py",
     "blender_sounds_test.py",
+    "blender_effect_preview_test.py",
+    "blender_lights_test.py",
+    "blender_vfx_test.py",
+    "blender_vfx_preview_test.py",
+    "blender_vfx_textures_test.py",
+    "blender_cinematic_update_test.py",
     "blender_skinned_rig_test.py",
     "blender_shared_skin_test.py",
     "blender_cinematic_smoke_test.py",
     "blender_cinematic_events_test.py",
     "blender_cinematic_modes_test.py",
     "blender_cinematic_alignment_test.py",
+    "blender_cinematic_orientation_test.py",
     "blender_cinematic_camera_test.py",
     "blender_cinematic_large_export_test.py",
     "blender_cinematic_ownership_test.py",
@@ -46,19 +53,26 @@ TESTS = (
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blender", default=shutil.which("blender"))
+    parser.add_argument("--luau", default=shutil.which("luau"), help="Luau CLI for the Terrain OBJ integration test")
     args = parser.parse_args()
     if not args.blender or not Path(args.blender).is_file():
         parser.error("Provide the Blender executable with --blender <path>")
     output = ROOT / "artifacts" / "blender_checks"
     output.mkdir(parents=True, exist_ok=True)
     results = []
-    for filename in TESTS:
+    tests = list(TESTS)
+    if args.luau:
+        tests.insert(3, "blender_terrain_test.py")
+    else:
+        print("Terrain integration skipped. Use --luau <path> to enable it.", flush=True)
+    for filename in tests:
         print(f"Checking {filename}", flush=True)
         started = time.monotonic()
         process = subprocess.run(
             [str(args.blender), "--background", "--factory-startup", "--python-exit-code", "1",
              "--python-expr", "import sys; sys.stdout.reconfigure(encoding='utf-8'); sys.stderr.reconfigure(encoding='utf-8')",
-             "--python", str(ROOT / "tools" / filename)],
+             "--python", str(ROOT / "tools" / filename),
+             *(["--", "--luau", str(Path(args.luau).resolve())] if filename == "blender_terrain_test.py" else [])],
             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             encoding="utf-8", errors="replace",
         )

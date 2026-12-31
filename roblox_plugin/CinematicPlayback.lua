@@ -21,10 +21,32 @@ function Playback.BoneLink(bone: Bone, model: Instance): any
 	return {Part0 = parent, Part1 = bone, C0 = rest, C1 = CFrame.identity, Name = bone.Name, bone = bone, host = host}
 end
 
+-- Edit-only recovery data lives under the non-archivable preview. On
+-- plugin reload the old Lua tables may be gone, but the original objects
+-- and their per-property values still exist. Never set Part.Transparency.
+local function recoverVisibility(folder: Instance)
+	if folder.Archivable then return end
+	for _,record in folder:GetChildren() do
+		if not record:IsA("ObjectValue") or record.Name~="RRB_OriginalVisibility" then continue end
+		local source: any=record.Value
+		if not source or not source.Parent then continue end
+		for _,key in {"LocalTransparencyModifier","CastShadow","Enabled","Transparency","Volume","DisplayDistanceType"} do
+			local saved=record:GetAttribute(key)
+			if saved==nil then continue end
+			pcall(function()
+				if key=="Transparency" and not (source:IsA("ParticleEmitter") or source:IsA("Trail")) then return end
+				if key=="DisplayDistanceType" then saved=Enum.HumanoidDisplayDistanceType[saved] end
+				if key~="LocalTransparencyModifier" or source[key]==1 then source[key]=saved end
+			end)
+		end
+	end
+end
+
 function Playback.ClearEditPreviewCopies()
 	for _, object in workspace:GetChildren() do
 		if object:IsA("Folder") and (object.Name == "RRB_CinematicPreview" or object.Name == "RRB_RigPreview")
 			and object:GetAttribute("RRB_TemporaryPreview") == true then
+			if game:GetService("RunService"):IsEdit() then recoverVisibility(object) end
 			object:Destroy()
 		end
 	end
@@ -445,6 +467,73 @@ function Playback.CloneSources(roots: any, folder: any): any
 	return map
 end
 
+-- Reuse native objects on the animated clones. Only standalone effects,
+-- missing endpoints and the player stand-in need temporary carriers.
+function Playback.StageEffects(data: any, bindings: any, container: any, map: any, offset: CFrame, hide: any?)
+	local wanted, found, mounts = {}, {}, {}
+	for _,track in data.effects do wanted[track.id]=track.kind end
+	local function consider(item: any)
+		local id=item:GetAttribute("RRB_VFXId")
+		if id and wanted[id]==item.ClassName then found[id]=item end
+	end
+	for object in map do consider(object) end
+	for _,list in {bindings.Placeholders or {},bindings.Environment or {}} do
+		for _,root in list do
+			if not map[root] then
+				for _,item in root:GetDescendants() do consider(item) end
+			end
+		end
+	end
+	for _,item in bindings.Media or {} do consider(item) end
+	local function onPlayer(item: any)
+		for _,dummy in bindings.Placeholders or {} do
+			if item==dummy or item:IsDescendantOf(dummy) then return true end
+		end
+		return false
+	end
+	local function mount(host: any)
+		if mounts[host] then return mounts[host] end
+		local player=onPlayer(host)
+		if map[host] and not player then return map[host] end
+		local socket=host:IsA("Attachment")
+		local pose=if socket then host.WorldCFrame else host.CFrame
+		local part=Instance.new("Part")
+		part.Name="RRB_VFX"
+		part.Anchored,part.CanCollide,part.CanTouch,part.CanQuery=true,false,false,false
+		part.Transparency,part.CastShadow=1,false
+		part.Size=if socket then Vector3.new(.05,.05,.05) else host.Size
+		part.CFrame=offset*pose
+		part.Parent=container
+		if player then
+			local limb=if socket then host:FindFirstAncestorWhichIsA("BasePart") else host
+			if limb then
+				part:SetAttribute("RRB_VFXPart",limb.Name)
+				part:SetAttribute("RRB_VFXOffset",limb.CFrame:ToObjectSpace(pose))
+			end
+		end
+		if socket then
+			local point=Instance.new("Attachment")
+			point.Parent=part
+			mounts[host]=point
+		else mounts[host]=part end
+		return mounts[host]
+	end
+	for id,source in found do
+		local copy=if onPlayer(source) then nil else map[source]
+		if not copy then
+			copy=Playback.CloneSources({source},container)[source]
+			for _,child in copy:GetChildren() do child:Destroy() end
+			if source:IsA("ParticleEmitter") then copy.Parent=mount(source.Parent) end
+		end
+		if not source:IsA("ParticleEmitter") then
+			assert(source.Attachment0 and source.Attachment1,source.Name.." · Attachment0 / Attachment1")
+			copy.Attachment0,copy.Attachment1=mount(source.Attachment0),mount(source.Attachment1)
+		end
+		copy.Enabled=false
+		if hide and not map[source] then hide(source) end
+	end
+end
+
 function Playback.SourceRoots(included: any): any
 	local roots={}
 	for object in included do
@@ -459,9 +548,26 @@ end
 -- Two simultaneous shots may hide the same world model on one client.
 -- Only the last release restores its original local properties.
 local masked: any = {}
+local atmosphereLayers: any = {}
 function Playback.NewVisibilityMask(): any
 	local self: any = {hidden={}, connections={}, restored=false}
+	function self.RememberIn(folder: Instance)
+		self.backup=folder
+	end
+	local function remember(object: any, saved: any)
+		if not self.backup then return end
+		local record=Instance.new("ObjectValue")
+		record.Name="RRB_OriginalVisibility"
+		record.Archivable=false
+		record.Value=object
+		for name,value in saved.entry.values do
+			record:SetAttribute(name,if name=="DisplayDistanceType" and typeof(value)=="EnumItem" then value.Name else value)
+		end
+		record.Parent=self.backup
+		saved.record=record
+	end
 	local function restoreMask(object: any, saved: any)
+		if saved.record and saved.record.Parent then saved.record:Destroy() end
 		local entry=saved.entry
 		entry.count-=1
 		if entry.count>0 then return end
@@ -479,11 +585,13 @@ function Playback.NewVisibilityMask(): any
 		if self.hidden[object] then self.hidden[object].root=root; return end
 		local values
 		if object:IsA("BasePart") then values={LocalTransparencyModifier=1,CastShadow=false}
-		elseif object:IsA("Decal") or object:IsA("Texture") then values={Transparency=1}
+		-- Studio can start Play while the preview is paused. Never bake a
+		-- temporary mask into the face or texture copied into the play session.
+		elseif object:IsA("Decal") or object:IsA("Texture") then values={LocalTransparencyModifier=1}
 		elseif object:IsA("Humanoid") then values={DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None}
 		elseif object:IsA("ParticleEmitter") or object:IsA("Trail") then values={Enabled=false,Transparency=NumberSequence.new(1)}
 		elseif object:IsA("Sound") then values={Volume=0}
-		elseif object:IsA("BillboardGui") or object:IsA("SurfaceGui") or object:IsA("Beam")
+		elseif object:IsA("ScreenGui") or object:IsA("BillboardGui") or object:IsA("SurfaceGui") or object:IsA("Beam")
 			or object:IsA("Fire") or object:IsA("Smoke") or object:IsA("Sparkles")
 			or object:IsA("Light") or object:IsA("Highlight") then values={Enabled=false} end
 		if not values then return end
@@ -491,12 +599,20 @@ function Playback.NewVisibilityMask(): any
 		if saved then
 			saved.count+=1
 			self.hidden[object]={entry=saved,root=root}
+			remember(object,self.hidden[object])
 			return
 		end
 		saved={values={},hidden=values,count=1}
 		masked[object]=saved
 		self.hidden[object]={entry=saved,root=root}
-		for property,value in values do saved.values[property]=object[property]; object[property]=value end
+		for property in values do saved.values[property]=object[property] end
+		remember(object,self.hidden[object])
+		for property,value in values do object[property]=value end
+	end
+	-- F5 shares the original value with any concurrent private shots. Hide
+	-- only the layer itself, leaving its children (e.g. sounds) untouched.
+	function self.HideOne(object: Instance)
+		if not self.restored then mask(object,object) end
 	end
 	function self.Hide(source: Instance)
 		if self.restored or not source.Parent or self.connections[source] then return end
@@ -539,10 +655,11 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 	self.Folder=Instance.new("Folder")
 	self.Folder.Name = if editPreview then "RRB_RigPreview" else "RRB_PrivateCinematic"
 	self.Folder:SetAttribute(if editPreview then "RRB_TemporaryPreview" else "RRB_PrivateCinematic", true)
-	if editPreview then self.Folder.Archivable = false end
+	if editPreview then self.Folder.Archivable = false; visibility.RememberIn(self.Folder) end
 	function self.Restore()
 		if self.restored then return end
 		self.restored=true
+		if self.atmosphere then self.atmosphere.Restore() end
 		local ok, problem=pcall(function() self.Folder:Destroy() end)
 		visibility.Restore()
 		if not ok then error(problem,0) end
@@ -588,8 +705,15 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 				object.Anchored,object.CanCollide,object.CanTouch,object.CanQuery=true,false,false,false
 				object.LocalTransparencyModifier=0
 				object.CFrame=offset*object.CFrame
+			elseif object:IsA("Decal") or object:IsA("Texture") then
+				object.LocalTransparencyModifier=0
 			elseif object:IsA("Model") then
-				object.WorldPivot=offset*object:GetPivot()
+				-- Restore the pivot on our local copy before PropLayout or
+				-- PivotTo measures offsets. A PrimaryPart defines its own pivot.
+				if not object.PrimaryPart then
+					local pivot=not editPreview and object:GetAttribute("RRB_ViewProp") and object:GetAttribute("RRB_ViewPivot")
+					object.WorldPivot=offset*(if typeof(pivot)=="CFrame" then pivot else object:GetPivot())
+				end
 				object:SetAttribute("RRB_CinematicScene",nil)
 			elseif object:IsA("Humanoid") then
 				object.RequiresNeck=false
@@ -634,12 +758,23 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 		self.poses.Begin()
 		for _, actor in self.poses.actors do actor:PrepareVisual() end
 		self.poses.Apply(0)
+		if data.lights then
+			self.lights=runtime.NewLights(data,self.Folder,anchor)
+			self.lights.Update(0)
+		end
+		if data.effects then self.effects=runtime.NewEffects(data,self.Folder,bindings) end
 		-- A scheduled shot can prepare its copies without revealing them early.
 		function self.Show()
 			if self.restored or self.Folder.Parent then return end
 			for _,source in sources.Mask or self.roots do visibility.Hide(source) end
 			for _,link in sources.Watch or {} do visibility.Watch(link) end
+			if data.atmosphere then
+				self.atmosphere=runtime.NewAtmosphere(data,atmosphereLayers)
+				self.atmosphere.Update(self.lastTime or 0)
+			end
 			self.Folder.Parent=workspace
+			-- Emit only after the posed copy has entered Workspace.
+			if self.effects then self.effects.Update(self.lastTime or 0) end
 		end
 		if not (options and options.DeferShow) then self.Show() end
 	end
@@ -647,7 +782,12 @@ function Playback.NewPrivate(data: any, anchor: CFrame, sources: any, runtime: a
 	if not ok then self.Restore(); error(problem,0) end
 	function self.Apply(time: number)
 		assert(not self.restored,bridgeText("Локальная катсцена уже завершена", "Local playback has ended"))
-		return self.poses.Apply(time)
+		local sample=self.poses.Apply(time)
+		if self.lights then self.lights.Update(time) end
+		if self.effects and self.Folder.Parent then self.effects.Update(time) end
+		self.lastTime=time
+		if self.atmosphere then self.atmosphere.Update(time) end
+		return sample
 	end
 	function self.StartSounds()
 		if self.soundStarted or self.restored then return end

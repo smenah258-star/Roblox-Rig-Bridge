@@ -6,7 +6,15 @@ host.instance("Part","NestedPart",source)
 host.instance("Motor6D","Joint",source)
 source.Archivable = false
 local selected, visible, fail = {source}, false, false
+local disposed,warning=0,false
 local session = require("../../roblox_plugin/StudioOBJ")({
+	warn=function() warning=true end,
+	buildTerrain=function(config,model,resources,active)
+		assert(active() and not model.Parent)
+		table.insert(resources,{Destroy=function() disposed+=1 end})
+		if config.fail then error("out of memory") end
+		return config.count
+	end,
 	selection = {Get=function() return selected end, Set=function(_,items) selected=items end},
 	t = function(_,en) return en end, workspace=host.workspace,
 	newModel = function() return host.instance("Model") end,
@@ -31,6 +39,15 @@ session.Start(entries,"rig.obj")
 selected={decal}
 session.Finish()
 assert(selected[1]==decal)
+session.Start({},"terrain.obj",{count=1})
+assert(visible and disposed==0)
+session.Finish()
+assert(disposed==1 and not visible and selected[1]==decal)
+assert(not pcall(session.Start,entries,"terrain.obj",{fail=true}) and disposed==2 and not session.Active())
+assert(not pcall(session.Start,{},"terrain.obj",{count=0}) and disposed==3)
+session.Start(entries,"terrain.obj",{count=0})
+session.Finish()
+assert(warning and disposed==4)
 fail=true
 assert(not pcall(session.Start,entries,"problem.obj"))
 assert(not session.Active() and not visible and selected[1]==decal)

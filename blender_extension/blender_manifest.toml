@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "roblox_rig_bridge"
-version = "1.5.0"
+version = "1.6.0"
 name = "Roblox Rig Bridge"
 tagline = "Exchange rigs, animation and cutscenes with Roblox Studio"
 maintainer = "Roblox Rig Bridge contributors"
@@ -10,7 +10,8 @@ blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-network = "Connect to Roblox Studio over the local loopback interface"
+network = "Local Studio bridge and opt-in Roblox sound effect downloads"
+files = "Import and organize OBJ files, read and save local sound previews"
 
 [build]
 paths_exclude_pattern = [

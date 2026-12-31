@@ -1,8 +1,21 @@
-# Roblox Rig Bridge
+# Roblox Rig Bridge 1.6.0 · Lighting & VFX
 
-> **New in 1.5.0** · [Pose R6 and R15 with Automatic Control Rig](CONTROLS.md), [time sounds to a shot](TIMELINE.md#timeline-sounds) and adjust a prop directly in the viewport.
+[Русский](README.ru.md) · [Download 1.6.0](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/tag/v1.6.0) · [Changes in 1.6.0](CHANGES_1.6.0.md) · [Report a bug](https://github.com/smenah258-star/Roblox-Rig-Bridge/issues/new?template=bug_report.md)
 
-[Русская версия](README.ru.md) · [Download 1.5.0](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/tag/v1.5.0) · [Release notes](RELEASE_NOTES.md) · [Contributing](CONTRIBUTING.md)
+> [!WARNING]
+> Version 1.6.0 adds many features and may still contain many bugs. Smaller, less demanding cutscenes are generally less likely to run into problems. Back up your place and Blender file before updating. Test a short section in F5 first.
+
+**New here?** [Install both components](#install-160) and [make a shot with a flash and smoke](FIRST_SHOT.md). For a single character, start with the [R6 and R15 controls](CONTROLS.md).
+
+| I want to… | Guide |
+| --- | --- |
+| Time an impact and adjust layers, textures and flipbooks | [Grouped and individual VFX](LIGHTING.md#vfx) |
+| Animate a lamp, attach it to a hand or change the atmosphere | [Lighting and world settings](LIGHTING.md) |
+| Bring in the ground and water around the shot | [Terrain with Exact OBJ](TERRAIN.md) |
+| Trigger an existing effect with Play or hear an audio ID | [Events](TIMELINE.md) · [Sounds](TIMELINE.md#timeline-sounds) |
+| Cut between cameras, add an object mid-project and record without UI | [Step-by-step example](FIRST_SHOT.md) |
+
+To hide dotted lines in Blender, turn off **Relationship lines in 3D view** under **Show / hide scenery**. Parenting stays intact.
 
 **Roblox Rig Bridge** is a free, open-source bridge between Roblox Studio and Blender for character animation and realistic cutscenes. For example, you can have one character hand a key to another, follow the hand with the camera and show the exchange from the recipient’s point of view.
 
@@ -10,11 +23,11 @@
 
 The Studio plugin and Blender extension communicate locally over HTTP on the same computer. After import, Luau scripts saved in your place play the scene in game. Players need neither tool.
 
-[Install](#install-150) · [First transfer](#first-transfer) · [Game integration](#integrate-in-a-game) · [Troubleshooting](#limits-and-troubleshooting)
+[Install](#install-160) · [First transfer](#first-transfer) · [Game integration](#integrate-in-a-game) · [Troubleshooting](#limits-and-troubleshooting)
 
 ## Timeline events and scene management
 
-Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an action, move the marker, choose **Send animation to Studio** in Blender, then choose **Update scene** on the same cutscene in Studio. The handler stays bound by name. The last pose holds until the end of the authored range. You can also rename, duplicate or delete a scene and select it for a game test. [Guide, Luau examples and third-party IK/FK rigs](TIMELINE.md).
+Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an action, move the marker, choose **Send animation to Studio** in Blender, then choose **Update scene** on the same cutscene in Studio. A script can handle the event by name. To play a local effect, select its BindableEvent in Explorer and click **Link** on the marker in **Timeline events**. The link follows timing changes. The last pose holds until the end of the authored range. You can also rename, duplicate or delete a scene and select it for a game test. [Guide, Luau examples and third-party IK/FK rigs](TIMELINE.md).
 
 ## Features
 
@@ -31,7 +44,7 @@ Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an ac
 ### Blender
 
 - **Characters**
-  - Generate [IK and FK controls](CONTROLS.md) on a fresh standard R6 or R15. Pin a hand in place or let it follow the R15 chest. [Connect a custom rig](CONTROLS.md#use-a-different-rig) if you already have one.
+  - Generate [IK and FK controls](CONTROLS.md) on a fresh standard R6 or R15. Keep IK hands in place or have them follow the torso on either rig. [Connect a custom rig](CONTROLS.md#use-a-different-rig) if you already have one.
   - Animate several rigs and their root motion on one timeline. Map a compatible Blender armature to a Roblox rig and skip optional bones.
   - Assign one player role to use a live avatar in game. NPC, prop and camera shots work without a player rig.
 - **Props and handoffs**
@@ -40,8 +53,11 @@ Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an ac
 - **Camera and timing**
   - Switch between **Free**, **Follow** and **First person** on specific frames. Follow a selected body part or use mouse look through the camera.
   - Edit pose, offsets and field of view in Blender’s camera channels. Set the frame range, frame rate and export sample step.
+- **Cutscene lights**
+  - Choose **Lighting** or **Sounds** in Studio. Animate imported lights, time of day and Atmosphere settings in Blender. Add missing sources to an existing animation while keeping its keys. [Transfer guide and spotlight example](LIGHTING.md).
 - **Timeline sounds**
   - Add a Roblox audio ID at a frame or link an existing Blender sound strip. Play it for animation viewers or only for the camera audience. [Sound setup and limits](TIMELINE.md#timeline-sounds).
+  - An ID creates a marker. Blender needs a local file for playback. Studio can preview linked sounds when no file is available.
 
 ### In your game
 
@@ -52,21 +68,21 @@ Place a **Server**, **Viewers** or **Camera** marker in Blender. To retime an ac
   - Choose the animation audience and camera viewers independently. Target everyone, a single player or a group, or leave all cameras alone.
   - Let everyone see the key change hands while only the recipient gets the first-person view. Clients sample the animation locally from a shared server start time.
 
-## Install 1.5.0
+## Install 1.6.0
 
 | Component | Target | Installer |
 | --- | --- | --- |
-| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.5.0.rbxmx](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.5.0/RobloxRigBridge-1.5.0.rbxmx) |
-| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.5.0.zip](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.5.0/roblox_rig_bridge-1.5.0.zip) |
+| Roblox Studio | Current desktop Studio with local plugin support. No numbered minimum build has been established. | [RobloxRigBridge-1.6.0.rbxmx](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.6.0/RobloxRigBridge-1.6.0.rbxmx) |
+| Blender | 4.2.0 or newer as declared in the manifest. Background regression tests ran on 5.3.1. | [roblox_rig_bridge-1.6.0.zip](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.6.0/roblox_rig_bridge-1.6.0.zip) |
 
 1. In Blender, open **Edit → Preferences**, open the extensions or add-ons menu and select **Install from Disk**. Choose the extension ZIP as downloaded. Enable **Roblox Rig Bridge**. In the 3D Viewport, press **N** and open **Roblox**.
 2. In Studio, open the local **Plugins Folder** from the Plugins tab. Copy the `.rbxmx` there, keeping only one local copy, then restart Studio. Open **Plugins → Rig Bridge**. Start in a disposable place.
 3. With both programs open, select **Rig / Camera → Check connection**. Allow Studio to contact `http://localhost:32191` if prompted. Allow local HTTP and script creation when needed for import. The extension starts a local listener automatically. If disconnected, choose **Connect to Studio** in Blender. Only one listener can own the port.
 4. Both panels start in English. Use **EN / RU** separately in each program. Save Blender preferences if automatic saving is disabled. Host menus and operating system dialogs follow their own language settings.
 
-[SHA-256 checksums](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.5.0/SHA256SUMS) cover both installers. The repository source archive is a separate download.
+[SHA-256 checksums](https://github.com/smenah258-star/Roblox-Rig-Bridge/releases/download/v1.6.0/SHA256SUMS) cover both installers. The repository source archive is a separate download.
 
-**Upgrading from 1.3.0** — Install both 1.5.0 files. To add sounds to a saved cutscene, send the animation again and choose **Update scene**, then **Set up in-game trigger** in Studio to refresh the playback scripts. The scene ID, `Play` RemoteEvent and trigger module stay in place. Existing Blender rigs keep their setup. Generate automatic controls on a fresh import before animating.
+**Upgrading from 1.5.0 or earlier.** Work on a copy first. Replace both components, restart both apps and select the saved cutscene in Studio. Stop Play mode and click **Save for in-game playback** to refresh the player. Check the original placement, the first pose and one cut. For new tracks and camera cuts, send the animation again and choose **Update scene**. Existing automatic R6 rigs can [upgrade their controls](CONTROLS.md).
 
 If Studio shows an error, go to **Connection and activity → Select error to copy**. Press **Ctrl+C** on Windows or **Cmd+C** on macOS to copy the entire message, including all lines.
 
@@ -87,22 +103,56 @@ Select the imported output armature when a separate armature or Empty drives its
 
 Use **Cutscene** on both sides for actors, moving props, camera movement and field of view on one timeline.
 
+In Blender, choose a rig, prop, camera, lamp or world setting from **Animated objects**. Use the search field for long lists. Static scenery stays out of this list. **Timeline sounds** and **Send animation to Studio** sit directly below it. To map bones, open **Rigs and bones**.
+
 1. In Studio choose **Create** and use a unique name such as `Intro`. Choose **Actor**, **Moving prop** or **Environment**, select objects in Workspace and click **Add selection**. Select an object to animate as a moving prop. Environment is static staging geometry.
 2. Choose **Send scene to Blender**. In Blender, click **Import scene**. Keep the scene origin fixed. Animate the rig bones, prop controllers and camera. Set the scene FPS and frame range. Enable camera export if needed.
 3. To cast a live player, assign **Player rig** and click **Use player rig**. Verify the target skeleton and map or skip optional bones. Use compatible joint names and hierarchy. Leave the player role unassigned for scenes with only NPCs, props or cameras.
 4. Choose **Send animation to Studio**. Return to the same cutscene and select **Import animation** or **Update scene**. Preview the shot, inspect **Set up in-game trigger**, then save the place. Keep the scene model, source bindings, generated scripts and imported result together.
 
+Blender automatically preserves the Studio horizon on import, even when the reference model sits on a slope. For a fresh import, send the scene from Studio again and attach the OBJ if needed.
+
+### How to cut between camera angles
+
+Key the outgoing shot on frame 118 and the incoming shot on 119. An isolated pair of adjacent keys for camera position, rotation or field of view makes a hard cut at frame 119 even at high playback FPS. For an explicit cut, use **Constant** interpolation on the outgoing Blender key. Continuous sequences of baked keys retain smooth playback. After updating both plugins, send your animation again.
+
+### How to bring in Terrain
+
+Open **Cutscene → Environment**, enable **Terrain · OBJ** and click **Exact OBJ**. After saving, click **Finish OBJ**. Import the scene in Blender and choose **Attach OBJ / package**. [Choose an area, inspect water and refresh terrain](TERRAIN.md).
+
+### How to organize an exact OBJ
+
+Studio creates an OBJ, its MTL and image files. In Blender's file picker, enable **Move OBJ and textures into a folder**. After a successful import, the bridge moves the files beside `Example.obj` that belong to that export into `Example_RRB`. Images referenced by neighboring MTL files keep a copy in the original folder. Existing folders are left intact. Moving files is off by default and Blender Undo cannot reverse it.
+
+If different parts show the same image, try **Keep Blender materials** when attaching the OBJ to a fresh Studio import. This keeps each part's current material. Check the result in **Z → Material Preview**.
+
+### Add to an existing Blender cutscene from Studio
+
+In 1.6.0 you can bring in a forgotten prop or actor midway through animation. For the first transfer, use **Send scene to Blender** as usual.
+
+1. Open the same cutscene in Studio. For a new object, choose its category and click **+ Add selection**. For a linked object, edit it in Studio.
+2. Under **Transfer**, click **Add to or update in Blender**.
+3. Open the matching cutscene in Blender, stop playback and choose an action under **Roblox → Cutscene**.
+
+| Action | Effect |
+| --- | --- |
+| **Add missing** | Bring in missing actors, props, parts, scenery, lights, atmosphere settings and sound cues. |
+| **Update** | Add missing items and also refresh free rig and prop positions, static part geometry and materials, unbound lights and unkeyed atmosphere settings. |
+| **Add lights, sounds and VFX** | Bring in missing lamps, world settings, sound markers and effects. Use **Add missing** for effects on new actors or props. |
+
+Existing keys, cameras, events, attachments and timeline settings stay in place. Updates keep objects absent from the packet, skeletons, control rigs and exact OBJ meshes. Studio records a persistent `RRB_VisualId` attribute on visual nodes. Ambiguous same-name parts from older files are skipped with a warning. Save a separate copy before updating if you want to keep earlier static edits.
+
 ### Pass a prop between characters
 
-1. In **Moving props**, click **Animate** beside the key. Place it in the first character’s hand on the pickup frame.
-2. In **Target participant**, choose that character. Pick the hand under **Bone / body part**, leave **Whole scene** off and click **Attach / change**. The attachment keeps the key’s current pose. If the attachment fields are hidden, click the bone icon beside **Animate**. Use **G** and **R** to adjust the grip, then click **Key pose**.
+1. On the pickup frame, select the key in the 3D Viewport. Its controls appear at the top of the cutscene panel. Place the key in the first character’s hand.
+2. In **Target**, choose that character. Pick the hand under **Bone / Body Part**, leave **Entire Scene** off and click **Attach / change**. The attachment keeps the key’s current pose. If the controls are hidden, click the prop in **Animated objects**. Adjust the grip with **G** and **R**, then press **I** in the viewport.
 3. On the handoff frame, bring both hands together. Choose the second character and their hand bone, then click **Attach / change** again. The earlier grip stays on the timeline.
 4. Click **Release** on the frame when the key should move independently. Animate the rest of its path in Blender.
 
 ### Animate prop size
 
-1. In Blender, go to **Moving props → Animate**. Select the first frame and press **Key pose** to keep the starting size.
-2. On a later frame, press **S**, type **2**, confirm and click **Key pose**. The prop grows to twice its original size. To edit individual axes, change **Scale** in the panel. Each edit inserts a size key on the current frame. A value of **1** restores the original size on that axis.
+1. Click your prop in **Animated objects**. On the first frame, press **I** in the viewport. If a keying set is active, make sure it includes scale.
+2. On another frame, press **S**, type **2**, confirm, then press **I**. The prop doubles in size. Use **S → X → 2** to scale one axis or **N → Item** for precise values.
 3. Send and reimport the animation. Scrub the Studio preview. The parts move and resize about the prop pivot, including when the prop is held or released.
 
 Size keys work on ordinary moving parts, mesh parts and models without a skeleton. Animate their controller. Keep scale positive. If a rotated part would shear, use the same scale on all three axes. Skeletal props keep their existing joint animation behavior.

@@ -12,6 +12,8 @@ import bpy
 from mathutils import Matrix
 
 from .matrix_codec import roblox_to_blender_matrix
+from .cinematic_archive import distinct_materials, organize_obj
+from . import cinematic_terrain
 from .rig_import import decode_metadata, _SURFACE_MAPS, _add_decal_uvs, _apply_decals, _apply_surface_maps
 from .skin_weights import bind_estimated
 
@@ -183,9 +185,14 @@ def _pack_images(materials, root, old_images):
                 image.pack()
 
 
-def _restore_materials(mesh, original, to_part):
+def _restore_materials(mesh, original, to_part, *, geometry_only=False):
     """Keep valid OBJ slots. Recover missing color, projected decals and PBR from the bridge."""
-    if not original or not original.node_tree:
+    if not original:
+        return
+    if not original.node_tree:
+        if geometry_only:
+            mesh.materials.clear()
+            mesh.materials.append(original)
         return
     images = {node.image.get("rrb_texture_id"): node.image for node in _image_nodes(original)
               if node.image.get("rrb_texture_id") and not node.image.colorspace_settings.is_data}
@@ -201,6 +208,10 @@ def _restore_materials(mesh, original, to_part):
         # Roblox part-local, including when the armature has moved since import.
         points = [to_part @ v.co for v in mesh.vertices]
         _add_decal_uvs(mesh, [(v.x, v.z, -v.y) for v in points], decals["decals"])
+    if geometry_only:
+        mesh.materials.clear()
+        for poly in mesh.polygons:
+            poly.material_index = 0
     if not mesh.materials:
         mesh.materials.append(original)
     fallback = original
@@ -216,7 +227,7 @@ def _restore_materials(mesh, original, to_part):
                 fallback.node_tree.nodes.remove(node)
     bridge_color = _has_color_image(original)
     for index, material in enumerate(list(mesh.materials)):
-        if (not material or material == original
+        if (not material or material == original or material.name.startswith("RRB_unresolved_slot")
                 or ((bridge_color or _image_nodes(material)) and not _has_color_image(material))):
             mesh.materials[index] = fallback
             continue
@@ -254,7 +265,45 @@ def _restore_materials(mesh, original, to_part):
             _apply_decals(decals, local, shader, images)
 
 
-def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None):
+def _shared_material_conflicts(matched, by_id):
+    """Protect distinct Studio colors/maps if a single OBJ material flattened them."""
+    owners = {}
+    for identifier, obj in matched.items():
+        if len(obj.data.materials) != 1 or len(by_id[identifier].data.materials) != 1:
+            continue
+        slot = obj.data.materials[0]
+        original = by_id[identifier].data.materials[0]
+        if not slot or not original or not original.node_tree:
+            continue
+        owners.setdefault(slot, []).append((identifier, original))
+    conflicts = set()
+    for slot, group in owners.items():
+        if len(group) < 2:
+            continue
+        if not _has_color_image(slot):
+            if len({tuple(mat.diffuse_color) for _, mat in group}) > 1:
+                conflicts.update(identifier for identifier, _ in group)
+            continue
+        # Shared atlases are legitimate. Override only where the bridge has
+        # direct evidence of different per-part base textures.
+        maps = {}
+        for identifier, mat in group:
+            node = mat.node_tree.nodes.get("Roblox Texture")
+            if node and node.type == "TEX_IMAGE" and node.image and node.image.get("rrb_texture_id"):
+                maps[identifier] = node.image["rrb_texture_id"]
+        if len(set(maps.values())) > 1:
+            conflicts.update(maps)
+    return conflicts
+
+
+def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None, *, geometry_only=False, origin=None):
+    if geometry_only:
+        return _replace_geometry(path, scale, by_id, source, reset_weights, aliases, True, origin)
+    with distinct_materials(path) as prepared:
+        return _replace_geometry(prepared, scale, by_id, source, reset_weights, aliases, False, origin)
+
+
+def _replace_geometry(path, scale, by_id, source, reset_weights, aliases, geometry_only, origin=None):
     """Import all OBJ fragments as a single transaction for both workflows."""
     match = _obj_matcher(by_id, aliases)
     rigs = {}
@@ -267,6 +316,7 @@ def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None):
     replacements = []
     committed = []
     skin_materials = []
+    terrain, layers = None, 0
     try:
         if previous_mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
@@ -276,17 +326,20 @@ def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None):
         if "FINISHED" not in status:
             raise ValueError(tr('Blender не смог прочитать OBJ. Проверьте, что Studio закончила экспорт.'))
         imported = [obj for obj in bpy.data.objects if obj not in before and obj.type == "MESH" and obj.data.polygons]
+        if origin is not None:
+            terrain = cinematic_terrain.prepare(imported, origin, geometry_only)
         matched = {}
         for obj in imported:
             identifier = match(obj)
             if identifier:
                 matched.setdefault(identifier, []).append(obj)
-        if not matched:
+        if not matched and not terrain:
             if source == "studio_obj":
                 raise ValueError(tr('В OBJ нет деталей этого рига. Выберите тот же риг в Studio и нажмите «Точный OBJ».'))
             raise ValueError(tr('OBJ не содержит частей этой сцены с идентификаторами. В Studio выберите «Катсцена» и нажмите «Точный OBJ».'))
-        _pack_images({mat for chunks in matched.values() for obj in chunks for mat in obj.data.materials},
-                     Path(path).resolve().parent, before_data["images"])
+        if not geometry_only:
+            _pack_images({mat for chunks in matched.values() for obj in chunks for mat in obj.data.materials},
+                         Path(path).resolve().parent, before_data["images"])
         # Studio can split one part across multiple material objects. Merge the
         # temporary chunks, preserving UVs, material slots and relative matrices.
         for identifier, chunks in list(matched.items()):
@@ -297,6 +350,7 @@ def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None):
                     if "FINISHED" not in bpy.ops.object.join():
                         raise ValueError(tr('Не удалось объединить фрагменты OBJ для {}', identifier))
             matched[identifier] = obj
+        conflicts = set() if geometry_only else _shared_material_conflicts(matched, by_id)
         # Prepare all mesh copies before changing any existing object.
         for identifier, obj in matched.items():
             proxy = by_id[identifier]
@@ -304,7 +358,7 @@ def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None):
             if proxy.get("rrb_geometry_source") == "studio_skin":
                 # Never replace the weighted mesh. A single new color map can
                 # use the existing UVs without guessing face-to-material IDs.
-                if (len(proxy.data.materials) == len(obj.data.materials) == 1
+                if (not geometry_only and len(proxy.data.materials) == len(obj.data.materials) == 1
                         and proxy.data.uv_layers.get("UVMap") and not _has_color_image(original)
                         and _has_color_image(obj.data.materials[0])):
                     # Use a temporary copy only to prepare the material. Keep
@@ -330,9 +384,9 @@ def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None):
             mesh = obj.data.copy()
             mesh.transform(rest_inverse @ obj.matrix_world)
             to_part = (rest_inverse @ Matrix(roblox_to_blender_matrix(part["cframe"], scale))).inverted() if actor else Matrix.Identity(4)
-            _restore_materials(mesh, original, to_part)
+            _restore_materials(mesh, original, to_part, geometry_only=geometry_only or identifier in conflicts)
             replacements.append((proxy, mesh, bone, actor, part if actor else None, names if actor else None))
-        if not replacements and not skin_materials:
+        if not replacements and not skin_materials and not terrain:
             raise ValueError(tr('Точная геометрия и веса уже получены по мосту. В OBJ нет весов костей.'))
         for proxy, mesh, bone, actor, part, names in replacements:
             old = proxy.data
@@ -349,10 +403,16 @@ def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None):
         for proxy, *_ in committed:
             if proxy.get("rrb_weight_source") == "estimated" and "rrb_rigid_bone" in proxy:
                 del proxy["rrb_rigid_bone"]
+        if terrain:
+            layers, discarded = cinematic_terrain.commit(origin, terrain, before)
+            before_data["materials"].difference_update(discarded)
+            selected = [obj for obj in selected if obj in before]
+            if active is not None and active not in before:
+                active = None
         for old in {record[1] for record in committed}:
             if old.users == 0:
                 bpy.data.meshes.remove(old)
-        return len(replacements) + len(skin_materials)
+        return len(replacements) + len(skin_materials) + layers
     except Exception:
         for skin, original, _ in skin_materials:
             skin.materials[0] = original
@@ -396,11 +456,33 @@ def replace_geometry(path, scale, by_id, source, reset_weights, aliases=None):
             bpy.ops.object.mode_set(mode=previous_mode)
 
 
+def draw_obj_options(operator):
+    layout = operator.layout
+    layout.prop(operator, "geometry_only", text=tr("Сохранить материалы Blender"), translate=False)
+    if operator.filepath.lower().endswith(".obj"):
+        layout.prop(operator, "organize_files", text=tr("Переместить OBJ и текстуры в папку"), translate=False)
+        if operator.organize_files:
+            layout.label(text=Path(operator.filepath).stem + "_RRB", translate=False, icon="FILE_FOLDER")
+
+
+def organized_path(operator):
+    path = operator.filepath
+    if operator.organize_files and path.lower().endswith(".obj"):
+        try:
+            protected = {Path(bpy.path.abspath(image.filepath)).resolve() for image in bpy.data.images
+                         if image.source == "FILE" and image.filepath and not image.packed_file}
+            path = str(organize_obj(path, protected))
+        except (OSError, ValueError) as exc:
+            operator.report({"WARNING"}, tr("OBJ подключён. Не удалось собрать папку · {}", exc))
+    return path
+
+
 def replace_proxies_from_studio_obj(
     armature_object: bpy.types.Object,
     filepath: str,
     *,
     log: LogFunction | None = None,
+    geometry_only=False,
 ) -> int:
     """Bind Studio objects to the original bones, even after a move to zero."""
     if armature_object is None or armature_object.type != "ARMATURE":
@@ -416,7 +498,7 @@ def replace_proxies_from_studio_obj(
     if not by_id or len(by_id) != len(proxies):
         raise ValueError(tr('Проверьте меши рига. Нужна одна деталь на каждый идентификатор.'))
     count = replace_geometry(path, float(armature_object.get("rrb_stud_scale", 1.0)), by_id,
-                             "studio_obj", _reset_rigid_weights, _unique_name_aliases(parts))
+                             "studio_obj", _reset_rigid_weights, _unique_name_aliases(parts), geometry_only=geometry_only)
     armature_object["rrb_exact_obj_filepath"] = str(path)
     armature_object["rrb_exact_obj_parts"] = count
     if log:

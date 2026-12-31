@@ -3,7 +3,7 @@ local function bridgeText(ru: string, en: string): string
 	local owner = script and script.Parent
 	return if owner and owner:GetAttribute("RRB_Language") == "ru" then ru else en
 end
--- One clock for edit-mode preview. No engine services or AnimationTracks.
+-- Shared clock and sound cues for Studio preview and in-game playback.
 local Timeline = {}
 -- Blender serializes time to nine decimals. Seeking frame/fps can land a
 -- fraction of a nanosecond before the stored cut; treat those as the same key.
@@ -83,7 +83,7 @@ end
 
 -- One cue cursor per local view. Only IDs and timing belong to SceneData.
 -- Loading is asynchronous; late or streaming viewers join at the current time.
-function Timeline.Sounds(data: any)
+function Timeline.Sounds(data: any, previewWidget: PluginGui?, sources: any?)
 	local tracks=data.sounds
 	local nextIndex,last,shown,camera=1,nil,nil,nil
 	local active: any={}
@@ -107,17 +107,24 @@ function Timeline.Sounds(data: any)
 		local cue=item.cue
 		local sound=item.sound
 		if not sound then
+			local original=sources and sources[cue.asset_id]
+			if sources and (not original or not original.Parent or not original.IsLoaded) then return true end
 			sound=Instance.new("Sound")
 			item.sound=sound
 			sound.Name="RRB · "..cue.name
 			sound.Volume=cue.volume
-			sound.SoundId=cue.asset_id
-			sound.Parent=game:GetService("SoundService")
+			sound.SoundId=if original then original.SoundId else cue.asset_id
+			sound.Looped=cue.looped==true
+			sound.Parent=previewWidget or game:GetService("SoundService")
 		end
 		if now<item.start or not sound.IsLoaded then return true end
-		local position=cue.offset+now-item.start
-		if sound.TimeLength>0 and position>=sound.TimeLength then return false end
-		if item.speed~=speed then sound.PlaybackSpeed=speed; item.speed=speed end
+		local rate=cue.speed or 1
+		local position=cue.offset+(now-item.start)*rate
+		if sound.TimeLength>0 and position>=sound.TimeLength then
+			if not cue.looped then return false end
+			position%=sound.TimeLength
+		end
+		if item.speed~=speed then sound.PlaybackSpeed=speed*rate; item.speed=speed end
 		if not item.started then
 			sound.TimePosition=position
 			sound:Play()
@@ -205,13 +212,13 @@ function Timeline.New(duration: number, hooks: any): any
 		end
 		return ok
 	end
-	local function draw(): boolean
+	local function draw(seeking: boolean?): boolean
 		return guarded(function()
 			if not self.active then
 				self.active = true -- Cleanup also runs if begin fails halfway.
 				hooks.begin()
 			end
-			hooks.apply(self.time, self.camera)
+			hooks.apply(self.time, self.camera, seeking)
 		end)
 	end
 	function self.Play()
@@ -226,7 +233,7 @@ function Timeline.New(duration: number, hooks: any): any
 		assert(type(time) == "number" and time == time and math.abs(time) < math.huge, bridgeText("Некорректное время таймлайна", "Invalid timeline time"))
 		self.time = math.clamp(time, 0, self.duration)
 		self.state = "PAUSED"
-		if draw() then changed() end
+		if draw(true) then changed() end
 	end
 	function self.SeekFraction(fraction: number) self.Seek(math.clamp(fraction, 0, 1)*self.duration) end
 	function self.SetCamera(enabled: boolean)
